@@ -119,7 +119,11 @@ fn memory_entries_follow_stable_identity() -> Result<(), String> {
     let funding =
         scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
     let storage = funding
-        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "persisted cache fixture storage: {error}"
+            )))
+        })
         .map_err(|error| error.to_string())?;
     let program: Effect<(i64, i64, i64), SharedValue<CacheError>, Environment> = effect_scope! {
         storage: &storage, execution: &funding.execution,
@@ -153,7 +157,12 @@ fn memory_entries_follow_stable_identity() -> Result<(), String> {
                                 return effect_die! { defect: Defect::new(format!("read first: {error:?}")), };
                             }
                         };
-                        let cache = cache.try_clone().expect("test clone");
+                        let cache = match cache.try_clone() {
+                            Ok(cache) => cache,
+                            Err(error) => {
+                                return effect_die! { defect: Defect::new(format!("test clone: {error:?}")), };
+                            }
+                        };
                         effect! {
      bind;
      program: cache.get(3),
@@ -210,7 +219,7 @@ fn cache_config() -> PersistedCacheMemory<CacheError> {
 }
 
 /// Configures persistent retention without expiry or failures and rejects corrupt records.
-fn cache_policy() -> PersistedCachePolicy {
+const fn cache_policy() -> PersistedCachePolicy {
     PersistedCachePolicy {
         persistent_ttl: None,
         persist_failures: false,
@@ -228,7 +237,11 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
     let funding =
         scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
     let storage = funding
-        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "persisted cache fixture storage: {error}"
+            )))
+        })
         .map_err(|error| error.to_string())?;
     let program: Effect<(i64, i64), SharedValue<CacheError>, Environment> = effect_scope! {
         storage: &storage, execution: &funding.execution,
@@ -254,11 +267,16 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
      bind;
      program: cache.get(1),
      body: move |first| {
-                        let cache = cache.try_clone().expect("test clone");
+                        let cache = match cache.try_clone() {
+                            Ok(cache) => cache,
+                            Err(error) => {
+                                return effect_die! { defect: Defect::new(format!("test clone: {error:?}")), };
+                            }
+                        };
                         effect! {
      bind;
      program: cache.invalidate(1),
-     body: move |_| {
+     body: move |()| {
                             let first = match first.with(|value| *value) {
                                 Ok(value) => value,
                                 Err(error) => {
@@ -285,7 +303,15 @@ fn invalidation_removes_both_scoped_and_persisted_values() -> Result<(), String>
             },
     };
     assert!(matches!(
-        block_on(program.run_with_frames(environment, funding.frames.try_clone().unwrap())),
+        block_on(
+            program.run_with_frames(
+                environment,
+                funding
+                    .frames
+                    .try_clone()
+                    .map_err(|error| error.to_string())?
+            )
+        ),
         Exit::Success((1, 2))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -301,7 +327,11 @@ fn domain_failure_releases_key_for_invalidation_and_retry() -> Result<(), String
     let funding =
         scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
     let storage = funding
-        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "persisted cache fixture storage: {error}"
+            )))
+        })
         .map_err(|error| error.to_string())?;
     let program: Effect<bool, SharedValue<CacheError>, Environment> = effect_scope! {
         storage: &storage, execution: &funding.execution,
@@ -328,11 +358,16 @@ fn domain_failure_releases_key_for_invalidation_and_retry() -> Result<(), String
                             .with(|value| matches!(value, CacheError::Domain(7)))
                             .unwrap_or(false)
                     });
-                    let cache = cache.try_clone().expect("test clone");
+                    let cache = match cache.try_clone() {
+                        Ok(cache) => cache,
+                        Err(error) => {
+                            return effect_die! { defect: Defect::new(format!("test clone: {error:?}")), };
+                        }
+                    };
                     effect! {
      bind;
      program: cache.invalidate(1),
-     body: move |_| {
+     body: move |()| {
                         effect_map! { program: cache.get(1).either(), map: move |second| {
                             first_failed
                                 && second.err().is_some_and(|error| {
@@ -470,9 +505,15 @@ impl HasKeyValueStore for RaceEnvironment {
     }
 }
 
-#[test]
-/// Verify a lookup racing backing-store removal cannot publish a stale cache value.
-fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<(), String> {
+type RemovalRaceFixture = (
+    Arc<RaceEnvironment>,
+    Arc<Mutex<mpsc::Receiver<()>>>,
+    mpsc::Sender<()>,
+    Arc<AtomicUsize>,
+    Persistable<usize, i64, i64, Domain>,
+);
+
+fn prepare_removal_race_fixture() -> Result<RemovalRaceFixture, String> {
     let (entered_tx, entered_rx) = mpsc::channel();
     let entered_rx = Arc::new(Mutex::new(entered_rx));
     let (release_tx, release_rx) = mpsc::channel();
@@ -522,11 +563,73 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
         ),
         Exit::Success(_)
     ));
+    Ok((environment, entered_rx, release_tx, key_calls, definition))
+}
+
+fn drive_removal_race(
+    cache: &PersistedCache<usize, i64, i64, MemoryStoreError, Infallible, Domain>,
+    environment: &Arc<RaceEnvironment>,
+    key_calls: &Arc<AtomicUsize>,
+    entered_rx: &Arc<Mutex<mpsc::Receiver<()>>>,
+    release_tx: &mpsc::Sender<()>,
+) -> Result<i64, Defect> {
+    let invalidating = {
+        let cache = cache
+            .try_clone()
+            .map_err(|error| Defect::new(format!("test clone: {error:?}")))?;
+        let environment = Arc::clone(environment);
+        std::thread::spawn(move || block_on(cache.invalidate(1).run(environment)))
+    };
+    entered_rx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .recv()
+        .map_err(|error| Defect::new(format!("invalidation reached backing removal: {error}")))?;
+    let mut lookup = Box::pin(cache.get(1).run(Arc::clone(environment)));
+    suspension::suspended(lookup.as_mut());
+    assert!(
+        key_calls.load(Ordering::SeqCst) >= 3,
+        "lookup reached its identity boundary"
+    );
+    assert!(
+        environment.tasks.is_empty(),
+        "lookup may not start a stale load during removal"
+    );
+    release_tx
+        .send(())
+        .map_err(|error| Defect::new(format!("release backing removal: {error}")))?;
+    assert!(matches!(
+        invalidating.join().map_err(Defect::from_panic)?,
+        Exit::Success(())
+    ));
+    suspension::suspended(lookup.as_mut());
+    let task = environment
+        .tasks
+        .pop()
+        .ok_or_else(|| Defect::new("fresh loader must be submitted"))?;
+    block_on(task);
+    let Exit::Success(value) = block_on(lookup) else {
+        return Err(Defect::new("lookup after invalidation must succeed"));
+    };
+    value
+        .with(|value| *value)
+        .map_err(|error| Defect::new(format!("fresh value inspectable: {error:?}")))
+}
+
+#[test]
+/// Verify a lookup racing backing-store removal cannot publish a stale cache value.
+fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<(), String> {
+    let (environment, entered_rx, release_tx, key_calls, definition) =
+        prepare_removal_race_fixture()?;
     let run_environment = Arc::clone(&environment);
     let funding =
         scope_memory::ScopeMemory::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
     let storage = funding
-        .construction(|error| panic!("persisted cache fixture storage: {error}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "persisted cache fixture storage: {error}"
+            )))
+        })
         .map_err(|error| error.to_string())?;
     let program: Effect<i64, SharedValue<CacheError>, RaceEnvironment> = effect_scope! {
         storage: &storage, execution: &funding.execution,
@@ -553,52 +656,8 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
                         effect! {
      bind;
      program: effect_sync! { once; body: move || {
-                            std::thread::spawn(move || -> Result<i64, Defect> {
-                                let invalidating = {
-                                    let cache = cache.try_clone().expect("test clone");
-                                    let environment = Arc::clone(&environment);
-                                    std::thread::spawn(move || {
-                                        block_on(cache.invalidate(1).run(environment))
-                                    })
-                                };
-                                entered_rx
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .recv()
-                                    .map_err(|error| {
-                                        Defect::new(format!(
-                                            "invalidation reached backing removal: {error}"
-                                        ))
-                                    })?;
-                                let mut lookup = Box::pin(cache.get(1).run(Arc::clone(&environment)));
-                                suspension::suspended(lookup.as_mut());
-                                assert!(
-                                    key_calls.load(Ordering::SeqCst) >= 3,
-                                    "lookup reached its identity boundary"
-                                );
-                                assert!(
-                                    environment.tasks.is_empty(),
-                                    "lookup may not start a stale load during removal"
-                                );
-                                release_tx.send(()).map_err(|error| {
-                                    Defect::new(format!("release backing removal: {error}"))
-                                })?;
-                                assert!(matches!(
-                                    invalidating.join().map_err(Defect::from_panic)?,
-                                    Exit::Success(())
-                                ));
-                                suspension::suspended(lookup.as_mut());
-                                let task = environment
-                                    .tasks
-                                    .pop()
-                                    .ok_or_else(|| Defect::new("fresh loader must be submitted"))?;
-                                block_on(task);
-                                let Exit::Success(value) = block_on(lookup) else {
-                                    return Err(Defect::new("lookup after invalidation must succeed"));
-                                };
-                                value.with(|value| *value).map_err(|error| {
-                                    Defect::new(format!("fresh value inspectable: {error:?}"))
-                                })
+                            std::thread::spawn(move || {
+                                drive_removal_race(&cache, &environment, &key_calls, &entered_rx, &release_tx)
                             })
                             .join()
                             .map_err(Defect::from_panic)
@@ -615,7 +674,15 @@ fn lookup_started_during_backing_removal_cannot_install_stale_value() -> Result<
             },
     };
     assert!(matches!(
-        block_on(program.run_with_frames(environment, funding.frames.try_clone().unwrap())),
+        block_on(
+            program.run_with_frames(
+                environment,
+                funding
+                    .frames
+                    .try_clone()
+                    .map_err(|error| error.to_string())?
+            )
+        ),
         Exit::Success(99)
     ));
     Ok(())

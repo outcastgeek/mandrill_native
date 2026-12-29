@@ -9,7 +9,8 @@ use crate::abi::{
 };
 use crate::ffi::{BridgeResult, read_slice_utf8};
 use crate::runtime::MandrillRuntimeEnv;
-use effect::{Effect, effect_try_future};
+use crate::sql_telemetry::mandrill_status_code_str;
+use effect::{Effect, LogLevel, effect_try_future};
 use effect_sql::sqlx::migrate::{Migration, MigrationType};
 use effect_sql::sqlx::{AssertSqlSafe, SqlSafeStr};
 use effect_sql::{
@@ -17,9 +18,67 @@ use effect_sql::{
     MigrationStep, NativeFuture, Rollback, SQLX_JOURNAL, SqlError, SqlKernel,
     SqlVerificationQuery, SqlVerifier,
 };
+use effect_tracing::SinkFieldValue;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// Metadata for structured `effect_sql::migration` events.
+pub struct MigrationLogEntry {
+    pub version: i64,
+    pub name: String,
+    pub no_tx: bool,
+}
+
+/// Emit `sql.migrate.applied` (`INFO`) on target `effect_sql::migration` (zero-alloc borrowed).
+pub fn log_migration_applied(
+    env: &MandrillRuntimeEnv,
+    dir: &'static str,
+    entry: &MigrationLogEntry,
+    dur_ms: f64,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Info,
+        "effect_sql::migration",
+        "sql.migrate.applied",
+        &[
+            ("dir", SinkFieldValue::Str(dir)),
+            ("version", SinkFieldValue::I64(entry.version)),
+            ("name", SinkFieldValue::Str(&entry.name)),
+            ("no_tx", SinkFieldValue::Bool(entry.no_tx)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+}
+
+/// Emit `sql.migrate.failed` (`ERROR`) on target `effect_sql::migration` (zero-alloc borrowed).
+pub fn log_migration_failed(
+    env: &MandrillRuntimeEnv,
+    dir: &'static str,
+    entry: Option<&MigrationLogEntry>,
+    status: MandrillStatus,
+    dur_ms: f64,
+) {
+    let code = mandrill_status_code_str(status);
+    let (version, name, no_tx) = entry.map_or((0_i64, "", false), |e| {
+        (e.version, e.name.as_str(), e.no_tx)
+    });
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_sql::migration",
+        "sql.migrate.failed",
+        &[
+            ("dir", SinkFieldValue::Str(dir)),
+            ("version", SinkFieldValue::I64(version)),
+            ("name", SinkFieldValue::Str(name)),
+            ("no_tx", SinkFieldValue::Bool(no_tx)),
+            ("code", SinkFieldValue::Str(code)),
+            ("err", SinkFieldValue::Str(code)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+}
 
 const MAX_JOURNAL_NAME_BYTES: usize = 128;
 
@@ -212,14 +271,27 @@ pub fn verify_catalog_effect(
     catalog: MigrationCatalog,
     queries: Vec<SqlVerificationQuery>,
     verify_reversibility: bool,
+    env: Arc<MandrillRuntimeEnv>,
 ) -> Effect<MandrillSqlVerificationReport, MandrillStatus, MandrillRuntimeEnv> {
     effect_try_future! {
         once;
         body: move |_cancel| async move {
-            let report =
-                SqlVerifier::verify_catalog_and_queries(catalog, &queries, verify_reversibility)
-                    .await
-                    .map_err(|e| crate::sql::map_sql_error(&e))?;
+            let started = Instant::now();
+            let report = match SqlVerifier::verify_catalog_and_queries(
+                catalog,
+                &queries,
+                verify_reversibility,
+            )
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => {
+                    let st = crate::sql::map_sql_error(&e);
+                    let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                    log_migration_failed(&env, "verify", None, st, dur_ms);
+                    return Err(st);
+                }
+            };
             Ok(MandrillSqlVerificationReport {
                 migrations_applied: u64::try_from(report.migrations_applied).unwrap_or(u64::MAX),
                 queries_verified: u64::try_from(report.queries_verified).unwrap_or(u64::MAX),

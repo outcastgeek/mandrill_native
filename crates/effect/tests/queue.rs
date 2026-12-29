@@ -1,5 +1,4 @@
-#[path = "support/scope_memory.rs"]
-mod scope_memory;
+use tasks::scope_memory;
 use effect::{effect, effect_future, effect_map, effect_resource, effect_scope};
 extern crate effect as fx;
 
@@ -80,7 +79,7 @@ enum Marker {
 struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 
 /// Creates a tracked payload carrying the marker used to distinguish transfers.
-fn payload(marker: Marker) -> Payload {
+const fn payload(marker: Marker) -> Payload {
     Payload(Cell::new(marker))
 }
 /// Offers the marked payload and requires the offer to complete successfully.
@@ -335,6 +334,7 @@ fn shutdown_drain_retains_only_committed_buffer_and_rejects_pending_and_future_o
 /// Checks that discard shutdown releases buffered values and wakes takers, including after drain shutdown.
 fn shutdown_discards_buffer_wakes_all_takers_and_can_discard_after_an_earlier_drain()
 -> Result<(), String> {
+    const WAITERS: usize = 32; // Explicit shutdown notification coverage, never a queue default.
     let queue = AsyncQueue::new(bounded(2));
     offer(&queue, Marker::First);
     offer(&queue, Marker::Second);
@@ -358,7 +358,6 @@ fn shutdown_discards_buffer_wakes_all_takers_and_can_discard_after_an_earlier_dr
     );
 
     let queue: AsyncQueue<Payload> = AsyncQueue::new(QueueCapacity::Rendezvous);
-    const WAITERS: usize = 32; // Explicit shutdown notification coverage, never a queue default.
     let mut waiters = Vec::new();
     for _ in 0..WAITERS {
         let mut waiter = Box::pin(queue.take().run(Arc::new(())));
@@ -380,7 +379,7 @@ fn shutdown_discards_buffer_wakes_all_takers_and_can_discard_after_an_earlier_dr
 fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
 -> Result<(), String> {
     let make: Effect<AsyncQueue<Payload>, QueueError> = AsyncQueue::make(QueueCapacity::Unbounded);
-    let first = success(block_on(make.clone().run(Arc::new(()))))?;
+    let first = success(block_on(make.run(Arc::new(()))))?;
     let second = success(block_on(make.run(Arc::new(()))))?;
     let calls = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&calls);
@@ -392,12 +391,12 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
     let cancelled = Arc::new(Cancellation::try_new().map_err(|error| error.to_string())?);
     assert!(cancelled.request());
     assert_eq!(
-        block_on(offering.clone().run_cancellable(cancelled)),
+        block_on(offering.run_cancellable(cancelled)),
         Exit::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        block_on(offering.clone().run(Arc::new(
+        block_on(offering.run(Arc::new(
             Cancellation::try_new().map_err(|error| error.to_string())?
         ))),
         Exit::Success(())
@@ -418,11 +417,11 @@ fn queue_construction_and_offer_factories_are_lazy_reusable_and_precancel_safe()
     let cancelled = Arc::new(Cancellation::try_new().map_err(|error| error.to_string())?);
     assert!(cancelled.request());
     assert_eq!(
-        block_on(candidate.clone().run_cancellable(cancelled)),
+        block_on(candidate.run_cancellable(cancelled)),
         Exit::Interrupted
     );
     assert_eq!(
-        block_on(candidate.clone().run(Arc::new(
+        block_on(candidate.run(Arc::new(
             Cancellation::try_new().map_err(|error| error.to_string())?
         ))),
         Exit::Success(())
@@ -513,6 +512,7 @@ impl Drop for DropGate {
                 .wait(release)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        drop(release);
     }
 }
 struct ReleaseGate(Arc<(Mutex<bool>, Condvar)>);
@@ -537,12 +537,15 @@ fn shutdown_notifies_waiters_and_releases_the_gate_before_discarded_payload_dest
     let released = Arc::new((Mutex::new(false), Condvar::new()));
     let release = ReleaseGate(Arc::clone(&released));
     let queue = AsyncQueue::new(bounded(1));
+    let drop_entered = entered
+        .try_clone()
+        .map_err(|error| format!("test clone: {error:?}"))?;
     assert_eq!(
         block_on(
             queue
                 .offer(Value {
                     _gate: Some(DropGate {
-                        entered: entered.try_clone().expect("test clone"),
+                        entered: drop_entered,
                         release: released
                     })
                 })
@@ -558,7 +561,12 @@ fn shutdown_notifies_waiters_and_releases_the_gate_before_discarded_payload_dest
         assert!(send.send(block_on(shutdown.run(Arc::new(())))).is_ok());
     });
     let entered_wait = effect_future! { body: move |_| {
-        let entered = entered.try_clone().expect("test clone");
+        let entered = match entered.try_clone() {
+            Ok(entered) => entered,
+            Err(error) => {
+                std::panic::resume_unwind(Box::new(format!("test clone: {error:?}")));
+            }
+        };
         async move { let _ = entered.cancelled().await; }
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
@@ -623,7 +631,7 @@ fn explicit_cloned_offers_are_reusable_and_capacity_conversion_is_const_evaluate
     let queue = AsyncQueue::new(UNBOUNDED);
     let offering = queue.offer_cloned(String::from("payload"));
     assert_eq!(
-        block_on(offering.clone().run(Arc::new(()))),
+        block_on(offering.run(Arc::new(()))),
         Exit::Success(())
     );
     assert_eq!(block_on(offering.run(Arc::new(()))), Exit::Success(()));
@@ -753,8 +761,8 @@ fn advance_to_completion_or_native_wait<F: Future + ?Sized>(
     mut future: std::pin::Pin<&mut F>,
 ) -> Option<F::Output> {
     let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&wakes));
-    let mut context = Context::from_waker(&waker);
+    let poll_waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&poll_waker);
     let deadline = Instant::now() + DEADLOCK_DEADLINE;
     loop {
         let before = wakes.0.load(Ordering::SeqCst);
@@ -762,7 +770,7 @@ fn advance_to_completion_or_native_wait<F: Future + ?Sized>(
             std::task::Poll::Ready(outcome) => return Some(outcome),
             std::task::Poll::Pending if wakes.0.load(Ordering::SeqCst) == before => return None,
             std::task::Poll::Pending => {
-                assert!(Instant::now() < deadline, "native queue wait not reached")
+                assert!(Instant::now() < deadline, "native queue wait not reached");
             }
         }
     }
@@ -793,23 +801,20 @@ fn matching_racing_cancellation_either_commits_once_or_leaves_the_offer_for_a_ne
         let returned = worker.join();
         assert!(returned.is_ok());
         if let Ok((future, outcome)) = returned {
-            match outcome {
-                Some(outcome) => {
-                    assert_eq!(outcome, Exit::Success(()));
-                    drop(future);
-                    // A committed transfer is consumed, even though cancellation
-                    // masks the original taker's publication. Never redeliver it.
-                    let mut next = Box::pin(queue.take().run(Arc::new(())));
-                    suspension::suspended(next.as_mut());
-                    offer(&queue, Marker::Second);
-                    assert_eq!(block_on(next), Exit::Success(payload(Marker::Second)));
-                }
-                None => {
-                    // Cancellation removed the original waiter first. The first
-                    // value remains a pending offer and commits to this new take.
-                    take(&queue, Marker::First);
-                    assert_eq!(block_on(future), Exit::Success(()));
-                }
+            if let Some(outcome) = outcome {
+                assert_eq!(outcome, Exit::Success(()));
+                drop(future);
+                // A committed transfer is consumed, even though cancellation
+                // masks the original taker's publication. Never redeliver it.
+                let mut next = Box::pin(queue.take().run(Arc::new(())));
+                suspension::suspended(next.as_mut());
+                offer(&queue, Marker::Second);
+                assert_eq!(block_on(next), Exit::Success(payload(Marker::Second)));
+            } else {
+                // Cancellation removed the original waiter first. The first
+                // value remains a pending offer and commits to this new take.
+                take(&queue, Marker::First);
+                assert_eq!(block_on(future), Exit::Success(()));
             }
         }
         assert_eq!(block_on(original), Exit::Interrupted);
@@ -823,7 +828,10 @@ struct SuspendedTasks {
 }
 impl TaskSpawner for SuspendedTasks {
     fn spawn(&self, task: ScheduledTask) -> Result<(), Defect> {
-        let entered = self.entered.try_clone().expect("test clone");
+        let entered = self
+            .entered
+            .try_clone()
+            .map_err(|error| Defect::new(format!("test clone: {error:?}")))?;
         let worker = std::thread::Builder::new()
             .spawn(move || {
                 let mut task = Box::pin(task);
@@ -853,25 +861,36 @@ fn scope_closure_cancels_and_joins_a_child_actually_blocked_on_queue_offer() -> 
         entered: Cancellation::try_new().map_err(|error| error.to_string())?,
         worker: Mutex::new(None),
     });
-    let entered = env.entered.try_clone().expect("test clone");
+    let entered = env
+        .entered
+        .try_clone()
+        .map_err(|error| format!("test clone: {error:?}"))?;
     let queue = AsyncQueue::new(QueueCapacity::Rendezvous);
     let offered = queue.clone();
-    let funding =
-        scope_memory::ScopeMemory::prepare_parallel(8, 4).expect("fixture scope authority");
+    let funding = scope_memory::ScopeMemory::prepare_parallel(8, 4)
+        .map_err(|error| format!("fixture scope authority: {error:?}"))?;
     let storage = funding
-        .construction(|error| panic!("fixture storage exhausted: {error}"))
-        .expect("fixture construction");
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!("fixture storage exhausted: {error}")))
+        })
+        .map_err(|error| format!("fixture construction: {error:?}"))?;
     let program = effect_scope! {
         storage: &storage, execution: &funding.execution,
     body: move |scope| {
-            let entered = entered.try_clone().expect("test clone");
+            let entered = entered.try_clone().unwrap_or_else(|error| {
+                std::panic::resume_unwind(Box::new(format!("test clone: {error:?}")))
+            });
             effect! {
      bind;
      program: effect_scope! { fork; scope: scope, program: offered.offer(payload(Marker::First)), },
      body: move |_fiber| {
-                    let entered = entered.try_clone().expect("test clone");
+                    let entered = entered.try_clone().unwrap_or_else(|error| {
+                        std::panic::resume_unwind(Box::new(format!("test clone: {error:?}")))
+                    });
                     effect_future! { body: move |_| {
-                        let entered = entered.try_clone().expect("test clone");
+                        let entered = entered.try_clone().unwrap_or_else(|error| {
+                            std::panic::resume_unwind(Box::new(format!("test clone: {error:?}")))
+                        });
                         async move { let _ = entered.cancelled().await; }
                     }, }
                 },

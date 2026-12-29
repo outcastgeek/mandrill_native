@@ -7,14 +7,15 @@ use crate::engines_a::{exact_payload_demand, prepare_engine_region};
 use crate::engines_a_abi::MandrillStmConfig;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, usize_to_i64_sat};
 use effect::memory::{FixedIndex, FixedVector, Memory, MetadataLock, RegionId};
 use effect::transactional::{
     HasTransactionDomain, PreparedTransactionCapacity, PreparedTxQueue, PreparedTxQueueCapacity,
     PreparedTxQueueStorage, PreparedTxRef, PreparedTxValue, PreparedTxValuePool, Transaction,
     TransactionDomain, TransactionDomainError, TransactionError, TransactionPolicy, TxValue,
 };
-use effect::{Exit, effect_provide_some, transaction};
+use effect::{Exit, LogLevel, effect_provide_some, transaction};
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::fixed_index_demand;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -266,7 +267,24 @@ impl StmHandle {
             .map_err(|e| (map_memory_status(e), label))?;
         match exit {
             Exit::Success(val) => Ok(val),
-            Exit::Fail(err) => Err((map_tx_error(&err), label)),
+            Exit::Fail(err) => {
+                if matches!(err, TransactionError::ConflictLimit) {
+                    let max_conflicts = self.policy.max_conflicts.get();
+                    rt.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect::stm",
+                        "stm.retry.exhausted",
+                        &[
+                            (
+                                "max_conflicts",
+                                SinkFieldValue::I64(usize_to_i64_sat(max_conflicts)),
+                            ),
+                            ("op", SinkFieldValue::Str(label)),
+                        ],
+                    );
+                }
+                Err((map_tx_error(&err), label))
+            }
             Exit::Interrupted => Err((MandrillStatus::Cancelled, label)),
             Exit::Die(d) => Err((map_defect_status(&d), label)),
             Exit::FinalizationFailed(_) => Err((MandrillStatus::InternalDefect, label)),

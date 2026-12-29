@@ -11,7 +11,7 @@ struct DropCheck {
     /// Records whether the hub gate was available during destruction.
     outside_gate: Arc<AtomicBool>,
     /// Retained hub owner used to probe the state gate.
-    hub: HubOwner<DropCheck>,
+    hub: HubOwner<Self>,
 }
 impl Drop for DropCheck {
     /// Probe the gate and record payload retirement.
@@ -26,6 +26,32 @@ impl Drop for DropCheck {
 /// Check that shutdown refusal precedes closing and admitted destruction runs outside the gate.
 fn regional_shutdown_refuses_before_close_then_drops_outside_gate_without_allocating()
 -> Result<(), Box<dyn std::error::Error>> {
+    let (hub, _subscription, publication, short, admitted, _memory) = prepare_shutdown_fixture()?;
+    let drops = Arc::new(AtomicUsize::new(0));
+    let outside_gate = Arc::new(AtomicBool::new(false));
+    let value = DropCheck {
+        drops: drops.clone(),
+        outside_gate: outside_gate.clone(),
+        hub: hub.hub.inner.try_clone()?,
+    };
+    let (result, allocations) = counted_test_allocations(|| {
+        exercise_shutdown_refusal(&hub, &publication, &short, &admitted, value, &drops, &outside_gate)
+    });
+    result?;
+    assert_eq!(allocations, 0);
+    Ok(())
+}
+
+type ShutdownFixture = (
+    CallbackPubSub<DropCheck>,
+    Subscription<DropCheck>,
+    PubSubPublicationStorage<DropCheck>,
+    PubSubShutdownStorage<DropCheck>,
+    PubSubShutdownStorage<DropCheck>,
+    crate::memory::PreparedMemory<'static>,
+);
+
+fn prepare_shutdown_fixture() -> Result<ShutdownFixture, Box<dyn std::error::Error>> {
     let region = RegionId(0);
     let bytes = Bytes::new(256 * 1024);
     let memory = MemoryPlan::new(
@@ -58,7 +84,7 @@ fn regional_shutdown_refuses_before_close_then_drops_outside_gate_without_alloca
         1,
         std::alloc::Layout::new::<SubscriptionInner<DropCheck>>(),
     )?;
-    let _subscription = hub.hub.subscribe_now_regional(
+    let subscription = hub.hub.subscribe_now_regional(
         metadata.reserve()?,
         delivery.buffers.try_checkout()?,
         PubSubError::Memory,
@@ -90,65 +116,65 @@ fn regional_shutdown_refuses_before_close_then_drops_outside_gate_without_alloca
             retired_values: 1,
         },
     )?;
-    let drops = Arc::new(AtomicUsize::new(0));
-    let outside_gate = Arc::new(AtomicBool::new(false));
-    let value = DropCheck {
-        drops: drops.clone(),
-        outside_gate: outside_gate.clone(),
-        hub: hub.hub.inner.try_clone()?,
-    };
-    let (result, allocations) = counted_test_allocations(|| {
-        assert!(matches!(
-            hub.try_publish_with_storage(&publication, value),
-            Ok(CallbackPublish::Accepted(_))
-        ));
-        assert!(matches!(
-            hub.hub.inner.shutdown_now(
-                PubSubShutdown::Discard,
-                Some(short.reserve(&hub.hub.inner)?)
-            ),
-            Err(PubSubError::Memory(MemoryError::NoSlot))
-        ));
-        assert!(matches!(
-            hub.hub.inner.shutdown_now(PubSubShutdown::Discard, None),
-            Err(PubSubError::Memory(MemoryError::MissingRuntimeStorage))
-        ));
-        {
-            let state = hub
-                .hub
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(!state.closed);
-            assert_eq!(
-                state
-                    .subscribers
-                    .values()
-                    .next()
-                    .map(|subscriber| subscriber.buffered.len()),
-                Some(1)
-            );
-        }
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        assert!(hub.hub.inner.shutdown_now(
+    Ok((hub, subscription, publication, short, admitted, memory))
+}
+
+fn exercise_shutdown_refusal(
+    hub: &CallbackPubSub<DropCheck>,
+    publication: &PubSubPublicationStorage<DropCheck>,
+    short: &PubSubShutdownStorage<DropCheck>,
+    admitted: &PubSubShutdownStorage<DropCheck>,
+    value: DropCheck,
+    drops: &AtomicUsize,
+    outside_gate: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        hub.try_publish_with_storage(publication, value),
+        Ok(CallbackPublish::Accepted(_))
+    ));
+    assert!(matches!(
+        hub.hub.inner.shutdown_now(
             PubSubShutdown::Discard,
-            Some(admitted.reserve(&hub.hub.inner)?)
-        )?);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert!(outside_gate.load(Ordering::Relaxed));
-        let held_cleanup = admitted.reserve(&hub.hub.inner)?;
-        assert!(!admitted.close(&hub.hub.inner, PubSubShutdown::Discard)?);
-        drop(held_cleanup);
-        assert!(!hub.hub.inner.shutdown_now(
-            PubSubShutdown::Discard,
-            Some(admitted.reserve(&hub.hub.inner)?)
-        )?);
-        drop(publication.payloads.reserve::<DropCheck>()?);
-        Ok::<_, Box<dyn std::error::Error>>(())
-    });
-    result?;
-    assert_eq!(allocations, 0);
+            Some(short.reserve(&hub.hub.inner)?)
+        ),
+        Err(PubSubError::Memory(MemoryError::NoSlot))
+    ));
+    assert!(matches!(
+        hub.hub.inner.shutdown_now(PubSubShutdown::Discard, None),
+        Err(PubSubError::Memory(MemoryError::MissingRuntimeStorage))
+    ));
+    {
+        let state = hub
+            .hub
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.closed);
+        assert_eq!(
+            state
+                .subscribers
+                .values()
+                .next()
+                .map(|subscriber| subscriber.buffered.len()),
+            Some(1)
+        );
+    }
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert!(hub.hub.inner.shutdown_now(
+        PubSubShutdown::Discard,
+        Some(admitted.reserve(&hub.hub.inner)?)
+    )?);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(outside_gate.load(Ordering::Relaxed));
+    let held_cleanup = admitted.reserve(&hub.hub.inner)?;
+    assert!(!admitted.close(&hub.hub.inner, PubSubShutdown::Discard)?);
+    drop(held_cleanup);
+    assert!(!hub.hub.inner.shutdown_now(
+        PubSubShutdown::Discard,
+        Some(admitted.reserve(&hub.hub.inner)?)
+    )?);
+    drop(publication.payloads.reserve::<DropCheck>()?);
     Ok(())
 }
 

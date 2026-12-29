@@ -76,6 +76,13 @@ This rule applies throughout this repository: implementation, planning, delegati
 - If a genuine language, compiler, or external runtime limitation forces a non-ideal tradeoff, state the exact constraint explicitly before implementing it rather than silently introducing a compromised design.
 - **Rationale:** Building directly into the right modular layout and getting fundamental architecture, ownership, and concurrency boundaries right on the first pass eliminates hours of post-hoc shuffling and costly rewrites, protecting both code quality and the user's time and token budget.
 
+# Make Invalid Things Impossible to Compile
+
+**THIS IS AN ABSOLUTE, NON-NEGOTIABLE RULE.**
+
+- “Make invalid things impossible to compile” means rejecting all statically decidable misuse through the public DSL and representing valid construction states in types.
+- Never punt a statically decidable invariant (such as escaping arena-borrowed slices/pointers, exposing manual reset on a runtime-owned arena, allowing callers to construct or copy slab/frame backing storage by value, using unsealed memory during execution, or under-budgeted compile-time plans) to runtime assertions, Debug byte-poisoning, or programmer discipline when types, private constructors, opaque handles, `comptime` checks, or typestate encoding can reject it at compile time.
+
 # Effect-First Library Usage (Rust, Common Lisp/Coalton, & Mojo)
 
 **Core Workspace Purpose:** The whole point of this workspace is **`Effect<A, E, R>` from the bottom up** — across every Rust crate, runtime/bridge, Common Lisp/Coalton package, Mojo package, and application — so that **all application resources (memory regions, concurrency, handles, connections, timers, security grants) are explicitly budgeted inside `R`** and code can be written with **near-mathematical correctness**. Every non-Effect bypass undermines the fundamental reason this repository exists.

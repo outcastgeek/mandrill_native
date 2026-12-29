@@ -9065,14 +9065,194 @@ mod owned_statement_factory_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    /// Drive an asynchronous client unit test on an explicit current-thread Tokio reactor.
+    fn run_async<T>(
+        future: impl std::future::Future<Output = Result<T, SqlError>>,
+    ) -> Result<T, SqlError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| SqlError::Configuration(error.to_string()))?;
+        runtime.block_on(future)
+    }
+
+    /// Fixture environment supplying the configured SQL client service.
+    struct ServiceQueryEnvironment {
+        /// SQL client capability retained by the scoped operation.
+        client: SqlClient,
+    }
+    impl HasSqlClient for ServiceQueryEnvironment {
+        /// Borrow the configured client for the scoped lease operation.
+        fn sql_client(&self) -> &SqlClient {
+            &self.client
+        }
+    }
+
+    /// Prepared regional pools and execution frames for service-selected query tests.
+    struct ServiceQueryFixture {
+        /// Backing regional memory kept alive across all fixture operations.
+        _memory: effect::memory::PreparedMemory<'static>,
+        /// Shared recipe pool backing client construction and exhaustion checks.
+        recipes: FramePool<'static>,
+        /// Effect construction handle bound to `recipes`.
+        storage: effect::EffectConstruction<ServiceQueryEnvironment, SqlError>,
+        /// Interpreter work, cleanup, and cancellation frames.
+        frames: effect::memory::RunFrames,
+        /// Prepared query staging and output pool.
+        query_memory: crate::PreparedSqlQueryMemory<()>,
+    }
+
+    /// Allocate the bounded regional pools used by service query refusal and visibility checks.
+    fn prepare_service_query_fixture() -> Result<ServiceQueryFixture, SqlError> {
+        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+        let region = RegionId(0);
+        let bytes = Bytes::new(1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )
+        .and_then(|plan| plan.metadata(region))
+        .and_then(|plan| plan.alignment(64))
+        .and_then(MemoryPlan::prepare)
+        .map_err(SqlError::Memory)?;
+        let layout = std::alloc::Layout::from_size_align(8192, 64)
+            .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
+        let recipes = memory.frames(region, 8, layout).map_err(SqlError::Memory)?;
+        let storage = effect! {construction;pool:&recipes,on_capacity:SqlError::Memory,}
+            .map_err(SqlError::Memory)?;
+        let frames = RunFrames::new(
+            memory
+                .frames(region, 32, layout)
+                .map_err(SqlError::Memory)?,
+            memory.frames(region, 8, layout).map_err(SqlError::Memory)?,
+        )
+        .and_then(|frames| frames.with_cancellation(&memory, region, 4, 4))
+        .map_err(SqlError::Memory)?;
+        let cleanup = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<SqlError>::prepare(&memory, region, 2, 4)
+                .map_err(SqlError::Memory)?,
+            memory
+                .frames(
+                    region,
+                    4,
+                    effect::PreparedCleanupPool::<SqlError>::frame_layout(),
+                )
+                .map_err(SqlError::Memory)?,
+        );
+        let panics = effect::PreparedPanicPool::prepare(
+            &memory,
+            region,
+            effect::PreparedPanicConfig {
+                slots: 7,
+                bytes_per_message: Bytes::new(128),
+                overflow: effect::PanicMessageOverflow::Utf8Prefix,
+            },
+        )
+        .map_err(SqlError::Memory)?;
+        let query_memory = crate::PreparedSqlQueryMemory::<()>::prepare(
+            &memory,
+            region,
+            crate::PreparedSqlQueryCapacity {
+                runs: 1,
+                native_rows: 2,
+                decoded_rows: 2,
+            },
+            &panics,
+            &cleanup,
+        )
+        .map_err(SqlError::Memory)?;
+        Ok(ServiceQueryFixture {
+            _memory: memory,
+            recipes,
+            storage,
+            frames,
+            query_memory,
+        })
+    }
+
+    /// Verify that transaction and session lease queries observe uncommitted writes and roll back cleanly.
+    async fn verify_lease_queries_keep_transaction_visibility(
+        env: &Arc<ServiceQueryEnvironment>,
+        fixture: &ServiceQueryFixture,
+        pool: &TursoPool,
+    ) -> Result<(), SqlError> {
+        let root = env.client.kernel.session().await?;
+        root.execute(sql! {text:"CREATE TABLE lease_write(value INTEGER)",}?)
+            .await?;
+        let native_tx = root.begin().await?;
+        native_tx
+            .execute(sql! {text:"INSERT INTO lease_write VALUES (7)",}?)
+            .await?;
+        let transaction = SqlTransaction {
+            session: native_tx.try_clone_prepared().map_err(SqlError::Memory)?,
+        };
+        let session = SqlSession {
+            session: native_tx.try_clone_prepared().map_err(SqlError::Memory)?,
+        };
+        let decoder: RowDecoder<(), ServiceQueryEnvironment> =
+            row! {project:|_|Ok::<(),crate::RowError>(()),};
+        let transaction_query = sql! {query;client:transaction,storage:&fixture.storage,memory:&fixture.query_memory,statement:||sql!{text:"SELECT value FROM lease_write",},decoder:decoder,};
+        match transaction_query
+            .run_with_frames(
+                env.clone(),
+                fixture.frames.try_clone().map_err(SqlError::Memory)?,
+            )
+            .await
+        {
+            Exit::Success(rows) => assert_eq!(rows.len(), 1),
+            other @ (Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
+                return Err(SqlError::NativeInvocation(Box::new(
+                    other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
+                )));
+            }
+        }
+        drop(transaction_query);
+        let decoder: RowDecoder<(), ServiceQueryEnvironment> =
+            row! {project:|_|Ok::<(),crate::RowError>(()),};
+        let session_query = sql! {query;client:session,storage:&fixture.storage,memory:&fixture.query_memory,statement:||sql!{text:"SELECT value FROM lease_write",},decoder:decoder,};
+        match session_query
+            .run_with_frames(
+                env.clone(),
+                fixture.frames.try_clone().map_err(SqlError::Memory)?,
+            )
+            .await
+        {
+            Exit::Success(rows) => assert_eq!(rows.len(), 1),
+            other @ (Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_)) => {
+                return Err(SqlError::NativeInvocation(Box::new(
+                    other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
+                )));
+            }
+        }
+        drop(session_query);
+        native_tx.rollback().await?;
+        root.close().await?;
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM lease_write")
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 0);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "verifies cold execute, first, and query admission/abandonment contracts together"
     )]
     /// Verify that constructing or abandoning a client command leaves the provider and factory untouched.
-    async fn normal_client_execute_construction_and_abandonment_are_cold_and_inert()
+    fn normal_client_execute_construction_and_abandonment_are_cold_and_inert()
     -> Result<(), SqlError> {
+        run_async(async {
         use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let region = RegionId(0);
@@ -9228,203 +9408,90 @@ mod owned_statement_factory_tests {
         assert_eq!(client_recipes.active(), 0);
 
         Ok(())
+        })
     }
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies refusal ordering and transaction/session lease query visibility"
-    )]
+    #[test]
     /// Verify construction refusal precedes factory invocation and that lease queries retain transaction visibility.
-    async fn service_construction_refuses_before_factory_and_lease_queries_keep_transaction_visibility()
+    fn service_construction_refuses_before_factory_and_lease_queries_keep_transaction_visibility()
     -> Result<(), SqlError> {
-        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        /// Fixture environment supplying the configured SQL client service.
-        struct Environment {
-            /// SQL client capability retained by the scoped operation.
-            client: SqlClient,
-        }
-        impl HasSqlClient for Environment {
-            /// Borrow the configured client for the scoped lease operation.
-            fn sql_client(&self) -> &SqlClient {
-                &self.client
+        run_async(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let fixture = prepare_service_query_fixture()?;
+            let pool = sqlx::TursoPoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::TursoConnectOptions::new())
+                .await?;
+            let env = Arc::new(ServiceQueryEnvironment {
+                client: SqlClient::new(
+                    pool.clone(),
+                    fixture.recipes.try_clone().map_err(SqlError::Memory)?,
+                ),
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (positive, allocations) =
+                crate::row::carrier_tests::counted(|| std::hint::black_box(Arc::new(17_u64)));
+            assert!(allocations > 0);
+            drop(positive);
+            let selected = calls.clone();
+            let decoder: RowDecoder<(), ServiceQueryEnvironment> =
+                row! {project:|_|Ok::<(),crate::RowError>(()),};
+            let (program, allocations) = crate::row::carrier_tests::counted(|| {
+                sql! {query;storage:&fixture.storage,memory:&fixture.query_memory,
+                statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,}
+            });
+            assert_eq!(allocations, 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            drop(program);
+            let mut held = Vec::new();
+            while let Ok(slot) = fixture.recipes.reserve::<u8>() {
+                held.push(slot);
             }
-        }
-        let region = RegionId(0);
-        let bytes = Bytes::new(1024 * 1024);
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )
-        .and_then(|plan| plan.metadata(region))
-        .and_then(|plan| plan.alignment(64))
-        .and_then(MemoryPlan::prepare)
-        .map_err(SqlError::Memory)?;
-        let layout = std::alloc::Layout::from_size_align(8192, 64)
-            .map_err(|_| SqlError::Memory(MemoryError::InvalidLayout))?;
-        let recipes = memory.frames(region, 8, layout).map_err(SqlError::Memory)?;
-        let storage = effect! {construction;pool:&recipes,on_capacity:SqlError::Memory,}
-            .map_err(SqlError::Memory)?;
-        let frames = RunFrames::new(
-            memory
-                .frames(region, 32, layout)
-                .map_err(SqlError::Memory)?,
-            memory.frames(region, 8, layout).map_err(SqlError::Memory)?,
-        )
-        .and_then(|frames| frames.with_cancellation(&memory, region, 4, 4))
-        .map_err(SqlError::Memory)?;
-        let cleanup = effect::PreparedCleanupConfig::new(
-            effect::PreparedCleanupPool::<SqlError>::prepare(&memory, region, 2, 4)
-                .map_err(SqlError::Memory)?,
-            memory
-                .frames(
-                    region,
-                    4,
-                    effect::PreparedCleanupPool::<SqlError>::frame_layout(),
+            let selected = calls.clone();
+            let decoder: RowDecoder<(), ServiceQueryEnvironment> =
+                row! {project:|_|Ok::<(),crate::RowError>(()),};
+            let (refused, allocations) = crate::row::carrier_tests::counted(|| {
+                sql! {query;storage:&fixture.storage,memory:&fixture.query_memory,
+                statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,}
+            });
+            assert_eq!(allocations, 0);
+            assert!(matches!(
+                refused
+                    .run_with_frames(
+                        env.clone(),
+                        fixture.frames.try_clone().map_err(SqlError::Memory)?,
+                    )
+                    .await,
+                Exit::Fail(SqlError::Memory(MemoryError::NoSlot))
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            drop(held);
+            drop(refused);
+            let selected = calls.clone();
+            let decoder: RowDecoder<(), ServiceQueryEnvironment> =
+                row! {project:|_|Ok::<(),crate::RowError>(()),};
+            let service_query = sql! {query;storage:&fixture.storage,memory:&fixture.query_memory,
+            statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,};
+            match service_query
+                .run_with_frames(
+                    env.clone(),
+                    fixture.frames.try_clone().map_err(SqlError::Memory)?,
                 )
-                .map_err(SqlError::Memory)?,
-        );
-        let panics = effect::PreparedPanicPool::prepare(
-            &memory,
-            region,
-            effect::PreparedPanicConfig {
-                slots: 7,
-                bytes_per_message: Bytes::new(128),
-                overflow: effect::PanicMessageOverflow::Utf8Prefix,
-            },
-        )
-        .map_err(SqlError::Memory)?;
-        let query_memory = crate::PreparedSqlQueryMemory::<()>::prepare(
-            &memory,
-            region,
-            crate::PreparedSqlQueryCapacity {
-                runs: 1,
-                native_rows: 2,
-                decoded_rows: 2,
-            },
-            &panics,
-            &cleanup,
-        )
-        .map_err(SqlError::Memory)?;
-        let pool = sqlx::TursoPoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::TursoConnectOptions::new())
-            .await?;
-        let env = Arc::new(Environment {
-            client: SqlClient::new(pool.clone(), recipes.try_clone().map_err(SqlError::Memory)?),
-        });
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (positive, allocations) =
-            crate::row::carrier_tests::counted(|| std::hint::black_box(Arc::new(17_u64)));
-        assert!(allocations > 0);
-        drop(positive);
-        let selected = calls.clone();
-        let decoder: RowDecoder<(), Environment> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let (program, allocations) = crate::row::carrier_tests::counted(|| {
-            sql! {query;storage:&storage,memory:&query_memory,
-            statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,}
-        });
-        assert_eq!(allocations, 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        drop(program);
-        let mut held = Vec::new();
-        while let Ok(slot) = recipes.reserve::<u8>() {
-            held.push(slot);
-        }
-        let selected = calls.clone();
-        let decoder: RowDecoder<(), Environment> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let (refused, allocations) = crate::row::carrier_tests::counted(|| {
-            sql! {query;storage:&storage,memory:&query_memory,
-            statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,}
-        });
-        assert_eq!(allocations, 0);
-        assert!(matches!(
-            refused
-                .run_with_frames(env.clone(), frames.try_clone().map_err(SqlError::Memory)?)
-                .await,
-            Exit::Fail(SqlError::Memory(MemoryError::NoSlot))
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        drop(held);
-        drop(refused);
-        let selected = calls.clone();
-        let decoder: RowDecoder<(), Environment> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let service_query = sql! {query;storage:&storage,memory:&query_memory,
-        statement:move||{selected.fetch_add(1,Ordering::SeqCst);sql!{text:"SELECT 1",}},decoder:decoder,};
-        match service_query
-            .run_with_frames(env.clone(), frames.try_clone().map_err(SqlError::Memory)?)
-            .await
-        {
-            Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other @ (Exit::Fail(_)
-            | Exit::Die(_)
-            | Exit::Interrupted
-            | Exit::FinalizationFailed(_)) => {
-                return Err(SqlError::NativeInvocation(Box::new(
-                    other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
-                )));
+                .await
+            {
+                Exit::Success(rows) => assert_eq!(rows.len(), 1),
+                other @ (Exit::Fail(_)
+                | Exit::Die(_)
+                | Exit::Interrupted
+                | Exit::FinalizationFailed(_)) => {
+                    return Err(SqlError::NativeInvocation(Box::new(
+                        other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
+                    )));
+                }
             }
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        drop(service_query);
-        let root = env.client.kernel.session().await?;
-        root.execute(sql! {text:"CREATE TABLE lease_write(value INTEGER)",}?)
-            .await?;
-        let native_tx = root.begin().await?;
-        native_tx
-            .execute(sql! {text:"INSERT INTO lease_write VALUES (7)",}?)
-            .await?;
-        let transaction = SqlTransaction {
-            session: native_tx.try_clone_prepared().map_err(SqlError::Memory)?,
-        };
-        let session = SqlSession {
-            session: native_tx.try_clone_prepared().map_err(SqlError::Memory)?,
-        };
-        let decoder: RowDecoder<(), Environment> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let transaction_query = sql! {query;client:transaction,storage:&storage,memory:&query_memory,statement:||sql!{text:"SELECT value FROM lease_write",},decoder:decoder,};
-        match transaction_query
-            .run_with_frames(env.clone(), frames.try_clone().map_err(SqlError::Memory)?)
-            .await
-        {
-            Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other @ (Exit::Fail(_)
-            | Exit::Die(_)
-            | Exit::Interrupted
-            | Exit::FinalizationFailed(_)) => {
-                return Err(SqlError::NativeInvocation(Box::new(
-                    other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
-                )));
-            }
-        }
-        drop(transaction_query);
-        let decoder: RowDecoder<(), Environment> = row! {project:|_|Ok::<(),crate::RowError>(()),};
-        let session_query = sql! {query;client:session,storage:&storage,memory:&query_memory,statement:||sql!{text:"SELECT value FROM lease_write",},decoder:decoder,};
-        match session_query
-            .run_with_frames(env.clone(), frames.try_clone().map_err(SqlError::Memory)?)
-            .await
-        {
-            Exit::Success(rows) => assert_eq!(rows.len(), 1),
-            other @ (Exit::Fail(_)
-            | Exit::Die(_)
-            | Exit::Interrupted
-            | Exit::FinalizationFailed(_)) => {
-                return Err(SqlError::NativeInvocation(Box::new(
-                    other.into_failure::<()>().err().ok_or(SqlError::Consumed)?,
-                )));
-            }
-        }
-        drop(session_query);
-        native_tx.rollback().await?;
-        root.close().await?;
-        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM lease_write")
-            .fetch_one(&pool)
-            .await?;
-        assert_eq!(count, 0);
-        pool.close().await;
-        Ok(())
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            drop(service_query);
+            verify_lease_queries_keep_transaction_visibility(&env, &fixture, &pool).await
+        })
     }
     #[test]
     /// Verify that an owned statement transfers exactly once without allocating global control storage.
@@ -9620,13 +9687,14 @@ mod owned_statement_factory_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "verifies upfront frame and recipe demands match runtime query and batch values"
     )]
     /// Verify upfront zero-probe `SqlClient` frame and recipe demands match runtime layouts and frame counts.
-    async fn upfront_client_frame_and_recipe_demands_match_runtime() -> Result<(), SqlError> {
+    fn upfront_client_frame_and_recipe_demands_match_runtime() -> Result<(), SqlError> {
+        run_async(async {
         use effect::memory::RegionId;
         let meta = RegionId(0);
         let data = RegionId(1);
@@ -9763,5 +9831,6 @@ mod owned_statement_factory_tests {
         assert_eq!(observer.active(), 0);
 
         Ok(())
+        })
     }
 }

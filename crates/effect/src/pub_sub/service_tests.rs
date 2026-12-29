@@ -18,7 +18,7 @@ enum RunError<E: std::fmt::Debug> {
     /// Runner storage could not be retained or admitted.
     Memory(/** Physical refusal reported by the prepared fixture. */ MemoryError),
     /// A service effect settled without a successful value.
-    Outcome(/** Complete non-success outcome with its diagnostics. */ Exit<(), E>),
+    Outcome(/** Complete non-success outcome with its diagnostics. */ Box<Exit<(), E>>),
 }
 impl<E: std::fmt::Debug> From<MemoryError> for RunError<E> {
     /// Record a physical refusal without classifying it as a service failure.
@@ -33,23 +33,33 @@ impl<E: std::fmt::Debug> std::fmt::Display for RunError<E> {
     }
 }
 impl<E: std::fmt::Debug> std::error::Error for RunError<E> {}
-/// Drive one service description with the fixture's prepared run frames.
-fn run<A: Send + 'static, E: Send + std::fmt::Debug + 'static, R: Send + Sync + 'static>(
-    program: Effect<A, E, R>,
+/// Drive one service description with the fixture's prepared run frames and return its unboxed exit.
+fn run_exit<A: Send + 'static, E: Send + std::fmt::Debug + 'static, R: Send + Sync + 'static>(
+    program: &Effect<A, E, R>,
     frames: &RunFrames,
     environment: &Arc<R>,
-) -> Result<A, RunError<E>> {
+) -> Result<Exit<A, E>, MemoryError> {
     let mut future = pin!(program.run_with_frames(environment.clone(), frames.try_clone()?));
     for _ in 0..128 {
         match future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            Poll::Ready(outcome) => return outcome.into_failure::<()>().map_err(RunError::Outcome),
+            Poll::Ready(outcome) => return Ok(outcome),
             Poll::Pending => (),
         }
     }
-    Err(RunError::Memory(MemoryError::Busy))
+    Err(MemoryError::Busy)
+}
+/// Drive one service description with the fixture's prepared run frames.
+fn run<A: Send + 'static, E: Send + std::fmt::Debug + 'static, R: Send + Sync + 'static>(
+    program: &Effect<A, E, R>,
+    frames: &RunFrames,
+    environment: &Arc<R>,
+) -> Result<A, RunError<E>> {
+    run_exit(program, frames, environment)?
+        .into_failure::<()>()
+        .map_err(|exit| RunError::Outcome(Box::new(exit)))
 }
 /// Prepare the bounded regional backing used by the service tests.
 fn backing() -> Result<PreparedMemory<'static>, MemoryError> {
@@ -144,18 +154,18 @@ fn sealed_current_service_constructs_reads_publishes_and_reuses_without_global_c
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
         let reference = crate::SubscriptionRef::new_with_memory(10_u8, &descriptor)
-            .map_err(|error| RunError::Outcome(Exit::Fail(error)))?;
+            .map_err(|error| RunError::Outcome(Box::new(Exit::Fail(error))))?;
         assert!(matches!(
             crate::SubscriptionRef::new_with_memory(11_u8, &descriptor),
             Err(PubSubError::Memory(_))
         ));
-        let snapshot = run(reference.subscribe(), &frames, &environment)?;
+        let snapshot = run(&reference.subscribe(), &frames, &environment)?;
         assert_eq!(*snapshot.value, 10);
-        assert_eq!(run(reference.set(20), &frames, &environment)?.delivered, 1);
-        let escaped = run(reference.read(), &frames, &environment)?;
+        assert_eq!(run(&reference.set(20), &frames, &environment)?.delivered, 1);
+        let escaped = run(&reference.read(), &frames, &environment)?;
         assert_eq!(*escaped, 20);
         let chunk = run(
-            snapshot.subscription.pull_chunk_with_storage(&construction),
+            &snapshot.subscription.pull_chunk_with_storage(&construction),
             &frames,
             &environment,
         )?;
@@ -163,11 +173,11 @@ fn sealed_current_service_constructs_reads_publishes_and_reuses_without_global_c
         drop(snapshot);
         drop(reference);
         let replacement = crate::SubscriptionRef::new_with_memory(30_u8, &descriptor)
-            .map_err(|error| RunError::Outcome(Exit::Fail(error)))?;
+            .map_err(|error| RunError::Outcome(Box::new(Exit::Fail(error))))?;
         assert_eq!(*escaped, 20);
-        assert_eq!(*run(replacement.read(), &frames, &environment)?, 30);
+        assert_eq!(*run(&replacement.read(), &frames, &environment)?, 30);
         assert!(run(
-            replacement.shutdown(PubSubShutdown::Discard),
+            &replacement.shutdown(PubSubShutdown::Discard),
             &frames,
             &environment
         )?);
@@ -194,6 +204,105 @@ fn key(name: &str) -> Result<InvalidationKey, Box<dyn std::error::Error>> {
         [crate::KeySegment::Text(name.into())],
     )?))
 }
+fn exercise_sealed_invalidation(
+    descriptor: &InvalidationMemory,
+    construction: &crate::EffectConstruction<(), PubSubError>,
+    frames: &RunFrames,
+    environment: &Arc<()>,
+    first: &InvalidationKey,
+    second: &InvalidationKey,
+) -> Result<(), RunError<InvalidationError>> {
+    let registry = InvalidationRegistry::new_with_memory(descriptor)
+        .map_err(|error| RunError::Outcome(Box::new(Exit::Fail(error))))?;
+    let subscriber = run(&registry.subscribe(), frames, environment)?;
+    let report = run(
+        &registry.invalidate_keys([first.clone(), first.clone()]),
+        frames,
+        environment,
+    )?;
+    assert!(matches!(
+        report,
+        Some(PublishReport {
+            delivered: 1,
+            dropped: 0
+        })
+    ));
+    let chunk = run(
+        &subscriber.pull_chunk_with_storage(construction),
+        frames,
+        environment,
+    )
+    .map_err(|error| {
+        RunError::Outcome(Box::new(Exit::Fail(InvalidationError::PubSub(
+            match error {
+                RunError::Memory(error) => PubSubError::Memory(error),
+                RunError::Outcome(exit) => match *exit {
+                    Exit::Fail(error) => error,
+                    Exit::Success(())
+                    | Exit::Die(_)
+                    | Exit::Interrupted
+                    | Exit::FinalizationFailed(_) => {
+                        PubSubError::Memory(MemoryError::UnsupportedRunContract)
+                    }
+                },
+            },
+        ))))
+    })?;
+    let Chunk::One(batch) = chunk else {
+        return Err(RunError::Memory(MemoryError::UnsupportedRunContract));
+    };
+    assert_eq!(batch.revision, NonZeroU64::MIN);
+    assert_eq!(batch.keys.as_ref(), std::slice::from_ref(first));
+    let failure = run_exit(
+        &registry.invalidate_keys([second.clone()]),
+        frames,
+        environment,
+    )?;
+    assert!(matches!(
+        failure,
+        Exit::Fail(InvalidationError::PubSub(PubSubError::Memory(MemoryError::NoSlot)))
+    ));
+    drop(batch);
+    let next = run(
+        &registry.invalidate_keys([first.clone()]),
+        frames,
+        environment,
+    )?;
+    assert!(matches!(
+        next,
+        Some(PublishReport {
+            delivered: 1,
+            dropped: 0
+        })
+    ));
+    let event = run(
+        &subscriber.take_with_storage(construction),
+        frames,
+        environment,
+    )
+    .map_err(|_| RunError::Memory(MemoryError::UnsupportedRunContract))?;
+    assert!(matches!(event, SubscriptionEvent::Item(batch) if batch.revision.get() == 2));
+    assert!(run(
+        &registry.shutdown(PubSubShutdown::Discard),
+        frames,
+        environment
+    )?);
+    drop(subscriber);
+    drop(registry);
+    let replacement = InvalidationRegistry::new_with_memory(descriptor)
+        .map_err(|error| RunError::Outcome(Box::new(Exit::Fail(error))))?;
+    assert!(
+        run(
+            &replacement.invalidate_keys([second.clone()]),
+            frames,
+            environment
+        )?
+        .is_some()
+    );
+    drop(replacement);
+    Ok(())
+}
+
 #[test]
 /// Verify that a sealed invalidation index normalizes input and refuses overflow before publication.
 fn sealed_invalidation_normalizes_and_refuses_index_overflow_before_publication()
@@ -231,92 +340,66 @@ fn sealed_invalidation_normalizes_and_refuses_index_overflow_before_publication(
         crate::effect! {construction;pool:&recipes,on_capacity:PubSubError::Memory,}?;
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
-        let registry = InvalidationRegistry::new_with_memory(&descriptor)
-            .map_err(|error| RunError::Outcome(Exit::Fail(error)))?;
-        let subscriber = run(registry.subscribe(), &frames, &environment)?;
-        let report = run(
-            registry.invalidate_keys([first.clone(), first.clone()]),
+        exercise_sealed_invalidation(
+            &descriptor,
+            &construction,
             &frames,
             &environment,
-        )?;
-        assert!(matches!(
-            report,
-            Some(PublishReport {
-                delivered: 1,
-                dropped: 0
-            })
-        ));
-        let chunk = run(
-            subscriber.pull_chunk_with_storage(&construction),
-            &frames,
-            &environment,
+            &first,
+            &second,
         )
-        .map_err(|error| {
-            RunError::Outcome(Exit::Fail(InvalidationError::PubSub(match error {
-                RunError::Memory(error) => PubSubError::Memory(error),
-                RunError::Outcome(Exit::Fail(error)) => error,
-                RunError::Outcome(_) => PubSubError::Memory(MemoryError::UnsupportedRunContract),
-            })))
-        })?;
-        let Chunk::One(batch) = chunk else {
-            return Err(RunError::Memory(MemoryError::UnsupportedRunContract));
-        };
-        assert_eq!(batch.revision, NonZeroU64::MIN);
-        assert_eq!(batch.keys.as_ref(), [first.clone()]);
-        let failure = run(
-            registry.invalidate_keys([second.clone()]),
-            &frames,
-            &environment,
-        );
-        assert!(matches!(
-            failure,
-            Err(RunError::Outcome(Exit::Fail(InvalidationError::PubSub(
-                PubSubError::Memory(MemoryError::NoSlot)
-            ))))
-        ));
-        drop(batch);
-        let next = run(
-            registry.invalidate_keys([first.clone()]),
-            &frames,
-            &environment,
-        )?;
-        assert!(matches!(
-            next,
-            Some(PublishReport {
-                delivered: 1,
-                dropped: 0
-            })
-        ));
-        let event = run(
-            subscriber.take_with_storage(&construction),
-            &frames,
-            &environment,
-        )
-        .map_err(|_| RunError::Memory(MemoryError::UnsupportedRunContract))?;
-        assert!(matches!(event,SubscriptionEvent::Item(batch) if batch.revision.get()==2));
-        assert!(run(
-            registry.shutdown(PubSubShutdown::Discard),
-            &frames,
-            &environment
-        )?);
-        drop(subscriber);
-        drop(registry);
-        let replacement = InvalidationRegistry::new_with_memory(&descriptor)
-            .map_err(|error| RunError::Outcome(Exit::Fail(error)))?;
-        assert!(
-            run(
-                replacement.invalidate_keys([second.clone()]),
-                &frames,
-                &environment
-            )?
-            .is_some()
-        );
-        drop(replacement);
-        Ok::<_, RunError<InvalidationError>>(())
     });
     result?;
     assert_eq!(allocations, 0);
     Ok(())
+}
+
+type PendingPubSubFuture<A> =
+    std::pin::Pin<Box<dyn Future<Output = Exit<A, PubSubError>> + Send>>;
+
+fn poll_until_wait_registered<A: Send + 'static, L>(
+    program: &Effect<A, PubSubError>,
+    frames: &RunFrames,
+    environment: &Arc<()>,
+    listen: impl Fn() -> Result<L, MemoryError>,
+    label: &str,
+) -> Result<PendingPubSubFuture<A>, MemoryError> {
+    let mut pending = Box::pin(program.run_with_frames(environment.clone(), frames.try_clone()?));
+    let mut registered = false;
+    for _ in 0..128 {
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        match listen() {
+            Err(MemoryError::NoSlot) => {
+                registered = true;
+                break;
+            }
+            Ok(listener) => drop(listener),
+            Err(error) => return Err(error),
+        }
+    }
+    assert!(registered, "{label}");
+    Ok(pending)
+}
+
+fn poll_to_ready<A: Send + 'static>(
+    pending: &mut PendingPubSubFuture<A>,
+    label: &str,
+) -> Exit<A, PubSubError> {
+    for _ in 0..128 {
+        if let Poll::Ready(outcome) = pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            return outcome;
+        }
+    }
+    assert!(!label.is_empty(), "unreachable");
+    Exit::Interrupted
 }
 
 #[test]
@@ -345,111 +428,51 @@ fn protected_receive_and_backpressured_publication_use_masked_waits()
     let environment = Arc::new(());
     let _sealed = memory.seal();
     let reference = crate::SubscriptionRef::new_with_memory(0_u8, &descriptor)?;
-    let snapshot = run(reference.subscribe(), &frames, &environment)?;
+    let snapshot = run(&reference.subscribe(), &frames, &environment)?;
     {
         let program = crate::effect_uninterruptible! {program:snapshot.subscription.take_with_storage(&construction),};
-        let mut pending = pin!(program.run_with_frames(environment.clone(), frames.try_clone()?));
-        let mut registered = false;
-        for _ in 0..128 {
-            assert!(
-                pending
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            match snapshot.subscription.inner.changed.listen() {
-                Err(MemoryError::NoSlot) => {
-                    registered = true;
-                    break;
-                }
-                Ok(listener) => drop(listener),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        assert!(
-            registered,
-            "protected receive did not register its bounded Event wait"
+        let mut pending = poll_until_wait_registered(
+            &program,
+            &frames,
+            &environment,
+            || snapshot.subscription.inner.changed.listen(),
+            "protected receive did not register its bounded Event wait",
+        )?;
+        assert_eq!(run(&reference.set(1), &frames, &environment)?.delivered, 1);
+        let outcome = poll_to_ready(
+            &mut pending,
+            "protected receive did not complete after notification",
         );
-        assert_eq!(run(reference.set(1), &frames, &environment)?.delivered, 1);
-        let mut completed = false;
-        for _ in 0..128 {
-            match pending
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Pending => (),
-                Poll::Ready(outcome) => {
-                    assert!(
-                        matches!(outcome,Exit::Success(SubscriptionEvent::Item(value)) if *value==1)
-                    );
-                    completed = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            completed,
-            "protected receive did not complete after notification"
-        );
+        assert!(matches!(outcome, Exit::Success(SubscriptionEvent::Item(value)) if *value == 1));
     }
-    assert_eq!(run(reference.set(2), &frames, &environment)?.delivered, 1);
+    assert_eq!(run(&reference.set(2), &frames, &environment)?.delivered, 1);
     {
         let program = crate::effect_uninterruptible! {program:reference.set(3),};
-        let mut pending = pin!(program.run_with_frames(environment.clone(), frames.try_clone()?));
-        let mut registered = false;
-        for _ in 0..128 {
-            assert!(
-                pending
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            match snapshot.subscription.inner.hub.space_changed.listen() {
-                Err(MemoryError::NoSlot) => {
-                    registered = true;
-                    break;
-                }
-                Ok(listener) => drop(listener),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let mut pending = poll_until_wait_registered(
+            &program,
+            &frames,
+            &environment,
+            || snapshot.subscription.inner.hub.space_changed.listen(),
+            "protected publisher did not register its bounded Event wait",
+        )?;
         assert!(
-            registered,
-            "protected publisher did not register its bounded Event wait"
+            matches!(run(&snapshot.subscription.pull_chunk_with_storage(&construction), &frames, &environment)?, Chunk::One(value) if *value == 2)
         );
-        assert!(
-            matches!(run(snapshot.subscription.pull_chunk_with_storage(&construction),&frames,&environment)?,Chunk::One(value) if *value==2)
+        let outcome = poll_to_ready(
+            &mut pending,
+            "protected publisher did not complete after capacity returned",
         );
-        let mut completed = false;
-        for _ in 0..128 {
-            match pending
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Pending => (),
-                Poll::Ready(outcome) => {
-                    assert!(matches!(
-                        outcome,
-                        Exit::Success(PublishReport {
-                            delivered: 1,
-                            dropped: 0
-                        })
-                    ));
-                    completed = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            completed,
-            "protected publisher did not complete after capacity returned"
-        );
+        assert!(matches!(
+            outcome,
+            Exit::Success(PublishReport {
+                delivered: 1,
+                dropped: 0
+            })
+        ));
     }
     assert!(
-        matches!(run(snapshot.subscription.pull_chunk_with_storage(&construction),&frames,&environment)?,Chunk::One(value) if *value==3)
+        matches!(run(&snapshot.subscription.pull_chunk_with_storage(&construction), &frames, &environment)?, Chunk::One(value) if *value == 3)
     );
-    // An ordinary unmasked token remains an explicit storage refusal, not a
-    // reason to infer cleanup or initialize a native cancellation listener.
     let ordinary = Cancellation::try_new()?;
     let mut unmasked = pin!(snapshot.subscription.inner.take(ordinary, false));
     assert!(matches!(
@@ -460,6 +483,96 @@ fn protected_receive_and_backpressured_publication_use_masked_waits()
             MemoryError::MissingRuntimeStorage
         )))
     ));
+    Ok(())
+}
+
+struct ScopedCleanupContext<'a> {
+    hub: &'a PubSub<u8>,
+    scope: &'a crate::Scope<PubSubError>,
+    construction: &'a crate::EffectConstruction<(), PubSubError>,
+    cleanup: &'a crate::PreparedCleanupConfig<PubSubError>,
+    subscriptions: &'a PubSubSubscriptionStorage<u8>,
+    replay: &'a Arc<u8>,
+    frames: &'a RunFrames,
+    environment: &'a Arc<()>,
+}
+
+fn exercise_scoped_subscription_cleanup(
+    ctx: &ScopedCleanupContext<'_>,
+    held: Vec<crate::CleanupFailures<PubSubError>>,
+) -> Result<(), RunError<PubSubError>> {
+    let refused = run_exit(
+        &ctx.hub
+            .subscribe_scoped(ctx.scope, ctx.construction, ctx.cleanup, ctx.subscriptions),
+        ctx.frames,
+        ctx.environment,
+    )?;
+    assert!(matches!(
+        refused,
+        Exit::Fail(PubSubError::Memory(MemoryError::NoSlot))
+    ));
+    {
+        let state = ctx
+            .hub
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.next_id, Some(0));
+        assert_eq!(state.subscribers.len(), 0);
+    }
+    assert_eq!(Arc::strong_count(ctx.replay), 2);
+    drop(held);
+    let resource = run(
+        &ctx.hub
+            .subscribe_scoped(ctx.scope, ctx.construction, ctx.cleanup, ctx.subscriptions),
+        ctx.frames,
+        ctx.environment,
+    )?;
+    let alias = resource.try_clone()?;
+    assert_eq!(Arc::strong_count(ctx.replay), 3);
+    assert_eq!(
+        ctx.hub
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .len(),
+        1
+    );
+    let take =
+        match resource.with(|subscription| subscription.take_with_storage(ctx.construction)) {
+            Ok(take) => take,
+            Err(defect) => return Err(RunError::Outcome(Box::new(Exit::Die(defect)))),
+        };
+    let event = run(&take, ctx.frames, ctx.environment)?;
+    assert!(matches!(&event, SubscriptionEvent::Item(value) if **value == 7));
+    drop(event);
+    assert_eq!(Arc::strong_count(ctx.replay), 2);
+    assert!(matches!(
+        run(&ctx.scope.close(), ctx.frames, ctx.environment)?,
+        crate::ScopeCloseStatus::Clean
+    ));
+    assert!(resource.with(|_| ()).is_err());
+    assert!(alias.with(|_| ()).is_err());
+    assert_eq!(
+        ctx.hub
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .len(),
+        0
+    );
+    assert_eq!(Arc::strong_count(ctx.replay), 2);
+    assert!(matches!(
+        run(&ctx.scope.close(), ctx.frames, ctx.environment)?,
+        crate::ScopeCloseStatus::Clean
+    ));
+    assert_eq!(Arc::strong_count(ctx.replay), 2);
+    drop((resource, alias));
     Ok(())
 }
 
@@ -496,84 +609,23 @@ fn scoped_subscription_cleanup_refusal_precedes_id_and_replay_retention()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .history
         .push_back(Arc::clone(&replay).into());
-    // Hold every physical ledger, rather than replacing cleanup policy with a
-    // failing mapper or using a separately prepared resource-only path.
     let held = (0..8)
         .map(|_| cleanup.reserve_failures())
         .collect::<Result<Vec<_>, _>>()?;
     let environment = Arc::new(());
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
-        let refused = run(
-            hub.subscribe_scoped(&scope, &construction, &cleanup, &subscriptions),
-            &frames,
-            &environment,
-        );
-        assert!(matches!(
-            refused,
-            Err(RunError::Outcome(Exit::Fail(PubSubError::Memory(
-                MemoryError::NoSlot
-            ))))
-        ));
-        {
-            let state = hub
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(state.next_id, Some(0));
-            assert_eq!(state.subscribers.len(), 0);
-        }
-        assert_eq!(Arc::strong_count(&replay), 2);
-        drop(held);
-        let resource = run(
-            hub.subscribe_scoped(&scope, &construction, &cleanup, &subscriptions),
-            &frames,
-            &environment,
-        )?;
-        let alias = resource.try_clone()?;
-        assert_eq!(Arc::strong_count(&replay), 3);
-        assert_eq!(
-            hub.inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .subscribers
-                .len(),
-            1
-        );
-        let take = match resource.with(|subscription| subscription.take_with_storage(&construction))
-        {
-            Ok(take) => take,
-            Err(defect) => return Err(RunError::Outcome(Exit::Die(defect))),
+        let ctx = ScopedCleanupContext {
+            hub: &hub,
+            scope: &scope,
+            construction: &construction,
+            cleanup: &cleanup,
+            subscriptions: &subscriptions,
+            replay: &replay,
+            frames: &frames,
+            environment: &environment,
         };
-        let event = run(take, &frames, &environment)?;
-        assert!(matches!(&event, SubscriptionEvent::Item(value) if **value == 7));
-        drop(event);
-        assert_eq!(Arc::strong_count(&replay), 2);
-        assert!(matches!(
-            run(scope.close(), &frames, &environment)?,
-            crate::ScopeCloseStatus::Clean
-        ));
-        assert!(resource.with(|_| ()).is_err());
-        assert!(alias.with(|_| ()).is_err());
-        assert_eq!(
-            hub.inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .subscribers
-                .len(),
-            0
-        );
-        assert_eq!(Arc::strong_count(&replay), 2);
-        assert!(matches!(
-            run(scope.close(), &frames, &environment)?,
-            crate::ScopeCloseStatus::Clean
-        ));
-        assert_eq!(Arc::strong_count(&replay), 2);
-        drop((resource, alias));
-        Ok::<_, RunError<PubSubError>>(())
+        exercise_scoped_subscription_cleanup(&ctx, held)
     });
     result?;
     assert_eq!(allocations, 0);
@@ -591,6 +643,117 @@ impl crate::HasCancellation for ScopedCancellationEnvironment {
         &self.cancellation
     }
 }
+fn build_scoped_cancel_program(
+    storage: &crate::EffectConstruction<ScopedCancellationEnvironment, PubSubError>,
+    captured_hub: PubSub<u8>,
+    subscriptions: PubSubSubscriptionStorage<u8>,
+    cleanup: crate::PreparedCleanupConfig<PubSubError>,
+    execution: crate::PreparedScopedExecution<PubSubError>,
+    captured_escaped: crate::memory::SharedFrameValue<
+        crate::internal::destruction::MetadataLock<Option<ResourceValue<Subscription<u8>>>>,
+    >,
+) -> Result<Effect<(), PubSubError, ScopedCancellationEnvironment>, MemoryError> {
+    let selected = storage.try_clone()?;
+    Ok(crate::effect_future! {exit_with_context;storage:storage,
+        body:move |environment,native:crate::NativeContext| {
+            let admitted=(||Ok::<_,MemoryError>((captured_hub.try_clone()?,selected.try_clone()?,subscriptions.try_clone()?,cleanup.try_clone()?,execution.try_clone()?,captured_escaped.try_clone()?)))();
+            async move {
+                let (hub,storage,subscriptions,cleanup,execution,escaped)=match admitted {
+                    Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
+                };
+                native.run_scoped(&execution,PubSubError::Memory,move |prepared,child|async move {
+                    let scope=match crate::effect_scope! {from_prepared;scope:prepared,storage:&storage,} {
+                        Ok(scope)=>scope,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
+                    };
+                    let resource=match child.run(hub.subscribe_scoped(&scope,&storage,&cleanup,&subscriptions),environment).await.into_failure() {
+                        Ok(resource)=>resource,Err(failure)=>return failure,
+                    };
+                    let alias=match resource.try_clone() {
+                        Ok(alias)=>alias,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
+                    };
+                    drop(escaped.value().lock().replace(alias));
+                    let cancelled=match child.try_cancelled() {
+                        Ok(cancelled)=>cancelled,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
+                    };
+                    cancelled.await;
+                    drop(resource);
+                    Exit::<(),PubSubError>::Interrupted
+                }).await
+            }
+        },
+    })
+}
+
+fn assert_scoped_cancel_retires(
+    program: &Effect<(), PubSubError, ScopedCancellationEnvironment>,
+    environment: &Arc<ScopedCancellationEnvironment>,
+    frames: &RunFrames,
+    hub: &PubSub<u8>,
+    escaped: &crate::memory::SharedFrameValue<
+        crate::internal::destruction::MetadataLock<Option<ResourceValue<Subscription<u8>>>>,
+    >,
+) -> Result<(), MemoryError> {
+    {
+        let mut pending =
+            pin!(program.run_cancellable_with_frames(Arc::clone(environment), frames.try_clone()?));
+        let mut acquired = false;
+        for _ in 0..256 {
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            if escaped.value().lock().is_some() {
+                acquired = true;
+                break;
+            }
+        }
+        assert!(
+            acquired,
+            "owning scoped acquisition never published its checked alias"
+        );
+        assert_eq!(
+            hub.inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .subscribers
+                .len(),
+            1
+        );
+        assert!(environment.cancellation.request());
+        let mut interrupted = false;
+        for _ in 0..256 {
+            if let Poll::Ready(outcome) = pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                assert!(matches!(outcome, Exit::Interrupted));
+                interrupted = true;
+                break;
+            }
+        }
+        assert!(
+            interrupted,
+            "cancelled owner did not finish protected subscription cleanup"
+        );
+    }
+    assert_eq!(
+        hub.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .len(),
+        0
+    );
+    let alias = escaped.value().lock().take().ok_or(MemoryError::Busy)?;
+    assert!(alias.with(|_| ()).is_err());
+    drop(alias);
+    Ok(())
+}
+
 #[test]
 /// Verify that closing the owning scope retires the subscription and invalidates escaped aliases.
 fn owning_scope_cancellation_unsubscribes_and_invalidates_escaped_alias_without_allocating()
@@ -621,98 +784,17 @@ fn owning_scope_cancellation_unsubscribes_and_invalidates_escaped_alias_without_
         cancellation: cancellations.reserve()?,
     });
     drop(environment.cancellation.reserve_prepared_wait_owned()?);
-    let selected = storage.try_clone()?;
-    let captured_hub = hub.try_clone()?;
-    let captured_escaped = escaped.try_clone()?;
-    let program = crate::effect_future! {exit_with_context;storage:&storage,
-        body:move |environment,native:crate::NativeContext| {
-            let admitted=(||Ok::<_,MemoryError>((captured_hub.try_clone()?,selected.try_clone()?,subscriptions.try_clone()?,cleanup.try_clone()?,execution.try_clone()?,captured_escaped.try_clone()?)))();
-            async move {
-                let (hub,storage,subscriptions,cleanup,execution,escaped)=match admitted {
-                    Ok(admitted)=>admitted,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
-                };
-                native.run_scoped(&execution,PubSubError::Memory,move |prepared,child|async move {
-                    let scope=match crate::effect_scope! {from_prepared;scope:prepared,storage:&storage,} {
-                        Ok(scope)=>scope,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
-                    };
-                    let resource=match child.run(hub.subscribe_scoped(&scope,&storage,&cleanup,&subscriptions),environment).await.into_failure() {
-                        Ok(resource)=>resource,Err(failure)=>return failure,
-                    };
-                    let alias=match resource.try_clone() {
-                        Ok(alias)=>alias,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
-                    };
-                    drop(escaped.value().lock().replace(alias));
-                    let cancelled=match child.try_cancelled() {
-                        Ok(cancelled)=>cancelled,Err(error)=>return Exit::Fail(PubSubError::Memory(error)),
-                    };
-                    cancelled.await;
-                    drop(resource);
-                    Exit::<(),PubSubError>::Interrupted
-                }).await
-            }
-        },
-    };
+    let program = build_scoped_cancel_program(
+        &storage,
+        hub.try_clone()?,
+        subscriptions,
+        cleanup,
+        execution,
+        escaped.try_clone()?,
+    )?;
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
-        {
-            let mut pending = pin!(
-                program.run_cancellable_with_frames(Arc::clone(&environment), frames.try_clone()?)
-            );
-            let mut acquired = false;
-            for _ in 0..256 {
-                assert!(
-                    pending
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                if escaped.value().lock().is_some() {
-                    acquired = true;
-                    break;
-                }
-            }
-            assert!(
-                acquired,
-                "owning scoped acquisition never published its checked alias"
-            );
-            assert_eq!(
-                hub.inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .subscribers
-                    .len(),
-                1
-            );
-            assert!(environment.cancellation.request());
-            let mut interrupted = false;
-            for _ in 0..256 {
-                if let Poll::Ready(outcome) = pending
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                {
-                    assert!(matches!(outcome, Exit::Interrupted));
-                    interrupted = true;
-                    break;
-                }
-            }
-            assert!(
-                interrupted,
-                "cancelled owner did not finish protected subscription cleanup"
-            );
-        }
-        assert_eq!(
-            hub.inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .subscribers
-                .len(),
-            0
-        );
-        let alias = escaped.value().lock().take().ok_or(MemoryError::Busy)?;
-        assert!(alias.with(|_| ()).is_err());
-        drop(alias);
+        assert_scoped_cancel_retires(&program, &environment, &frames, &hub, &escaped)?;
         assert_eq!(scopes.active(), 0);
         Ok::<_, MemoryError>(())
     });

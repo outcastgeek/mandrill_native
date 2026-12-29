@@ -16,9 +16,10 @@ use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeInner;
 use effect::memory::{Buffer, PreparedMemory};
 use effect::{
-    DuplicateFields, JsonValue, ParseLimits, ParsePolicy, SchemaErrorMode, SchemaPolicy,
+    DuplicateFields, JsonValue, LogLevel, ParseLimits, ParsePolicy, SchemaErrorMode, SchemaPolicy,
     UnknownFields, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_cms::attachments::{
     MediaAttachmentFormItem, MediaAttachmentInput, MediaAttachmentRoleOptions,
     attach_asset_ids_to_attachment_inputs, dedupe_media_attachment_inputs,
@@ -484,8 +485,23 @@ pub fn cms_tokenize_search(
     let opts = SearchTokenOptions {
         max_tokens: NonZeroUsize::new(max_tokens),
     };
-    let tokens = search_tokens_with_options(query, &opts)
-        .map_err(|_| (MandrillStatus::InvalidArg, "search query exceeded max_tokens"))?;
+    let Ok(tokens) = search_tokens_with_options(query, &opts) else {
+        let max_i64 = i64::try_from(max_tokens).unwrap_or(i64::MAX);
+        cms.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::queries",
+            "cms.query.limit_exceeded",
+            &[("max_tokens", SinkFieldValue::I64(max_i64))],
+        );
+        return Err((MandrillStatus::InvalidArg, "search query exceeded max_tokens"));
+    };
+    let token_count = i64::try_from(tokens.len()).unwrap_or(i64::MAX);
+    cms.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::queries",
+        "cms.query.tokenized",
+        &[("tokens", SinkFieldValue::I64(token_count))],
+    );
     build_json_string(|w| {
         w.begin_array()?;
         for t in &tokens {
@@ -697,8 +713,15 @@ pub fn cms_resolve_actions(
 
 pub fn cms_validate_timezone(cms: &CmsState, tz: &str) -> BridgeResult<String> {
     cms.require_enabled()?;
-    let zone = TemporalZone::iana(tz.trim())
-        .ok_or((MandrillStatus::InvalidArg, "invalid IANA timezone"))?;
+    let Some(zone) = TemporalZone::iana(tz.trim()) else {
+        cms.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::temporal",
+            "cms.temporal.invalid_timezone",
+            &[("tz", SinkFieldValue::Str(tz.trim()))],
+        );
+        return Err((MandrillStatus::InvalidArg, "invalid IANA timezone"));
+    };
     Ok(zone.name().to_owned())
 }
 
@@ -1213,15 +1236,17 @@ pub fn cms_build_sitemap_entries_xml(
     entries_json: &str,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
+    let started = std::time::Instant::now();
     let parsed = parse_json_value(entries_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid sitemap entries JSON"))?;
     let arr = j_as_arr(&parsed).ok_or((MandrillStatus::InvalidArg, "entries must be array"))?;
+    let entry_count = i64::try_from(arr.len()).unwrap_or(i64::MAX);
     let has_alternates = arr.iter().filter_map(j_as_obj).any(|m| {
         m.get("alternates")
             .and_then(j_as_arr)
             .is_some_and(|a| !a.is_empty())
     });
-    with_cms_scratch_buffer(cms, memory, |buf| {
+    let xml = with_cms_scratch_buffer(cms, memory, |buf| {
         let open_urlset = if has_alternates {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">"
         } else {
@@ -1233,7 +1258,20 @@ pub fn cms_build_sitemap_entries_xml(
         }
         xml_write_raw(buf, "</urlset>")?;
         buffer_to_utf8_string(buf)
-    })
+    })?;
+    let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let bytes_i64 = i64::try_from(xml.len()).unwrap_or(i64::MAX);
+    cms.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::seo",
+        "cms.sitemap.built",
+        &[
+            ("entries", SinkFieldValue::I64(entry_count)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+            ("bytes", SinkFieldValue::I64(bytes_i64)),
+        ],
+    );
+    Ok(xml)
 }
 
 fn write_sitemap_entry_xml(buf: &mut Buffer<'static>, entry: &JsonValue) -> BridgeResult<()> {
@@ -1279,10 +1317,12 @@ pub fn cms_build_sitemap_index_xml(
     max_entries: usize,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
+    let started = std::time::Instant::now();
     let max_nz = NonZeroUsize::new(max_entries)
         .ok_or((MandrillStatus::InvalidArg, "max_entries must be >= 1"))?;
     let defs = cms.all_definitions();
     let idx_vm = definition_sitemap_index(&defs);
+    let entry_count = i64::try_from(idx_vm.entries.len().min(max_entries)).unwrap_or(i64::MAX);
     let registry = DefinitionRegistry::new(defs);
     // Validate bounded sitemap index serialization strictly via `effect_cms::seo::write_sitemap_index`
     // inside `REGION_CMS`.
@@ -1299,7 +1339,7 @@ pub fn cms_build_sitemap_index_xml(
             )),
         }
     })?;
-    with_cms_scratch_buffer(cms, memory, |buf| {
+    let xml = with_cms_scratch_buffer(cms, memory, |buf| {
         xml_write_raw(
             buf,
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
@@ -1311,7 +1351,20 @@ pub fn cms_build_sitemap_index_xml(
         }
         xml_write_raw(buf, "</sitemapindex>")?;
         buffer_to_utf8_string(buf)
-    })
+    })?;
+    let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let bytes_i64 = i64::try_from(xml.len()).unwrap_or(i64::MAX);
+    cms.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::seo",
+        "cms.sitemap.built",
+        &[
+            ("entries", SinkFieldValue::I64(entry_count)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+            ("bytes", SinkFieldValue::I64(bytes_i64)),
+        ],
+    );
+    Ok(xml)
 }
 
 // ---------------------------------------------------------------------------

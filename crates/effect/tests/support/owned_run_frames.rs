@@ -3,7 +3,12 @@ use std::alloc::Layout;
 use std::num::NonZeroUsize;
 
 /// Prepare the explicit work, cleanup, and cancellation quotas used by owned-run fixtures.
-pub fn frames() -> RunFrames {
+///
+/// # Errors
+///
+/// Returns an error if the fixture memory plan, frame layout, frame pools, or cancellation
+/// backing cannot be prepared.
+pub fn frames() -> Result<RunFrames, String> {
     let region = RegionId::named("owned-run-fixture");
     let capacity = Bytes::new(16 * 1024 * 1024);
     let memory = MemoryPlan::new(
@@ -16,14 +21,15 @@ pub fn frames() -> RunFrames {
     .and_then(|plan| plan.metadata(region))
     .and_then(|plan| plan.alignment(64))
     .and_then(MemoryPlan::prepare)
-    .expect("owned-run fixture backing");
-    let layout = Layout::from_size_align(64 * 1024, 64).unwrap();
+    .map_err(|error| format!("owned-run fixture backing: {error}"))?;
+    let layout =
+        Layout::from_size_align(64 * 1024, 64).map_err(|error| format!("owned-run layout: {error}"))?;
     let work = memory
         .frames(region, 128, layout)
-        .expect("owned-run work frames");
+        .map_err(|error| format!("owned-run work frames: {error}"))?;
     let cleanup = memory
         .frames(region, 64, layout)
-        .expect("owned-run cleanup frames");
+        .map_err(|error| format!("owned-run cleanup frames: {error}"))?;
     let frames = RunFrames::new(work, cleanup)
         .and_then(|frames| frames.with_cancellation(&memory, region, 32, 16))
         .and_then(|frames| {
@@ -32,16 +38,18 @@ pub fn frames() -> RunFrames {
                 region,
                 64,
                 16,
-                NonZeroUsize::new(16).unwrap(),
-                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::MIN.saturating_add(15),
+                NonZeroUsize::MIN.saturating_add(7),
             )
         })
-        .expect("owned-run fixture cancellation backing");
+        .map_err(|error| format!("owned-run fixture cancellation backing: {error}"))?;
     drop(memory.seal());
-    frames
+    Ok(frames)
 }
 
 /// Fail the fixture when execution refuses its deliberately funded capacity.
 pub fn unexpected_capacity<E>(error: MemoryError) -> E {
-    panic!("owned-run fixture exhausted its storage: {error:?}")
+    std::panic::resume_unwind(Box::new(format!(
+        "owned-run fixture exhausted its storage: {error:?}"
+    )))
 }

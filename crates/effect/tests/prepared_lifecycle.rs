@@ -33,6 +33,60 @@ struct NativeEnv {
     entries: Arc<AtomicUsize>,
 }
 
+/// Exercise pre-cancelled, pending-cancelled, panic, and close lifecycle paths on a prepared root.
+fn exercise_cancellation_and_panic(
+    admit: impl Fn(Behavior) -> Result<effect::PreparedInvocation<usize, !>, MemoryError>,
+    active: impl Fn() -> usize,
+    close: impl Fn(),
+    entries: &Arc<AtomicUsize>,
+) -> Result<(), MemoryError> {
+    let invocation = admit(Behavior::Wait)?;
+    let cancellation = invocation.context()?;
+    assert!(cancellation.request_cancellation());
+    let before_poll = block_on(invocation.run());
+    assert!(
+        before_poll
+            .with(|exit| matches!(exit, Exit::Interrupted))
+            .is_ok_and(|matched| matched)
+    );
+    assert_eq!(entries.load(Ordering::Relaxed), 1);
+    drop(before_poll);
+    drop(cancellation);
+
+    let invocation = admit(Behavior::Wait)?;
+    let cancellation = invocation.context()?;
+    let mut driver = invocation.into_driver();
+    // The first turn can prepare a continuation without polling the native
+    // future. Drive the bounded setup through to the actual wait.
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..8 {
+        assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+        if entries.load(Ordering::Relaxed) == 2 {
+            break;
+        }
+    }
+    assert_eq!(entries.load(Ordering::Relaxed), 2);
+    assert!(cancellation.request_cancellation());
+    let pending_output = block_on(driver);
+    assert!(
+        pending_output
+            .with(|exit| matches!(exit, Exit::Interrupted))
+            .is_ok_and(|matched| matched)
+    );
+    drop(pending_output);
+    assert_eq!(active(), 1);
+    drop(cancellation);
+
+    let invocation = admit(Behavior::Panic)?;
+    let panic = block_on(invocation.run());
+    assert!(panic.with(|exit| matches!(exit, Exit::Die(defect) if defect.message().contains("prepared attempt panicked"))).is_ok_and(|matched| matched));
+    close();
+    drop(panic);
+    assert_eq!(active(), 0);
+    assert!(matches!(admit(Behavior::Ready), Err(MemoryError::Closed)));
+    Ok(())
+}
+
 #[test]
 /// Verify a native root retains output and cancellation storage until its owners retire.
 fn native_root_holds_output_and_cancellation_owners_until_retirement() -> Result<(), MemoryError> {
@@ -43,8 +97,8 @@ fn native_root_holds_output_and_cancellation_owners_until_retirement() -> Result
             match env.behavior {
                 Behavior::Ready => Exit::Success(19),
                 Behavior::Wait => { let _ = wait.await; Exit::Success(23) }
-                Behavior::Panic => panic!("prepared attempt panicked"),
-                Behavior::Refuse => unreachable!("admission refusal must skip the native body"),
+                Behavior::Panic => std::panic::resume_unwind(Box::new("prepared attempt panicked")),
+                Behavior::Refuse => std::panic::resume_unwind(Box::new("admission refusal must skip the native body")),
             }
         },
         reserve: |env: &Arc<NativeEnv>, context: &PreparedRunContext<usize, !>| {
@@ -98,54 +152,12 @@ fn native_root_holds_output_and_cancellation_owners_until_retirement() -> Result
     drop(reader);
     assert_eq!(run.active(), 0);
 
-    let invocation = effect_prepare! { admit; run: &run, environment: env(Behavior::Wait), }?;
-    let cancellation = invocation.context()?;
-    assert!(cancellation.request_cancellation());
-    let before_poll = block_on(invocation.run());
-    assert!(
-        before_poll
-            .with(|exit| matches!(exit, Exit::Interrupted))
-            .is_ok_and(|matched| matched)
-    );
-    assert_eq!(entries.load(Ordering::Relaxed), 1);
-    drop(before_poll);
-    drop(cancellation);
-
-    let invocation = effect_prepare! { admit; run: &run, environment: env(Behavior::Wait), }?;
-    let cancellation = invocation.context()?;
-    let mut driver = invocation.into_driver();
-    // The first turn can prepare a continuation without polling the native
-    // future. Drive the bounded setup through to the actual wait.
-    let mut context = Context::from_waker(Waker::noop());
-    for _ in 0..8 {
-        assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
-        if entries.load(Ordering::Relaxed) == 2 {
-            break;
-        }
-    }
-    assert_eq!(entries.load(Ordering::Relaxed), 2);
-    assert!(cancellation.request_cancellation());
-    let pending_output = block_on(driver);
-    assert!(
-        pending_output
-            .with(|exit| matches!(exit, Exit::Interrupted))
-            .is_ok_and(|matched| matched)
-    );
-    drop(pending_output);
-    assert_eq!(run.active(), 1);
-    drop(cancellation);
-
-    let invocation = effect_prepare! { admit; run: &run, environment: env(Behavior::Panic), }?;
-    let panic = block_on(invocation.run());
-    assert!(panic.with(|exit| matches!(exit, Exit::Die(defect) if defect.message().contains("prepared attempt panicked"))).is_ok_and(|matched| matched));
-    run.close();
-    drop(panic);
-    assert_eq!(run.active(), 0);
-    assert!(matches!(
-        effect_prepare! { admit; run: &run, environment: env(Behavior::Ready), },
-        Err(MemoryError::Closed)
-    ));
-    Ok(())
+    exercise_cancellation_and_panic(
+        |behavior| effect_prepare! { admit; run: &run, environment: env(behavior), },
+        || run.active(),
+        || run.close(),
+        &entries,
+    )
 }
 
 struct OwnedResource(u8);

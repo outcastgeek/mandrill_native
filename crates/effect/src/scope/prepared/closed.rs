@@ -212,7 +212,7 @@ impl<E: Send + 'static> PreparedCloseWait<E> {
             let mut state = inner.state.lock();
             // SAFETY: this record retains node; the phase gate serializes links.
             let mode = unsafe { (*self.node.as_ref().links.get()).mode };
-            if mode == Mode::Linked {
+            let result = if mode == Mode::Linked {
                 let mut current = state.prepared_waiters.head;
                 let mut previous: Option<NonNull<Node>> = None;
                 while let Some(node) = current {
@@ -240,7 +240,9 @@ impl<E: Send + 'static> PreparedCloseWait<E> {
                 // Removing its Waker does not free a still-queued record.
                 let links = unsafe { &mut *self.node.as_ref().links.get() };
                 (links.waker.take(), None)
-            }
+            };
+            drop(state);
+            result
         };
         crate::defect::drop_observer_waker(waker);
         drop(anchor);
@@ -384,6 +386,7 @@ pub(in crate::scope) fn notify<E: Send + 'static>(inner: &Inner<E>) {
             links.mode = Mode::Queued;
             current = links.next;
         }
+        drop(state);
         head
     };
     let mut notify = Notify { inner, head };

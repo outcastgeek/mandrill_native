@@ -14,7 +14,7 @@ fn ordinary_weak_links_expire_without_retaining_ancestors() -> Result<(), Memory
     let child = root.try_child()?;
     let weak = |cancellation: &Cancellation| match &cancellation.state {
         Node::Ordinary(state) => state.downgrade(),
-        _ => Err(MemoryError::Closed),
+        Node::Prepared(_) => Err(MemoryError::Closed),
     };
     let weak_root = weak(&root)?;
     let weak_child = weak(&child)?;
@@ -277,21 +277,21 @@ fn concurrent_unlink_and_request_keep_metadata_and_recycled_generations_consiste
 /// Prepared tokens refuse `cancelled()` without falling back to global-heap event listeners when exhausted.
 fn prepared_cancelled_refuses_without_heap_fallback_and_races_cleanly_when_admitted()
 -> Result<(), MemoryError> {
+    /// Number of registration/request interleavings attempted with an admitted prepared observer.
+    const ATTEMPTS: usize = 64;
     let memory = memory()?;
     let zero_pool = PreparedCancellationPool::prepare(&memory, RegionId(0), 1, 0)?;
     let exhausted = zero_pool.reserve()?;
     let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
-    let waker = Waker::from(wake.clone());
-    let (poll, allocations) = counted_test_allocations(|| {
+    let waker = Waker::from(wake);
+    let (poll_result, allocations) = counted_test_allocations(|| {
         let mut wait = std::pin::pin!(exhausted.cancelled());
         let mut cx = Context::from_waker(&waker);
         wait.as_mut().poll(&mut cx)
     });
-    assert_eq!(poll, Poll::Ready(Err(MemoryError::NoSlot)));
+    assert_eq!(poll_result, Poll::Ready(Err(MemoryError::NoSlot)));
     assert_eq!(allocations, 0);
 
-    /// Number of registration/request interleavings attempted with an admitted prepared observer.
-    const ATTEMPTS: usize = 64;
     for _ in 0..ATTEMPTS {
         let pool = PreparedCancellationPool::prepare(&memory, RegionId(0), 1, 1)?;
         let child = pool.reserve()?;

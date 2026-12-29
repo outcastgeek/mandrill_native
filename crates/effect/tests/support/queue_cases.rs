@@ -19,7 +19,7 @@ struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 )]
 /// Run shared queue ownership and coordination scenarios using local fixture backing.
 pub async fn queue_cases() -> Result<(), fx::memory::MemoryError> {
-    exercise(ScopeMemory::prepare_parallel(8, 4).unwrap()).await?;
+    exercise(ScopeMemory::prepare_parallel(8, 4)?).await?;
     Ok(())
 }
 
@@ -31,7 +31,7 @@ pub async fn queue_cases() -> Result<(), fx::memory::MemoryError> {
 pub async fn queue_cases_in(
     backing: &'static fx::memory::RegionAllocator<'static>,
 ) -> Result<(), fx::memory::MemoryError> {
-    exercise(ScopeMemory::prepare_in(8, 4, true, backing).unwrap()).await?;
+    exercise(ScopeMemory::prepare_in(8, 4, true, backing)?).await?;
     Ok(())
 }
 
@@ -40,13 +40,22 @@ async fn exercise(memory: ScopeMemory<QueueError>) -> Result<(), fx::memory::Mem
     const CAPACITY: QueueCapacity = QueueCapacity::from_limit(Some(0));
     let env = Arc::new(super::tasks::Environment::try_default()?);
     let storage = memory
-        .construction(|error| panic!("queue fixture storage refused: {error:?}"))
-        .unwrap();
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "queue fixture storage refused: {error:?}"
+            )))
+        })?;
     let workflow: Effect<Payload, QueueError, super::tasks::Environment> = effect_scope! {
     storage: &storage, execution: &memory.execution,
     body: |scope| {
+            let scope = match scope.try_clone() {
+                Ok(scope) => Arc::new(scope),
+                Err(error) => {
+                    return fx::effect_die! { defect: fx::Defect::new(format!("queue scope clone: {error:?}")), };
+                }
+            };
             effect! {
-                let scope = scope.try_clone().expect("test clone");
+                let scope = Arc::clone(&scope);
                 let queue = AsyncQueue::make(CAPACITY)?;
                 let sender = scope.fork(queue.offer(Payload(Cell::new(Marker::First))))?;
                 let value = queue.take()?;
@@ -61,7 +70,7 @@ async fn exercise(memory: ScopeMemory<QueueError>) -> Result<(), fx::memory::Mem
         assert_eq!(
             workflow
                 .clone()
-                .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+                .run_with_frames(Arc::clone(&env), memory.frames.try_clone()?)
                 .await,
             Exit::Success(Payload(Cell::new(Marker::First)))
         );

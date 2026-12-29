@@ -1125,6 +1125,99 @@
            :skip-unit-ints t
            :skip-docstrings t))))))
 
+;;; 5b. Sidecar / Ambient-Trace / Raw-Error-Output Anti-Drift Gate -----------
+
+(defparameter *banned-observability-tokens*
+  '("subsystem_log"
+    "emit_subsystem_log"
+    "SubsystemLogEmitter"
+    "build_subsystem_log_emitter"
+    "RingTraceEmitter"
+    "trace_emitter"
+    "emit_ring_trace_str"
+    "emit_ring_debug"
+    "emit_internal_debug_with_trace"
+    "active_trace"
+    "current_trace_ids"
+    "set_active_trace_ids"
+    "refresh_active_trace_ids"
+    "emit_auth_failure"
+    "TargetLogHook"
+    "LogHook"
+    "emit_target_debug"
+    "trace-fibers-p"
+    "scheduler-set-trace-fibers"
+    "%sync-scheduler-fiber-trace"
+    "%emit-fiber-debug"
+    "ffi_call enter"
+    "ffi_call exit")
+  "Permanently banned sidecar logging, ambient trace-id, and fiber-trace tokens across
+   `crates/mandrill_runtime/src/` and `cl/` (Addendum 15 Section 15.2 Gate 2).")
+
+(defun %walk-dir-files-raw (root ext)
+  "Walk ROOT for files with extension EXT without skipping `crates/`."
+  (let ((acc nil))
+    (labels ((rec (dir)
+               (dolist (entry (directory (merge-pathnames #P"*.*" dir)))
+                 (when (and (pathname-name entry)
+                            (string-equal (or (pathname-type entry) "") ext))
+                   (push entry acc)))
+               (dolist (sub (directory (merge-pathnames #P"*/" dir)))
+                 (let ((last-dir (car (last (pathname-directory sub)))))
+                   (unless (member last-dir '(".git" ".jj" "target" "node_modules")
+                                   :test #'string-equal)
+                     (rec sub))))))
+      (when (probe-file root) (rec root)))
+    (sort acc #'string< :key #'namestring)))
+
+(defun %scan-file-for-banned-tokens (file tokens &key extra-pred)
+  (let ((rel (%rel-path file)))
+    (with-open-file (in file :direction :input :external-format :utf-8)
+      (loop for line = (read-line in nil nil)
+            for line-no from 1
+            while line do
+              (let ((hits nil))
+                (dolist (tok tokens)
+                  (when (search tok line :test #'char=)
+                    (push tok hits)))
+                (when extra-pred
+                  (let ((extra-hit (funcall extra-pred line)))
+                    (when extra-hit (push extra-hit hits))))
+                (when hits
+                  (record-violation
+                   :banned-observability-sidecar
+                   (format nil "~A:~D" rel line-no)
+                   (format nil "Forbidden sidecar/ambient-trace/raw-error token(s): ~{~A~^, ~}"
+                           (nreverse hits)))))))))
+
+(defun %check-observability-anti-drift (root)
+  "Enforce Addendum 15 Section 15.2 Gate 2 across BOTH `cl/` and `crates/mandrill_runtime/src/`:
+   1. Zero banned sidecar/ambient-trace/fiber-trace/FFI-log-spam tokens.
+   2. Zero raw `(format *error-output*` runtime error bypasses in `cl/effect/`, `cl/effect_ring/`,
+      and `cl/mer/` (explicitly exempting `cl/mer/cli.lisp` top-level `sb-ext:exit` handler and
+      `cl/mer/compile-check.lisp` standalone compile-fail harness)."
+  (let ((rust-dir (merge-pathnames #P"crates/mandrill_runtime/src/" root))
+        (cl-dir   (merge-pathnames #P"cl/" root)))
+    (when (probe-file rust-dir)
+      (dolist (f (%walk-dir-files-raw rust-dir "rs"))
+        (%scan-file-for-banned-tokens f *banned-observability-tokens*)))
+    (when (probe-file cl-dir)
+      (dolist (f (%walk-dir-files-raw cl-dir "lisp"))
+        (let* ((rel (%rel-path f))
+               (check-err-out-p
+                 (and (or (%starts-with-p rel "cl/effect/")
+                          (%starts-with-p rel "cl/effect_ring/")
+                          (%starts-with-p rel "cl/mer/"))
+                      (not (string= rel "cl/mer/cli.lisp"))
+                      (not (string= rel "cl/mer/compile-check.lisp")))))
+          (unless (string= rel "cl/tests/trivium-gate.lisp")
+            (%scan-file-for-banned-tokens
+             f *banned-observability-tokens*
+             :extra-pred (when check-err-out-p
+                           (lambda (line)
+                             (when (search "(format *error-output*" line :test #'char-equal)
+                               "(format *error-output*"))))))))))
+
 ;;; 6. Runner -----------------------------------------------------------------
 
 (defun run-trivium-gate (&optional (argv sb-ext:*posix-argv*))
@@ -1185,7 +1278,8 @@
         (%check-no-ct-files scan-roots)
         (when (null cli-dirs)
           (%check-package-equivocations public-packages)
-          (%check-package-grammar-explosion public-packages (append test-files app-files)))
+          (%check-package-grammar-explosion public-packages (append test-files app-files))
+          (%check-observability-anti-drift root))
         (%check-cl-libraries public-packages lib-files test-files app-files)
         (%check-consumer-apps app-files)
         (%check-formal-books formal-files lib-files app-files scan-roots))

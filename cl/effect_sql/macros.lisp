@@ -39,7 +39,22 @@
       (:left-join . "LEFT JOIN")))
   (defvar *migration-registry* (make-hash-table :test 'eq))
   (defvar *query-param-schemas* (make-hash-table :test 'eq))
+  (defvar *query-telemetry-meta* (make-hash-table :test 'eq))
   (defvar *active-migrations-stack* nil)
+
+  (defun register-query-metadata (name query-id sql param-count col-count)
+    "Retain compile-time query identity metadata for SQL telemetry without altering VerifiedQuery layout."
+    (when (symbolp name)
+      (setf (gethash name *query-telemetry-meta*)
+            (list :name query-id
+                  :sql sql
+                  :param-count param-count
+                  :col-count col-count)))
+    query-id)
+
+  (defun lookup-query-metadata (name)
+    "Return retained SQL telemetry metadata plist for query symbol NAME, or NIL."
+    (when (symbolp name) (gethash name *query-telemetry-meta*)))
 
   (defun push-active-migrations (catalog-sym)
     (push catalog-sym *active-migrations-stack*)
@@ -849,17 +864,21 @@
 
   (defun %verify-and-emit-query (name specs sql parsed-params row-type verify-rev &key (export :auto))
     (let ((params-type (params-spec->coalton-type parsed-params))
-          (param-names (mapcar (lambda (p) (string-downcase (car p))) parsed-params)))
+          (param-names (mapcar (lambda (p) (string-downcase (car p))) parsed-params))
+          (query-id    (string-downcase (symbol-name name))))
       (multiple-value-bind (param-count col-count non-null-mask)
           (mandrill-ffi:verify-turso-migrations-and-query
            specs :query-sql sql :expected-params (length parsed-params)
                  :verify-reversibility verify-rev)
         (register-query-params name param-names)
+        (register-query-metadata name query-id sql param-count col-count)
         (effect-internal:maybe-wrap-export
          export (list name)
          `(cl:progn
             (cl:eval-when (:compile-toplevel :load-toplevel :execute)
-              (effect-sql-internal:register-query-params ',name ',param-names))
+              (effect-sql-internal:register-query-params ',name ',param-names)
+              (effect-sql-internal::register-query-metadata
+               ',name ,query-id ,sql ,param-count ,col-count))
             (coalton:coalton-toplevel
               (coalton:declare ,name (effect-sql:VerifiedQuery ,params-type ,row-type))
               (coalton:define ,name

@@ -17,36 +17,45 @@ use effect::{
     memory, request_resolver, service,
 };
 use std::num::NonZeroUsize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, io::Write, sync::Arc};
 
 /// A scoped resolver shares one record lookup across the requested batch.
 fn resolve_tickets(
     index: PreparedResolverIndex<u64, Arc<Pickup>, UnknownTicket>,
     group: RequestGroup,
     keys: [(RequestKey, u64); 3],
-    control: Arc<
+    control: &Arc<
         program_memory::ScopedExecution<Cafe<Records>, RequestResolverError<UnknownTicket>>,
     >,
 ) -> Effect<(), RequestResolverError<UnknownTicket>, Cafe<Records>> {
     let index = Arc::new(index);
-    let body_control = Arc::clone(&control);
+    let body_control = Arc::clone(control);
     effect_scope! {
         storage: &control.storage, execution: &control.execution,
         body: move |scope: Scope<RequestResolverError<UnknownTicket>>| {
-            let index = index.try_clone();
+            let index = Arc::clone(&index);
             let group = group.clone();
             let keys = keys.clone();
             let body_control = Arc::clone(&body_control);
+            let shared_scope = Arc::new(scope);
             effect! {
                 storage: &body_control.storage;
                 scopes: &body_control.scopes;
-                let scope = scope.clone();
-                let index = index.as_ref().map_err(|error| *error).and_then(|index| index.try_clone());
+                let shared_scope = Arc::clone(&shared_scope);
+                let index = Arc::clone(&index);
                 let requests = keys.clone().map(|(key, number)| Request::new(key, group.clone(), number));
+                let scope = match shared_scope.try_clone() {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        effect_die! {
+                            defect: effect::Defect::new(format!("clone resolver scope: {error:?}")),
+                        }?
+                    }
+                };
                 let records = service! { env |env: &Cafe<Records>| { env.services.clone() }, }?;
                 let index = effect_try_sync! {
                     once;
-                    body: move || index,
+                    body: move || index.try_clone(),
                     on_error: RequestResolverError::Memory,
                 }?;
                 let resolve_batch = move |_group, mut batch: PreparedRequestBatch<u64, Arc<Pickup>, UnknownTicket>| {
@@ -54,10 +63,10 @@ fn resolve_tickets(
                     effect::effect_sync! {
                         once; body: move || {
                         while let Some(number) = batch.next_request() {
-                            let outcome = match records.get(&number) {
-                                Some(ticket) => Exit::Success(ticket.clone()),
-                                None => Exit::Fail(UnknownTicket(number)),
-                            };
+                            let outcome = records.get(&number).map_or_else(
+                                || Exit::Fail(UnknownTicket(number)),
+                                |ticket| Exit::Success(Arc::clone(ticket)),
+                            );
                             if batch.push(outcome).is_err() {
                                 break;
                             }
@@ -78,9 +87,8 @@ fn resolve_tickets(
                         other @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => effect_die! { defect: effect::Defect::new(format!("lookup did not settle: {other:?}")), }?,
                     };
                     let text = match text { Ok(text) => text, Err(error) => effect_die! { defect: error, }?, };
-                    use std::io::Write;
                     let written = writeln!(std::io::stdout().lock(), "{text}");
-                    match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
+                    match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
                 }
             }
         },
@@ -175,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "pickup-resolver",
         RequestResolverError::Memory,
     )?);
-    let program = resolve_tickets(index, group, keys, Arc::clone(&control));
+    let program = resolve_tickets(index, group, keys, &control);
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );

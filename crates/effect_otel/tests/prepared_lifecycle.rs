@@ -16,8 +16,8 @@ use effect::{
     PreparedPanicConfig, PreparedPanicPool, Tracer, effect_future, span,
 };
 use effect_otel::{
-    LogRouting, MetricPolicy, NativeError, OtelBackend, OtelContext, OtelMetricError,
-    OtelMetricRecorder, PreparedOwnedProviders, PreparedProviderLifecycle,
+    LogRouting, MetricPolicy, NativeError, OtelBackend, OtelBackendConfig, OtelContext,
+    OtelMetricError, OtelMetricRecorder, PreparedOwnedProviders, PreparedProviderLifecycle,
     PreparedProviderLifecycleError, PreparedShutdownWorkers, ProviderFactories, Redaction,
     ShutdownPolicy,
 };
@@ -276,25 +276,25 @@ fn selected_close_waits_for_live_span_with_ordinary_blocking_stopped() -> Result
         ),
     )
     .map_err(|error| error.to_string())?;
-    let backend = OtelBackend::new(
+    let backend = OtelBackend::new(OtelBackendConfig {
         dispatch,
-        &effect_otel::OtelBackendStorage {
+        storage: &effect_otel::OtelBackendStorage {
             tracing: &tracing,
             controls: &controls,
         },
         diagnostics,
-        providers
+        providers: providers
             .try_clone()
             .map_err(|error| format!("{error:?}"))?,
-        OtelContext::default(),
-        Redaction::new(
+        context: OtelContext::default(),
+        redaction: Redaction::new(
             |annotations| Ok(annotations.clone()),
             |attributes| Ok(attributes.to_vec()),
             |message| Ok(Arc::from(message)),
         ),
         metrics,
-        tracing::Level::INFO,
-    )
+        span_level: tracing::Level::INFO,
+    })
     .map_err(|error| format!("{error:?}"))?;
     let span_env = Arc::new(SpanEnv {
         clock: TokioClock::new(runtime.clone()),

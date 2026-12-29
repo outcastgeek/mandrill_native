@@ -18,7 +18,8 @@ use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::memory::FixedVector;
-use effect::{Exit, JsonValue, effect_sync, memory_write};
+use effect::{Exit, JsonValue, LogLevel, effect_sync, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_cms::attachments::{
     MediaAttachmentInput, MediaAttachmentRoleOptions, promote_attachment_input,
 };
@@ -254,6 +255,20 @@ pub unsafe fn cms_media_validate_upload(
         raw.size_bytes,
         raw.max_bytes,
     );
+    if !issues.is_empty() {
+        let reason = issues.iter().next().unwrap_or("upload_validation_failed");
+        let size_i64 = i64::try_from(raw.size_bytes).unwrap_or(i64::MAX);
+        cms.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::media",
+            "cms.attachment.rejected",
+            &[
+                ("reason", SinkFieldValue::Str(reason)),
+                ("mime", SinkFieldValue::Str(content_type)),
+                ("size_bytes", SinkFieldValue::I64(size_i64)),
+            ],
+        );
+    }
 
     build_json_string(|w| {
         w.begin_object()?;
@@ -330,6 +345,20 @@ pub fn cms_authoring_translate_key(
 ) -> BridgeResult<String> {
     rt.cms.require_enabled()?;
     if key.trim().is_empty() {
+        rt.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::authoring",
+            "cms.translation.failed",
+            &[
+                ("provider", SinkFieldValue::Str("local")),
+                ("target_lang", SinkFieldValue::Str(locale.trim())),
+                (
+                    "status",
+                    SinkFieldValue::I64(i64::from(MandrillStatus::InvalidArg.as_i32())),
+                ),
+                ("dur_ms", SinkFieldValue::F64(0.0_f64)),
+            ],
+        );
         return Err((
             MandrillStatus::InvalidArg,
             "translation key must not be empty",
@@ -435,11 +464,22 @@ fn resolve_one_prepared_token(
     token: ShortcodeToken,
     options: ContentRenderOptions,
 ) -> BridgeResult<Option<PreparedContentFragment>> {
-    let key = token.name.trim();
+    let mut key_buf = crate::event_ring::StackFmt::<64>::new();
+    let _ = core::fmt::Write::write_str(&mut key_buf, token.name.trim());
+    let key = key_buf.as_str();
     let Some((_, resolver)) = resolvers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(key))
     else {
+        rt.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::content",
+            "cms.shortcode.rejected",
+            &[
+                ("name", SinkFieldValue::Str(key)),
+                ("reason", SinkFieldValue::Str("unknown_shortcode")),
+            ],
+        );
         return Ok(None);
     };
     let eff = renderer.resolve(Arc::clone(resolver), token, options, map_memory_status);
@@ -451,7 +491,18 @@ fn resolve_one_prepared_token(
     })?;
     match exit {
         Exit::Success(frag) => Ok(Some(frag)),
-        Exit::Fail(st) => Err((st, "PreparedShortcodeRenderer failed")),
+        Exit::Fail(st) => {
+            rt.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_cms::content",
+                "cms.shortcode.rejected",
+                &[
+                    ("name", SinkFieldValue::Str(key)),
+                    ("reason", SinkFieldValue::Str("resolver_failed")),
+                ],
+            );
+            Err((st, "PreparedShortcodeRenderer failed"))
+        }
         Exit::Interrupted => Err((MandrillStatus::Cancelled, "shortcode render cancelled")),
         Exit::Die(_) | Exit::FinalizationFailed(_) => {
             Err((MandrillStatus::InternalDefect, "shortcode render defect"))

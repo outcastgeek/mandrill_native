@@ -80,7 +80,7 @@ struct Native {
 #[test]
 /// Verify owner abandonment invalidates resource handles without claiming awaited release completed.
 fn abandoned_resource_owner_invalidates_handles_without_claiming_awaited_release()
--> Result<(), effect::memory::MemoryError> {
+-> Result<(), Box<dyn std::error::Error>> {
     struct Owned(Arc<AtomicUsize>);
     impl Drop for Owned {
         fn drop(&mut self) {
@@ -91,14 +91,14 @@ fn abandoned_resource_owner_invalidates_handles_without_claiming_awaited_release
     let releases = Arc::new(AtomicUsize::new(0));
     let slot = Arc::new(Mutex::new(None::<ResourceValue<Owned>>));
     let owned = Arc::clone(&drops);
-    let released = Arc::clone(&releases);
+    let release_count = Arc::clone(&releases);
     let witness = Arc::clone(&slot);
     let program: Effect<(), Error, ResourceEnvironment> = effect_resource! {
     acquire: effect_sync! { body: move || Owned(Arc::clone(&owned)), }, release: move |resource, _| {
-                let released = Arc::clone(&released);
+                let release_count = Arc::clone(&release_count);
                 effect_resource! { release_future; body: move |_| async move {
                     drop(resource);
-                    let _ = released.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_count.fetch_add(1, Ordering::SeqCst);
                 }, }
             }, body: move |handle| {
             *witness
@@ -109,7 +109,7 @@ fn abandoned_resource_owner_invalidates_handles_without_claiming_awaited_release
     };
     let (mut driver, observer) = program.try_owned_run_with_frames(
         Arc::new(ResourceEnvironment::new()?),
-        owned_run_frames::frames(),
+        owned_run_frames::frames()?,
         Error::Memory,
     )?;
     drive::until(std::pin::Pin::new(&mut driver), || {
@@ -279,11 +279,11 @@ fn macro_resource_bindings_scope_the_remaining_workflow_and_release_in_reverse_o
 #[test]
 /// Verify late acquisition success installs resource ownership before pending cancellation.
 fn late_success_installs_ownership_before_pending_cancellation()
--> Result<(), effect::memory::MemoryError> {
+-> Result<(), Box<dyn std::error::Error>> {
     let cancellation = Arc::new(ResourceEnvironment::new()?);
     let request = Arc::clone(&cancellation);
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.try_clone().expect("test clone");
+    let entered_witness = entered.try_clone()?;
     let releases = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&releases);
     let bodies = Arc::new(AtomicUsize::new(0));
@@ -309,10 +309,9 @@ fn late_success_installs_ownership_before_pending_cancellation()
     let (driver, observer) = program
         .try_owned_run_cancellable_with_frames(
             cancellation,
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     let (((), outcome), ()) = block_on(join(join(driver, observer), async move {
         let _ = entered.cancelled().await;
         assert!(request.request());
@@ -448,7 +447,7 @@ fn body_and_release_factory_panics_preserve_release_obligations_and_outcomes()
 #[test]
 /// Verify observer abandonment leaves resource release owned by the execution driver.
 fn losing_observer_keeps_resource_release_owned_by_the_driver()
--> Result<(), effect::memory::MemoryError> {
+-> Result<(), Box<dyn std::error::Error>> {
     let cancellation = Arc::new(ResourceEnvironment::new()?);
     let releases = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&releases);
@@ -459,9 +458,9 @@ fn losing_observer_keeps_resource_release_owned_by_the_driver()
         }, }
     }, };
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.try_clone().expect("test clone");
+    let entered_witness = Arc::new(entered.try_clone()?);
     let program = effect_resource! { use; binding: binding, body: move |_| {
-        let entered_witness = entered_witness.try_clone().expect("test clone");
+        let entered_witness = Arc::clone(&entered_witness);
         effect_future! { body: move |cancel| {
             assert!(entered_witness.request());
             async move {
@@ -472,10 +471,9 @@ fn losing_observer_keeps_resource_release_owned_by_the_driver()
     let (mut driver, observer) = program
         .try_owned_run_cancellable_with_frames(
             Arc::clone(&cancellation),
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     drive::until(std::pin::Pin::new(&mut driver), || entered.is_requested());
     drop(observer);
     assert!(cancellation.request());

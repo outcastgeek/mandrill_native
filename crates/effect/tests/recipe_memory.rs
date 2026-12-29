@@ -122,22 +122,25 @@ fn env(memory: &PreparedMemory<'static>, value: usize) -> Result<Env, MemoryErro
 /// Reads the fixture's value through the stored callback interface.
 fn read_value(env: &Env) -> Result<usize, MemoryError> {
     env.calls.fetch_add(1, Ordering::SeqCst);
+    if env.value == usize::MAX {
+        return Err(MemoryError::Closed);
+    }
     Ok(env.value)
 }
 /// Borrows the environment's recipe construction pool.
-fn recipe_pool(env: &Env) -> &FramePool<'static> {
+const fn recipe_pool(env: &Env) -> &FramePool<'static> {
     &env.recipes
 }
 /// Borrows the environment's composite recipe pool.
-fn composite_pool(env: &Env) -> &FramePool<'static> {
+const fn composite_pool(env: &Env) -> &FramePool<'static> {
     &env.composites
 }
 /// Borrows the environment's callback capture pool.
-fn callback_pool(env: &Env) -> &FramePool<'static> {
+const fn callback_pool(env: &Env) -> &FramePool<'static> {
     &env.callbacks
 }
 /// Passes the capacity error through unchanged to the fixture's error channel.
-fn capacity(error: MemoryError) -> MemoryError {
+const fn capacity(error: MemoryError) -> MemoryError {
     error
 }
 
@@ -152,6 +155,7 @@ fn stored_cache_recipes_admit_without_allocating_and_refund_on_refusal() -> Resu
     };
 
     struct CacheEnv(TestClock);
+    type Storage = effect::EffectConstruction<CacheEnv, SharedValue<MemoryError>>;
     impl HasClock for CacheEnv {
         type Clock = TestClock;
         fn clock(&self) -> &TestClock {
@@ -176,7 +180,6 @@ fn stored_cache_recipes_admit_without_allocating_and_refund_on_refusal() -> Resu
     let cache_recipes = memory.frames(REGION, 2, layout)?;
     let refused_recipes = memory.frames(REGION, 1, layout)?;
     let on_capacity = SharedValue::new;
-    type Storage = effect::EffectConstruction<CacheEnv, SharedValue<MemoryError>>;
     let scope_storage: Storage =
         effect! { construction; pool: &scope_recipes, on_capacity: on_capacity, }?;
     let cache_storage: Storage =
@@ -211,9 +214,10 @@ fn stored_cache_recipes_admit_without_allocating_and_refund_on_refusal() -> Resu
     let scope =
         effect_scope! { from_prepared; scope: scope_owner.handle()?, storage: &scope_storage, }?;
     let load = |_: &usize| effect_sync! { body: || 5usize, };
+    let cloned_scope = scope.try_clone()?;
     let (prepared, allocations) = counted(|| {
         cache! { storage: &cache_storage,
-        scope: scope.try_clone().expect("test clone"), config: config.clone(), options: options.clone(), load: load, }
+        scope: cloned_scope, config: config.clone(), options: options.clone(), load: load, }
     });
     assert_eq!(allocations, 0);
     assert_eq!(cache_recipes.active(), 2);
@@ -229,7 +233,7 @@ fn stored_cache_recipes_admit_without_allocating_and_refund_on_refusal() -> Resu
     let outcome =
         block_on(refused.run_with_frames(Arc::new(CacheEnv(TestClock::default())), frames));
     let Exit::Fail(error) = outcome else {
-        panic!("expected cache construction refusal")
+        return Err(MemoryError::UnsupportedRunContract);
     };
     assert_eq!(error.with(|error| *error), Ok(MemoryError::NoSlot));
     assert_eq!(work.active(), 0);
@@ -369,7 +373,7 @@ fn stored_schedule_refuses_initial_and_next_state_without_retrying() -> Result<(
     let policy = || -> Schedule<MemoryError, ()> {
         schedule! {
             storage: &policy_storage, state: (),
-            step: |_, _, _, _| Ok(((), Some((Duration::ZERO, ())))),
+            step: |(), _, _, _| Ok(((), Some((Duration::ZERO, ())))),
         }
     };
 
@@ -391,6 +395,52 @@ fn stored_schedule_refuses_initial_and_next_state_without_retrying() -> Result<(
     drop(refused);
     assert_eq!(policies.active(), 0);
     assert_eq!(recipes.active(), 0);
+    Ok(())
+}
+
+fn assert_admitted_execution_refusal(
+    construction: &Env,
+    execution: &Arc<Env>,
+    execution_memory: PreparedMemory<'static>,
+    construction_memory: PreparedMemory<'static>,
+    combined: Effect<usize, MemoryError, Env>,
+) -> Result<(), MemoryError> {
+    let make_description = move || match combined.clone().into_prepared_sync() {
+        Ok(description) => description,
+        Err((error, _)) => {
+            std::panic::resume_unwind(Box::new(format!("unexpected lowering refusal: {error:?}")))
+        }
+    };
+    let plan = effect_prepare! {
+        graph;
+        program: make_description(),
+        contract: DynamicRunContract::GeneratedGraph { clock_ticks: 0, contexts: 8, listeners: 0, bridges: 0 },
+    };
+    let demand = plan.demand(1)?;
+    let frames = execution_memory.frames(REGION, demand.frames_per_run, demand.frame_layout)?;
+    let run = effect_prepare! {
+        prepare; plan: plan, memory: execution_memory, region: REGION, capacity: 1, frames: frames,
+    }?;
+    let _construction_sealed = construction_memory.seal();
+    let _execution_sealed = execution_memory.seal();
+    let invocation = effect_prepare! { admit; run: &run, environment: Arc::clone(execution), }?;
+    let output = block_on(invocation.run());
+    assert!(output.with(|exit| matches!(exit, Exit::Success(58))).is_ok_and(|ok| ok));
+    assert_eq!(execution.recipes.active(), 0);
+    assert_eq!(execution.composites.active(), 0);
+    assert_eq!(execution.callbacks.active(), 0);
+    assert_eq!(construction.callbacks.active(), 0);
+    assert_eq!(construction.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(execution.calls.load(Ordering::SeqCst), 2);
+    drop(output);
+    let blocked = execution.callbacks.reserve::<usize>()?;
+    let invocation = effect_prepare! { admit; run: &run, environment: Arc::clone(execution), }?;
+    let (output, allocations) = counted(|| block_on(invocation.run()));
+    assert_eq!(allocations, 0, "admitted refusal must settle using reserved frames");
+    assert!(output.with(|exit| matches!(exit, Exit::Fail(MemoryError::NoSlot))).is_ok_and(|ok| ok));
+    assert_eq!(execution.calls.load(Ordering::SeqCst), 2, "refusal skips both callbacks");
+    drop(output);
+    drop(blocked);
     Ok(())
 }
 
@@ -422,16 +472,8 @@ fn construction_region_refusal_and_distinct_execution_region() -> Result<(), Mem
         )
     });
     assert!(matches!(refused, Err(MemoryError::NoSlot)));
-    assert_eq!(
-        allocations, 0,
-        "refusal must not fall back to the global allocator"
-    );
-    assert_eq!(
-        factories.load(Ordering::SeqCst),
-        1,
-        "refusal must skip factory"
-    );
-
+    assert_eq!(allocations, 0, "refusal must not fall back to the global allocator");
+    assert_eq!(factories.load(Ordering::SeqCst), 1, "refusal must skip factory");
     let combined = match first.try_bind_reserved_sync_in(
         &construction,
         composite_pool,
@@ -452,61 +494,13 @@ fn construction_region_refusal_and_distinct_execution_region() -> Result<(), Mem
     assert_eq!(construction.composites.active(), 1);
     assert_eq!(construction.callbacks.active(), 0);
     assert_eq!(execution.callbacks.active(), 0);
-
-    let make_description = move || match combined.clone().into_prepared_sync() {
-        Ok(description) => description,
-        Err((error, _)) => panic!("unexpected lowering refusal: {error:?}"),
-    };
-    let plan = effect_prepare! {
-        graph;
-        program: make_description(),
-        contract: DynamicRunContract::GeneratedGraph { clock_ticks: 0, contexts: 8, listeners: 0, bridges: 0 },
-    };
-    let demand = plan.demand(1)?;
-    let frames = execution_memory.frames(REGION, demand.frames_per_run, demand.frame_layout)?;
-    let run = effect_prepare! {
-        prepare; plan: plan, memory: execution_memory, region: REGION, capacity: 1, frames: frames,
-    }?;
-    let _construction_sealed = construction_memory.seal();
-    let _execution_sealed = execution_memory.seal();
-    let invocation = effect_prepare! { admit; run: &run, environment: Arc::clone(&execution), }?;
-    let output = block_on(invocation.run());
-    assert!(
-        output
-            .with(|exit| matches!(exit, Exit::Success(58)))
-            .is_ok_and(|ok| ok)
-    );
-    assert_eq!(execution.recipes.active(), 0);
-    assert_eq!(execution.composites.active(), 0);
-    assert_eq!(execution.callbacks.active(), 0);
-    assert_eq!(construction.callbacks.active(), 0);
-    assert_eq!(construction.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(execution.calls.load(Ordering::SeqCst), 2);
-    drop(output);
-
-    // Exhaust the execution callback pool after construction. The admitted
-    // graph must publish the caller-mapped failure using its held terminal
-    // frames, without running the predecessor or requesting global storage.
-    let blocked = execution.callbacks.reserve::<usize>()?;
-    let invocation = effect_prepare! { admit; run: &run, environment: Arc::clone(&execution), }?;
-    let (output, allocations) = counted(|| block_on(invocation.run()));
-    assert_eq!(
-        allocations, 0,
-        "admitted refusal must settle using reserved frames"
-    );
-    assert!(
-        output
-            .with(|exit| matches!(exit, Exit::Fail(MemoryError::NoSlot)))
-            .is_ok_and(|ok| ok)
-    );
-    assert_eq!(
-        execution.calls.load(Ordering::SeqCst),
-        2,
-        "refusal skips both callbacks"
-    );
-    drop(output);
-    drop(blocked);
-    Ok(())
+    assert_admitted_execution_refusal(
+        &construction,
+        &execution,
+        execution_memory,
+        construction_memory,
+        combined,
+    )
 }
 
 #[test]
@@ -723,7 +717,7 @@ fn ordinary_region_composition_reuses_and_refuses_without_global_storage() -> Re
     assert_eq!(allocations, 0);
     assert_eq!(execution.calls.load(Ordering::SeqCst), 4);
     drop(held);
-    let (_, allocations) = counted(|| {
+    let ((), allocations) = counted(|| {
         drop(flat);
         drop(mapped);
     });
@@ -767,7 +761,7 @@ fn ordinary_region_chain_abandonment_and_destruction_are_stack_safe() -> Result<
     let _sealed = memory.seal();
     let selected = frames.try_clone()?;
     let run_environment = Arc::clone(&environment);
-    let (_, allocations) = counted(|| {
+    let ((), allocations) = counted(|| {
         use std::future::Future;
         let mut run = std::pin::pin!(effect.run_with_frames(run_environment, selected));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -784,7 +778,7 @@ fn ordinary_region_chain_abandonment_and_destruction_are_stack_safe() -> Result<
     assert!(matches!(output, Exit::Success(value) if value == 7 + DEPTH));
     assert_eq!(allocations, 0);
     assert_eq!(work.active(), 0);
-    let (_, allocations) = counted(|| drop(effect));
+    let ((), allocations) = counted(|| drop(effect));
     assert_eq!(allocations, 0);
     assert_eq!(environment.recipes.active(), 0);
     assert_eq!(environment.composites.active(), 0);
@@ -843,8 +837,11 @@ fn stored_sequence_preserves_user_calls_once_selection_and_owned_two_bind_values
             move || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 if exhaust.load(Ordering::SeqCst) {
-                    let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while let Ok(frame) = work.reserve::<usize>() { held.push(frame); }
+                    while let Ok(frame) = work.reserve::<usize>() {
+                        held.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(frame);
+                    }
                 }
                 Owned(7)
             }
@@ -950,7 +947,10 @@ fn stored_once_uses_one_slot_and_keeps_capture_until_successful_claim() -> Resul
     assert_eq!(allocations, 0);
     match output {
         Exit::Success(value) => assert_eq!(value.value.get(), 7),
-        _ => panic!("once callback did not run"),
+        Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_) => return Err(MemoryError::UnsupportedRunContract),
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -964,57 +964,58 @@ fn stored_once_uses_one_slot_and_keeps_capture_until_successful_claim() -> Resul
     Ok(())
 }
 
+struct PinnedFutureWitness {
+    local_polls: Cell<usize>,
+    polls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+    value: usize,
+    _cancellation: effect::Cancellation,
+    _pin: std::marker::PhantomPinned,
+}
+impl std::future::Future for PinnedFutureWitness {
+    type Output = Result<usize, MemoryError>;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_ref().get_ref();
+        this.polls.fetch_add(1, Ordering::SeqCst);
+        let prior = this.local_polls.replace(this.local_polls.get() + 1);
+        if prior == 0 {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Ok(this.value))
+        }
+    }
+}
+impl Drop for PinnedFutureWitness {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+struct CallbackOwnerWitness {
+    drops: Arc<AtomicUsize>,
+    native_drops: Arc<AtomicUsize>,
+    observed: Arc<AtomicUsize>,
+}
+impl CallbackOwnerWitness {
+    fn observe(&self) {
+        assert_eq!(self.drops.load(Ordering::SeqCst), 0);
+    }
+}
+impl Drop for CallbackOwnerWitness {
+    fn drop(&mut self) {
+        self.observed
+            .store(self.native_drops.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[test]
 /// Verify stored future admission precedes polling and pinned payload destruction precedes owner release.
 fn stored_future_preflights_pending_storage_and_destroys_pinned_payload_before_owner()
 -> Result<(), MemoryError> {
-    struct Native {
-        local_polls: Cell<usize>,
-        polls: Arc<AtomicUsize>,
-        drops: Arc<AtomicUsize>,
-        value: usize,
-        _cancellation: effect::Cancellation,
-        _pin: std::marker::PhantomPinned,
-    }
-    impl std::future::Future for Native {
-        type Output = Result<usize, MemoryError>;
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            let this = self.as_ref().get_ref();
-            this.polls.fetch_add(1, Ordering::SeqCst);
-            let prior = this.local_polls.replace(this.local_polls.get() + 1);
-            if prior == 0 {
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            } else {
-                std::task::Poll::Ready(Ok(this.value))
-            }
-        }
-    }
-    impl Drop for Native {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    struct CallbackOwner {
-        drops: Arc<AtomicUsize>,
-        native_drops: Arc<AtomicUsize>,
-        observed: Arc<AtomicUsize>,
-    }
-    impl CallbackOwner {
-        fn observe(&self) {
-            assert!(self.drops.load(Ordering::SeqCst) == 0);
-        }
-    }
-    impl Drop for CallbackOwner {
-        fn drop(&mut self) {
-            self.observed
-                .store(self.native_drops.load(Ordering::SeqCst), Ordering::SeqCst);
-            self.drops.fetch_add(1, Ordering::SeqCst);
-        }
-    }
     let memory = arena()?;
     let layout = Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?;
     let environment = Arc::new(env(&memory, 29)?);
@@ -1024,7 +1025,7 @@ fn stored_future_preflights_pending_storage_and_destroys_pinned_payload_before_o
     let native_drops = Arc::new(AtomicUsize::new(0));
     let owner_drops = Arc::new(AtomicUsize::new(0));
     let owner_observed = Arc::new(AtomicUsize::new(0));
-    let owner = CallbackOwner {
+    let owner = CallbackOwnerWitness {
         drops: Arc::clone(&owner_drops),
         native_drops: Arc::clone(&native_drops),
         observed: Arc::clone(&owner_observed),
@@ -1035,7 +1036,7 @@ fn stored_future_preflights_pending_storage_and_destroys_pinned_payload_before_o
             let factories = Arc::clone(&factories); let polls = Arc::clone(&polls); let drops = Arc::clone(&native_drops);
             move |environment: Arc<Env>, cancellation| {
                 owner.observe(); factories.fetch_add(1, Ordering::SeqCst);
-                Native { local_polls: Cell::new(0), polls: Arc::clone(&polls), drops: Arc::clone(&drops), value: environment.value,
+                PinnedFutureWitness { local_polls: Cell::new(0), polls: Arc::clone(&polls), drops: Arc::clone(&drops), value: environment.value,
                     _cancellation: cancellation, _pin: std::marker::PhantomPinned }
             }
         },
@@ -1066,7 +1067,7 @@ fn stored_future_preflights_pending_storage_and_destroys_pinned_payload_before_o
     assert_eq!(polls.load(Ordering::SeqCst), 2);
     assert_eq!(native_drops.load(Ordering::SeqCst), 1);
     let run_environment = Arc::clone(&environment);
-    let (_, allocations) = counted(|| {
+    let ((), allocations) = counted(|| {
         use std::future::Future;
         let mut run = std::pin::pin!(future.run_with_frames(run_environment, frames));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1271,8 +1272,8 @@ fn stored_once_concurrent_claims_transfer_non_sync_capture_once() -> Result<(), 
                 counted(|| block_on(right.run_with_frames(right_environment, right_frames)))
             });
             (
-                left.join().expect("left run"),
-                right.join().expect("right run"),
+                left.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                right.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
             )
         });
     let is_success = |exit: &Exit<usize, MemoryError>| matches!(exit, Exit::Success(37));
@@ -1503,29 +1504,82 @@ fn stored_while_admits_scope_before_iteration_and_reuses_after_refusal() -> Resu
     Ok(())
 }
 
-#[test]
-/// Verify stored loop cancellation awaits exactly one prepared finalizer.
-fn stored_loop_cancellation_awaits_one_prepared_finalizer() -> Result<(), MemoryError> {
-    struct CancelEnv {
-        recipes: FramePool<'static>,
-        cancellation: effect::Cancellation,
+struct CancelLoopEnv {
+    recipes: FramePool<'static>,
+    cancellation: effect::Cancellation,
+}
+impl effect::HasCancellation for CancelLoopEnv {
+    fn cancellation(&self) -> &effect::Cancellation {
+        &self.cancellation
     }
-    impl effect::HasCancellation for CancelEnv {
-        fn cancellation(&self) -> &effect::Cancellation {
-            &self.cancellation
+}
+
+#[derive(Clone, Copy)]
+struct CancelLoopProbe<'a> {
+    target: usize,
+    signal: Option<&'a effect::Cancellation>,
+    expected_released: usize,
+}
+
+/// Polls a cancellable stored loop until the iteration count reaches `target` and verifies teardown.
+fn drive_cancel_loop_iteration(
+    program: &Effect<usize, MemoryError, CancelLoopEnv>,
+    environment: Arc<CancelLoopEnv>,
+    frames: RunFrames,
+    iterations: &AtomicUsize,
+    released: &AtomicUsize,
+    probe: CancelLoopProbe<'_>,
+) {
+    let (output, allocations) = counted(|| {
+        let mut running = std::pin::pin!(program.run_cancellable_with_frames(environment, frames));
+        let waker = futures_util::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        while iterations.load(Ordering::SeqCst) < probe.target {
+            let progress = std::future::Future::poll(running.as_mut(), &mut context);
+            assert!(
+                progress.is_pending(),
+                "loop ended before iteration {}: {progress:?}",
+                probe.target
+            );
         }
+        probe.signal.map(|signal| {
+            assert_eq!(released.load(Ordering::SeqCst), probe.expected_released);
+            assert!(signal.request());
+            block_on(running)
+        })
+    });
+    assert_eq!(allocations, 0);
+    if let Some(output) = output {
+        assert!(matches!(output, Exit::Interrupted));
     }
+}
+
+struct CancelLoopFixture {
+    program: Effect<usize, MemoryError, CancelLoopEnv>,
+    environment: Arc<CancelLoopEnv>,
+    cancellations: effect::PreparedCancellationPool,
+    signal: effect::Cancellation,
+    frames: RunFrames,
+    work: effect::memory::FramePool<'static>,
+    cleanup_work: effect::memory::FramePool<'static>,
+    scopes: effect::PreparedScopePool<MemoryError>,
+    iterations: Arc<AtomicUsize>,
+    released: Arc<AtomicUsize>,
+    _sealed: effect::memory::Memory<'static>,
+}
+
+fn prepare_cancel_loop_fixture() -> Result<CancelLoopFixture, MemoryError> {
     let memory = arena_bytes(4 * 1024 * 1024)?;
     let layout = Layout::from_size_align(8192, 64).map_err(|_| MemoryError::InvalidLayout)?;
     let cancellations = effect::PreparedCancellationPool::prepare(&memory, REGION, 3, 2)?;
     let cancellation = cancellations.reserve()?;
     let signal = cancellation.try_clone()?;
-    let environment = Arc::new(CancelEnv {
+    let environment = Arc::new(CancelLoopEnv {
         recipes: memory.frames(REGION, 8, layout)?,
         cancellation,
     });
     let storage = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: capacity, }?;
-    let acquire: Effect<usize, MemoryError, CancelEnv> =
+    let acquire: Effect<usize, MemoryError, CancelLoopEnv> =
         effect_sync! { storage: &storage, body: || 7 };
     let released = Arc::new(AtomicUsize::new(0));
     let release_calls = Arc::clone(&released);
@@ -1539,7 +1593,7 @@ fn stored_loop_cancellation_awaits_one_prepared_finalizer() -> Result<(), Memory
     let binding = effect::effect_resource! { prepare_future; plan: plan, memory: &memory, metadata: REGION, resources: 1 }?;
     let iterations = Arc::new(AtomicUsize::new(0));
     let pending_iterations = Arc::clone(&iterations);
-    let pending: Effect<usize, MemoryError, CancelEnv> = effect_try_future! {
+    let pending: Effect<usize, MemoryError, CancelLoopEnv> = effect_try_future! {
         storage: &storage, body: move |cancellation| {
             let iterations = Arc::clone(&pending_iterations);
             async move {
@@ -1564,10 +1618,12 @@ fn stored_loop_cancellation_awaits_one_prepared_finalizer() -> Result<(), Memory
         prepare_pool; memory: &memory, metadata: REGION, scopes: 1,
         limits: effect::PreparedScopeLimits { finalizers: 1, segments: 3 }, callbacks: work.try_clone()?, cleanup: cleanup,
     }?;
-    let program: Effect<usize, MemoryError, CancelEnv> = effect! {
+    let program: Effect<usize, MemoryError, CancelLoopEnv> = effect! {
         storage: &storage;
         scopes: &scopes;
-        let binding = binding.try_clone().unwrap_or_else(|_| panic!("binding retention"));
+        let binding = binding.try_clone().unwrap_or_else(|error| {
+            std::panic::resume_unwind(Box::new(format!("binding retention: {error}")))
+        });
         let pending = pending.clone();
         let _resource = binding?;
         let mut iteration = 0;
@@ -1576,129 +1632,96 @@ fn stored_loop_cancellation_awaits_one_prepared_finalizer() -> Result<(), Memory
     };
     let frames = RunFrames::new(work.try_clone()?, cleanup_work.try_clone()?)?
         .with_cancellation(&memory, REGION, 8, 2)?;
-    let _sealed = memory.seal();
+    Ok(CancelLoopFixture {
+        program, environment, cancellations, signal, frames, work, cleanup_work,
+        scopes, iterations, released, _sealed: memory.seal(),
+    })
+}
+
+#[test]
+/// Verify stored loop cancellation awaits exactly one prepared finalizer.
+fn stored_loop_cancellation_awaits_one_prepared_finalizer() -> Result<(), MemoryError> {
+    let f = prepare_cancel_loop_fixture()?;
     block_on(std::future::ready(()));
-    let selected = frames.try_clone()?;
-    let run_environment = Arc::clone(&environment);
+    let selected = f.frames.try_clone()?;
+    let run_environment = Arc::clone(&f.environment);
     let ((), unpolled_allocations) =
-        counted(|| drop(program.run_cancellable_with_frames(run_environment, selected)));
+        counted(|| drop(f.program.run_cancellable_with_frames(run_environment, selected)));
     assert_eq!(unpolled_allocations, 0);
-    assert_eq!(iterations.load(Ordering::SeqCst), 0);
-    assert_eq!(scopes.active(), 0);
-    let selected = frames.try_clone()?;
-    let run_environment = Arc::clone(&environment);
-    let (output, allocations) = counted(|| {
-        let mut future =
-            std::pin::pin!(program.run_cancellable_with_frames(run_environment, selected));
-        let waker = futures_util::task::noop_waker();
-        let mut context = std::task::Context::from_waker(&waker);
-        while iterations.load(Ordering::SeqCst) == 0 {
-            let progress = std::future::Future::poll(future.as_mut(), &mut context);
-            assert!(
-                progress.is_pending(),
-                "loop ended before its first iteration: {progress:?}"
-            );
-        }
-        assert_eq!(released.load(Ordering::SeqCst), 0);
-        assert!(signal.request());
-        block_on(future)
+    assert_eq!(f.iterations.load(Ordering::SeqCst), 0);
+    assert_eq!(f.scopes.active(), 0);
+    drive_cancel_loop_iteration(&f.program, Arc::clone(&f.environment), f.frames.try_clone()?, &f.iterations, &f.released, CancelLoopProbe { target: 1, signal: Some(&f.signal), expected_released: 0 });
+    assert_eq!(f.released.load(Ordering::SeqCst), 7);
+    assert_eq!(f.iterations.load(Ordering::SeqCst), 1);
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.work.active(), 0);
+    assert_eq!(f.cleanup_work.active(), 0);
+    let abandoned_environment = Arc::new(CancelLoopEnv {
+        recipes: f.environment.recipes.try_clone()?,
+        cancellation: f.cancellations.reserve()?,
     });
-    assert!(matches!(output, Exit::Interrupted));
-    assert_eq!(allocations, 0);
-    assert_eq!(released.load(Ordering::SeqCst), 7);
-    assert_eq!(iterations.load(Ordering::SeqCst), 1);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(work.active(), 0);
-    assert_eq!(cleanup_work.active(), 0);
-    let abandoned_environment = Arc::new(CancelEnv {
-        recipes: environment.recipes.try_clone()?,
-        cancellation: cancellations.reserve()?,
-    });
-    let selected = frames.try_clone()?;
-    let ((), allocations) = counted(|| {
-        let mut running =
-            std::pin::pin!(program.run_cancellable_with_frames(abandoned_environment, selected));
-        let waker = futures_util::task::noop_waker();
-        let mut context = std::task::Context::from_waker(&waker);
-        while iterations.load(Ordering::SeqCst) < 2 {
-            assert!(std::future::Future::poll(running.as_mut(), &mut context).is_pending());
-        }
-        // Drop abandons the owner; it cannot run awaited release work.
-    });
-    assert_eq!(allocations, 0);
-    assert_eq!(released.load(Ordering::SeqCst), 7);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(work.active(), 0);
-    let reused_cancellation = cancellations.reserve()?;
+    drive_cancel_loop_iteration(&f.program, abandoned_environment, f.frames.try_clone()?, &f.iterations, &f.released, CancelLoopProbe { target: 2, signal: None, expected_released: 7 });
+    assert_eq!(f.released.load(Ordering::SeqCst), 7);
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.work.active(), 0);
+    let reused_cancellation = f.cancellations.reserve()?;
     let reused_signal = reused_cancellation.try_clone()?;
-    let reused_environment = Arc::new(CancelEnv {
-        recipes: environment.recipes.try_clone()?,
+    let reused_environment = Arc::new(CancelLoopEnv {
+        recipes: f.environment.recipes.try_clone()?,
         cancellation: reused_cancellation,
     });
-    let selected = frames.try_clone()?;
-    let (output, allocations) = counted(|| {
-        let mut running =
-            std::pin::pin!(program.run_cancellable_with_frames(reused_environment, selected));
-        let waker = futures_util::task::noop_waker();
-        let mut context = std::task::Context::from_waker(&waker);
-        while iterations.load(Ordering::SeqCst) < 3 {
-            assert!(std::future::Future::poll(running.as_mut(), &mut context).is_pending());
-        }
-        assert!(reused_signal.request());
-        block_on(running)
-    });
-    assert!(matches!(output, Exit::Interrupted));
-    assert_eq!(allocations, 0);
-    assert_eq!(released.load(Ordering::SeqCst), 14);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(work.active(), 0);
-    assert_eq!(cleanup_work.active(), 0);
+    drive_cancel_loop_iteration(&f.program, reused_environment, f.frames, &f.iterations, &f.released, CancelLoopProbe { target: 3, signal: Some(&reused_signal), expected_released: 7 });
+    assert_eq!(f.released.load(Ordering::SeqCst), 14);
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.work.active(), 0);
+    assert_eq!(f.cleanup_work.active(), 0);
     Ok(())
+}
+
+struct SelectedClock {
+    inner: effect::TestClock,
+    sleeping: std::sync::atomic::AtomicBool,
+}
+impl effect::Clock for SelectedClock {
+    fn now(&self) -> std::time::Duration {
+        self.inner.now()
+    }
+    fn sleep(
+        &self,
+        duration: std::time::Duration,
+        cancellation: effect::Cancellation,
+        frames: Option<&FramePool<'static>>,
+    ) -> Result<effect::ClockFuture, MemoryError> {
+        let wait = self.inner.sleep(duration, cancellation, frames)?;
+        self.sleeping.store(true, Ordering::SeqCst);
+        Ok(wait)
+    }
+}
+struct SelectedClockEnv {
+    recipes: FramePool<'static>,
+    clock: SelectedClock,
+    gated: AtomicUsize,
+}
+impl effect::HasClock for SelectedClockEnv {
+    type Clock = SelectedClock;
+    fn clock(&self) -> &SelectedClock {
+        &self.clock
+    }
 }
 
 #[test]
 /// Verify stored loop binding retains virtual clock acknowledgement through its continuation.
 fn stored_loop_bind_does_not_acknowledge_virtual_tick_before_continuation()
 -> Result<(), MemoryError> {
-    use effect::{Cancellation, Clock, ClockFuture, TestClock};
+    use effect::TestClock;
     use std::future::Future;
     use std::pin::pin;
     use std::sync::atomic::AtomicBool;
     use std::task::{Context, Poll};
     use std::time::Duration;
-    struct SelectedClock {
-        inner: TestClock,
-        sleeping: AtomicBool,
-    }
-    impl Clock for SelectedClock {
-        fn now(&self) -> Duration {
-            self.inner.now()
-        }
-        fn sleep(
-            &self,
-            duration: Duration,
-            cancellation: Cancellation,
-            frames: Option<&FramePool<'static>>,
-        ) -> Result<ClockFuture, MemoryError> {
-            let wait = self.inner.sleep(duration, cancellation, frames)?;
-            self.sleeping.store(true, Ordering::SeqCst);
-            Ok(wait)
-        }
-    }
-    struct ClockEnv {
-        recipes: FramePool<'static>,
-        clock: SelectedClock,
-        gated: AtomicUsize,
-    }
-    impl effect::HasClock for ClockEnv {
-        type Clock = SelectedClock;
-        fn clock(&self) -> &SelectedClock {
-            &self.clock
-        }
-    }
     let memory = arena()?;
     let layout = Layout::from_size_align(8192, 64).map_err(|_| MemoryError::InvalidLayout)?;
-    let environment = Arc::new(ClockEnv {
+    let environment = Arc::new(SelectedClockEnv {
         recipes: memory.frames(REGION, 8, layout)?,
         clock: SelectedClock {
             inner: TestClock::default(),
@@ -1707,10 +1730,10 @@ fn stored_loop_bind_does_not_acknowledge_virtual_tick_before_continuation()
         gated: AtomicUsize::new(0),
     });
     let storage = effect::effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: std::convert::identity, }?;
-    let sleep: Effect<(), MemoryError, ClockEnv> =
+    let sleep: Effect<(), MemoryError, SelectedClockEnv> =
         effect! { sleep; storage: &storage, duration: Duration::from_secs(1), };
-    let gate: Effect<(), MemoryError, ClockEnv> = effect::service! {
-        storage: &storage, env: |env: &ClockEnv| { env.gated.fetch_add(1, Ordering::SeqCst); },
+    let gate: Effect<(), MemoryError, SelectedClockEnv> = effect::service! {
+        storage: &storage, env: |env: &SelectedClockEnv| { env.gated.fetch_add(1, Ordering::SeqCst); },
     };
     let work = memory.frames(REGION, 80, layout)?;
     let cleanup = effect::PreparedCleanupConfig::new(
@@ -1722,7 +1745,7 @@ fn stored_loop_bind_does_not_acknowledge_virtual_tick_before_continuation()
         )?,
     );
     let scopes = effect::effect_scope! { prepare_pool; memory: &memory, metadata: REGION, scopes: 1, limits: effect::PreparedScopeLimits { finalizers: 0, segments: 3 }, callbacks: work.try_clone()?, cleanup: cleanup, }?;
-    let program: Effect<usize, MemoryError, ClockEnv> = effect::effect! {
+    let program: Effect<usize, MemoryError, SelectedClockEnv> = effect::effect! {
         storage: &storage;
         scopes: &scopes;
         let sleep = sleep.clone();
@@ -1999,20 +2022,184 @@ fn clock_now_requires_regional_storage_and_preserves_capacity_detail() -> Result
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MappedError {
+    Value(usize),
+    Capacity(MemoryError),
+}
+
+struct MappingTestPools<'a> {
+    environment: &'a Arc<Env>,
+    source_storage: &'a effect::EffectConstruction<Env, usize>,
+    target_storage: &'a effect::EffectConstruction<Env, MappedError>,
+    source_cleanup: &'a effect::PreparedCleanupConfig<usize>,
+    target_cleanup: &'a effect::PreparedCleanupConfig<MappedError>,
+    small_cleanup: &'a effect::PreparedCleanupConfig<MappedError>,
+    scopes: &'a effect::PreparedScopePool<usize>,
+    source_frames: &'a FramePool<'static>,
+    target_frames: &'a FramePool<'static>,
+    work: &'a FramePool<'static>,
+    frames: &'a RunFrames,
+}
+
+fn build_finalization_source(
+    source_storage: &effect::EffectConstruction<Env, usize>,
+    source_cleanup: &effect::PreparedCleanupConfig<usize>,
+    overflow: bool,
+) -> Result<Effect<usize, usize, Env>, MemoryError> {
+    let mut rest = source_cleanup.reserve_failures()?;
+    rest.push(effect::CleanupFailure::ReleaseFailure(30));
+    rest.push(effect::CleanupFailure::ReleaseFailure(40));
+    if overflow {
+        rest.push(effect::CleanupFailure::ReleaseFailure(50));
+    }
+    Ok(effect! {
+        from_exit_once; storage: source_storage,
+        exit: Exit::FinalizationFailed(effect::Finalization {
+            primary: effect::PrimaryOutcome::Failed(10),
+            first: effect::CleanupFailure::ReleaseFailure(20),
+            rest,
+        }),
+    })
+}
+
+fn verify_cleanup_tail_overflow_cases(pools: &MappingTestPools<'_>) -> Result<(), MemoryError> {
+    for overflow in [false, true] {
+        let source = build_finalization_source(pools.source_storage, pools.source_cleanup, overflow)?;
+        let observed = Arc::clone(pools.environment);
+        let refused = effect::effect_map_error! {
+            storage: pools.target_storage, cleanup: pools.small_cleanup, program: source.clone(),
+            map: move |value| { observed.calls.fetch_add(1, Ordering::SeqCst); MappedError::Value(value) },
+        };
+        assert!(matches!(
+            block_on(refused.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?)),
+            Exit::Fail(MappedError::Capacity(MemoryError::ValueTooLarge { .. }))
+        ));
+        assert_eq!(pools.environment.calls.load(Ordering::SeqCst), 0);
+        let mapped = effect::effect_map_error! {
+            storage: pools.target_storage, cleanup: pools.target_cleanup, program: source, map: MappedError::Value,
+        };
+        let selected = pools.frames.try_clone()?;
+        let (outcome, allocations) =
+            counted(|| block_on(mapped.run_with_frames(Arc::clone(pools.environment), selected)));
+        assert_eq!(allocations, 0);
+        let Exit::FinalizationFailed(details) = outcome else {
+            return Err(MemoryError::UnsupportedRunContract);
+        };
+        assert_eq!(details.primary, effect::PrimaryOutcome::Failed(MappedError::Value(10)));
+        assert_eq!(details.first, effect::CleanupFailure::ReleaseFailure(MappedError::Value(20)));
+        assert_eq!(
+            details.rest.iter().take(2).collect::<Vec<_>>(),
+            vec![
+                &effect::CleanupFailure::ReleaseFailure(MappedError::Value(30)),
+                &effect::CleanupFailure::ReleaseFailure(MappedError::Value(40))
+            ]
+        );
+        assert_eq!(details.rest.len(), if overflow { 3 } else { 2 });
+        if overflow {
+            assert!(
+                matches!(details.rest.iter().last(), Some(effect::CleanupFailure::ReleaseDefect(defect)) if matches!(defect.kind(), effect::DefectKind::Library(effect::LibraryDefect::CleanupOverflow { omitted: 1, saturated: false })))
+            );
+        }
+        drop(details);
+        drop(mapped);
+        assert_eq!(pools.source_frames.active(), 0);
+        assert_eq!(pools.target_frames.active(), 0);
+        assert_eq!(pools.work.active(), 0);
+    }
+    Ok(())
+}
+
+fn verify_cleanup_tail_admission_and_panic(pools: &MappingTestPools<'_>) -> Result<(), MemoryError> {
+    let observed = Arc::clone(pools.environment);
+    let source: Effect<usize, usize, Env> = effect_sync! {
+        storage: pools.source_storage,
+        body: move || { observed.calls.fetch_add(1, Ordering::SeqCst); 1 }
+    };
+    let program = effect::effect_map_error! {
+        storage: pools.target_storage, cleanup: pools.target_cleanup, program: source, map: MappedError::Value,
+    };
+    let hold = pools.target_cleanup.reserve_failures()?;
+    let outcome = block_on(program.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?));
+    assert!(matches!(outcome, Exit::Fail(MappedError::Capacity(_))));
+    assert_eq!(pools.environment.calls.load(Ordering::SeqCst), 0);
+    drop(hold);
+    let outcome = block_on(program.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?));
+    assert!(matches!(outcome, Exit::Success(1)));
+    assert_eq!(pools.environment.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pools.target_frames.active(), 0);
+    drop(program);
+    let source = build_finalization_source(pools.source_storage, pools.source_cleanup, false)?;
+    let program = effect::effect_map_error! {
+        storage: pools.target_storage, cleanup: pools.target_cleanup, program: source,
+        map: |value| {
+            if value == 40 { std::panic::resume_unwind(Box::new(40_usize)); }
+            MappedError::Value(value)
+        },
+    };
+    assert!(matches!(
+        block_on(program.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?)),
+        Exit::Die(_)
+    ));
+    drop(program);
+    assert_eq!(pools.source_frames.active(), 0);
+    assert_eq!(pools.target_frames.active(), 0);
+    assert_eq!(pools.work.active(), 0);
+    Ok(())
+}
+
+fn verify_cleanup_tail_scoped_and_contextual(pools: &MappingTestPools<'_>) -> Result<(), MemoryError> {
+    drop(pools.target_cleanup.reserve_failures()?);
+    let source = build_finalization_source(pools.source_storage, pools.source_cleanup, false)?;
+    let scoped_source = effect! {
+        storage: pools.source_storage; scopes: pools.scopes;
+        let source = source.clone(); source?
+    };
+    let mapped = effect::effect_map_error! {
+        storage: pools.target_storage, cleanup: pools.target_cleanup, program: scoped_source, map: MappedError::Value,
+    };
+    let selected = pools.frames.try_clone()?;
+    let (outcome, allocations) =
+        counted(|| block_on(mapped.run_with_frames(Arc::clone(pools.environment), selected)));
+    assert_eq!(allocations, 0);
+    assert!(matches!(&outcome, Exit::FinalizationFailed(details) if details.rest.len() == 2));
+    drop(outcome);
+    drop(mapped);
+    assert_eq!(pools.scopes.active(), 0);
+    assert_eq!(pools.source_frames.active(), 0);
+    assert_eq!(pools.target_frames.active(), 0);
+    assert_eq!(pools.work.active(), 0);
+    let observed = Arc::clone(pools.environment);
+    let source: Effect<usize, usize, Env> = effect_future! {
+        exit_with_context; storage: pools.source_storage, body: move |_environment, _native| {
+            let observed = Arc::clone(&observed);
+            async move { observed.calls.fetch_add(1, Ordering::SeqCst); Exit::Success(7) }
+        },
+    };
+    let program = effect::effect_map_error! {
+        storage: pools.target_storage, cleanup: pools.target_cleanup, program: source.clone(), map: MappedError::Value,
+    };
+    assert!(matches!(
+        block_on(program.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?)),
+        Exit::Fail(MappedError::Capacity(MemoryError::UnsupportedRunContract))
+    ));
+    assert_eq!(pools.environment.calls.load(Ordering::SeqCst), 1);
+    let legacy = effect::effect_map_error! { program: source, map: MappedError::Value, };
+    assert!(matches!(
+        block_on(legacy.run_with_frames(Arc::clone(pools.environment), pools.frames.try_clone()?)),
+        Exit::Success(7)
+    ));
+    assert_eq!(pools.environment.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pools.target_frames.active(), 0);
+    assert_eq!(pools.work.active(), 0);
+    Ok(())
+}
+
 #[test]
-#[expect(
-    clippy::panic,
-    reason = "exercise a mapper panic after one tail entry has been transferred"
-)]
 /// Verify stored error mapping admits the complete cleanup tail before invoking its source.
 fn stored_error_mapping_admits_full_cleanup_tail_before_source() -> Result<(), MemoryError> {
-    #[derive(Debug, PartialEq, Eq)]
-    enum Mapped {
-        Value(usize),
-        Capacity(MemoryError),
-    }
     /// Maps source capacity refusal to the sentinel expected by this mapping fixture.
-    fn source_capacity(_: MemoryError) -> usize {
+    const fn source_capacity(_: MemoryError) -> usize {
         usize::MAX
     }
     let memory = arena()?;
@@ -2021,7 +2208,7 @@ fn stored_error_mapping_admits_full_cleanup_tail_before_source() -> Result<(), M
     environment.recipes = memory.frames(REGION, 16, layout)?;
     let environment = Arc::new(environment);
     let source_storage = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: source_capacity, }?;
-    let target_storage = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: Mapped::Capacity, }?;
+    let target_storage = effect! { construction; environment: &*environment, select: |env| &env.recipes, on_capacity: MappedError::Capacity, }?;
     let work = memory.frames(REGION, 96, layout)?;
     let frames = RunFrames::new(work.try_clone()?, memory.frames(REGION, 1, layout)?)?
         .with_cancellation(&memory, REGION, 2, 0)?;
@@ -2037,7 +2224,7 @@ fn stored_error_mapping_admits_full_cleanup_tail_before_source() -> Result<(), M
     let target_frames = memory.frames(
         REGION,
         1,
-        effect::PreparedCleanupPool::<Mapped>::frame_layout(),
+        effect::PreparedCleanupPool::<MappedError>::frame_layout(),
     )?;
     let target_cleanup = effect::PreparedCleanupConfig::new(
         effect::PreparedCleanupPool::prepare(&memory, REGION, 1, 2)?,
@@ -2048,7 +2235,7 @@ fn stored_error_mapping_admits_full_cleanup_tail_before_source() -> Result<(), M
         memory.frames(
             REGION,
             1,
-            effect::PreparedCleanupPool::<Mapped>::frame_layout(),
+            effect::PreparedCleanupPool::<MappedError>::frame_layout(),
         )?,
     );
     let scope_cleanup = effect::PreparedCleanupConfig::new(
@@ -2064,133 +2251,22 @@ fn stored_error_mapping_admits_full_cleanup_tail_before_source() -> Result<(), M
     }?;
     let _sealed = memory.seal();
     block_on(std::future::ready(()));
-    for overflow in [false, true] {
-        let mut rest = source_cleanup.reserve_failures()?;
-        rest.push(effect::CleanupFailure::ReleaseFailure(30));
-        rest.push(effect::CleanupFailure::ReleaseFailure(40));
-        if overflow {
-            rest.push(effect::CleanupFailure::ReleaseFailure(50));
-        }
-        let source: Effect<usize, usize, Env> = effect! { from_exit_once; storage: &source_storage, exit: Exit::FinalizationFailed(effect::Finalization {
-            primary: effect::PrimaryOutcome::Failed(10), first: effect::CleanupFailure::ReleaseFailure(20), rest,
-        }), };
-        let observed = Arc::clone(&environment);
-        let refused = effect::effect_map_error! { storage: &target_storage, cleanup: &small_cleanup, program: source.clone(), map: move |value| {
-            observed.calls.fetch_add(1, Ordering::SeqCst); Mapped::Value(value)
-        }, };
-        assert!(matches!(
-            block_on(refused.run_with_frames(Arc::clone(&environment), frames.try_clone()?)),
-            Exit::Fail(Mapped::Capacity(MemoryError::ValueTooLarge { .. }))
-        ));
-        assert_eq!(environment.calls.load(Ordering::SeqCst), 0);
-        let mapped = effect::effect_map_error! { storage: &target_storage, cleanup: &target_cleanup, program: source, map: Mapped::Value, };
-        let selected = frames.try_clone()?;
-        let (outcome, allocations) =
-            counted(|| block_on(mapped.run_with_frames(Arc::clone(&environment), selected)));
-        assert_eq!(allocations, 0);
-        let Exit::FinalizationFailed(details) = outcome else {
-            return Err(MemoryError::UnsupportedRunContract);
-        };
-        assert_eq!(
-            details.primary,
-            effect::PrimaryOutcome::Failed(Mapped::Value(10))
-        );
-        assert_eq!(
-            details.first,
-            effect::CleanupFailure::ReleaseFailure(Mapped::Value(20))
-        );
-        assert_eq!(
-            details.rest.iter().take(2).collect::<Vec<_>>(),
-            vec![
-                &effect::CleanupFailure::ReleaseFailure(Mapped::Value(30)),
-                &effect::CleanupFailure::ReleaseFailure(Mapped::Value(40))
-            ]
-        );
-        assert_eq!(details.rest.len(), if overflow { 3 } else { 2 });
-        if overflow {
-            assert!(
-                matches!(details.rest.iter().last(), Some(effect::CleanupFailure::ReleaseDefect(defect)) if matches!(defect.kind(), effect::DefectKind::Library(effect::LibraryDefect::CleanupOverflow { omitted: 1, saturated: false })))
-            );
-        }
-        drop(details);
-        drop(mapped);
-        assert_eq!(source_frames.active(), 0);
-        assert_eq!(target_frames.active(), 0);
-        assert_eq!(work.active(), 0);
-    }
-    let observed = Arc::clone(&environment);
-    let source: Effect<usize, usize, Env> = effect_sync! { storage: &source_storage, body: move || { observed.calls.fetch_add(1, Ordering::SeqCst); 1 } };
-    let program = effect::effect_map_error! { storage: &target_storage, cleanup: &target_cleanup, program: source, map: Mapped::Value, };
-    let hold = target_cleanup.reserve_failures()?;
-    let outcome = block_on(program.run_with_frames(Arc::clone(&environment), frames.try_clone()?));
-    assert!(matches!(outcome, Exit::Fail(Mapped::Capacity(_))));
-    assert_eq!(environment.calls.load(Ordering::SeqCst), 0);
-    drop(hold);
-    let outcome = block_on(program.run_with_frames(Arc::clone(&environment), frames.try_clone()?));
-    assert!(matches!(outcome, Exit::Success(1)));
-    assert_eq!(environment.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(target_frames.active(), 0);
-    drop(program);
-    let mut rest = source_cleanup.reserve_failures()?;
-    rest.push(effect::CleanupFailure::ReleaseFailure(30));
-    rest.push(effect::CleanupFailure::ReleaseFailure(40));
-    let source: Effect<usize, usize, Env> = effect! { from_exit_once; storage: &source_storage, exit: Exit::FinalizationFailed(effect::Finalization {
-        primary: effect::PrimaryOutcome::Failed(10), first: effect::CleanupFailure::ReleaseFailure(20), rest,
-    }), };
-    let program = effect::effect_map_error! { storage: &target_storage, cleanup: &target_cleanup, program: source, map: |value| {
-        if value == 40 { std::panic::panic_any(40_usize); }
-        Mapped::Value(value)
-    }, };
-    assert!(matches!(
-        block_on(program.run_with_frames(Arc::clone(&environment), frames.try_clone()?)),
-        Exit::Die(_)
-    ));
-    drop(program);
-    assert_eq!(source_frames.active(), 0);
-    assert_eq!(target_frames.active(), 0);
-    assert_eq!(work.active(), 0);
-    drop(target_cleanup.reserve_failures()?);
-    let mut rest = source_cleanup.reserve_failures()?;
-    rest.push(effect::CleanupFailure::ReleaseFailure(30));
-    rest.push(effect::CleanupFailure::ReleaseFailure(40));
-    let source: Effect<usize, usize, Env> = effect! { from_exit_once; storage: &source_storage, exit: Exit::FinalizationFailed(effect::Finalization {
-        primary: effect::PrimaryOutcome::Failed(10), first: effect::CleanupFailure::ReleaseFailure(20), rest,
-    }), };
-    let scoped_source =
-        effect! { storage: &source_storage; scopes: &scopes; let source = source.clone(); source? };
-    let mapped = effect::effect_map_error! { storage: &target_storage, cleanup: &target_cleanup, program: scoped_source, map: Mapped::Value, };
-    let selected = frames.try_clone()?;
-    let (outcome, allocations) =
-        counted(|| block_on(mapped.run_with_frames(Arc::clone(&environment), selected)));
-    assert_eq!(allocations, 0);
-    assert!(matches!(&outcome, Exit::FinalizationFailed(details) if details.rest.len() == 2));
-    drop(outcome);
-    drop(mapped);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(source_frames.active(), 0);
-    assert_eq!(target_frames.active(), 0);
-    assert_eq!(work.active(), 0);
-    let observed = Arc::clone(&environment);
-    let source: Effect<usize, usize, Env> = effect_future! {
-        exit_with_context; storage: &source_storage, body: move |_environment, _native| {
-            let observed = Arc::clone(&observed);
-            async move { observed.calls.fetch_add(1, Ordering::SeqCst); Exit::Success(7) }
-        },
+    let pools = MappingTestPools {
+        environment: &environment,
+        source_storage: &source_storage,
+        target_storage: &target_storage,
+        source_cleanup: &source_cleanup,
+        target_cleanup: &target_cleanup,
+        small_cleanup: &small_cleanup,
+        scopes: &scopes,
+        source_frames: &source_frames,
+        target_frames: &target_frames,
+        work: &work,
+        frames: &frames,
     };
-    let program = effect::effect_map_error! { storage: &target_storage, cleanup: &target_cleanup, program: source.clone(), map: Mapped::Value, };
-    assert!(matches!(
-        block_on(program.run_with_frames(Arc::clone(&environment), frames.try_clone()?)),
-        Exit::Fail(Mapped::Capacity(MemoryError::UnsupportedRunContract))
-    ));
-    assert_eq!(environment.calls.load(Ordering::SeqCst), 1);
-    let legacy = effect::effect_map_error! { program: source, map: Mapped::Value, };
-    assert!(matches!(
-        block_on(legacy.run_with_frames(Arc::clone(&environment), frames.try_clone()?)),
-        Exit::Success(7)
-    ));
-    assert_eq!(environment.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(target_frames.active(), 0);
-    assert_eq!(work.active(), 0);
+    verify_cleanup_tail_overflow_cases(&pools)?;
+    verify_cleanup_tail_admission_and_panic(&pools)?;
+    verify_cleanup_tail_scoped_and_contextual(&pools)?;
     Ok(())
 }
 

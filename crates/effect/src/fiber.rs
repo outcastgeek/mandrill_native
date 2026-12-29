@@ -61,14 +61,16 @@ mod cleanup_tests {
         Arc<AtomicUsize>,
     );
     impl Wake for JoinObserverDropPanics {
-        /// Ignore wake notifications so only destruction affects the counter.
-        fn wake(self: Arc<Self>) {}
+        /// Fail loudly if a join observer that only tests destruction is woken.
+        fn wake(self: Arc<Self>) {
+            std::panic::resume_unwind(Box::new("unexpected join observer wake"));
+        }
     }
     impl Drop for JoinObserverDropPanics {
         /// Record destruction before raising the test panic.
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
-            std::panic::panic_any("join observer destructor panic");
+            std::panic::resume_unwind(Box::new("join observer destructor panic"));
         }
     }
     /// Test guard that clears a fiber's join waker during unwinding.
@@ -95,7 +97,7 @@ mod cleanup_tests {
             let waker = Waker::from(Arc::new(JoinObserverDropPanics(Arc::clone(&drops))));
             assert!(fiber.join_ready(&waker).is_none());
             drop(waker);
-            std::panic::panic_any("primary join unwind");
+            std::panic::resume_unwind(Box::new("primary join unwind"));
         }));
         assert_eq!(
             primary
@@ -161,14 +163,11 @@ mod cleanup_tests {
                 id: region,
                 capacity: bytes,
             }],
-        )
-        .unwrap()
-        .metadata(region)
-        .unwrap()
-        .prepare()
-        .unwrap();
+        )?
+        .metadata(region)?
+        .prepare()?;
         let observers = PreparedObservers {
-            event: prepared_notification::Event::prepare(&memory, region, 1).unwrap(),
+            event: prepared_notification::Event::prepare(&memory, region, 1)?,
             on_capacity: Arc::new(std::convert::identity),
         };
         let fiber = Fiber::<u8, MemoryError> {
@@ -243,14 +242,15 @@ mod cleanup_tests {
         let frames = memory.frames(
             region,
             1,
-            std::alloc::Layout::from_size_align(1024, 64).unwrap(),
+            std::alloc::Layout::from_size_align(1024, 64)
+                .map_err(|_| MemoryError::InvalidLayout)?,
         )?;
         let _memory = memory.seal();
         let child = Fiber::<u8, ()>::new(Cancellation::try_new()?);
         child.admitted(Admission::Accepted);
         let cancellation = Cancellation::try_new()?;
-        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
+        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
         let mut context = TaskContext::from_waker(&waker);
 
         let ((), allocations) = counted_test_allocations(|| {
@@ -274,7 +274,7 @@ mod cleanup_tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(frames.active(), 0);
-        assert_eq!(Arc::strong_count(&wakes), 2);
+        assert_eq!(Arc::strong_count(&wake_count), 2);
 
         let mut retry = pin!(child.observe(
             &cancellation,
@@ -286,7 +286,7 @@ mod cleanup_tests {
         assert!(status.is_pending());
         assert_eq!(allocations, 0);
         child.publish(Completion::Ready(Exit::Success(8)), false);
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
         assert!(matches!(
             retry.as_mut().poll(&mut context),
             Poll::Ready(Ok(Some(Observed::Owned(Exit::Success(8)))))

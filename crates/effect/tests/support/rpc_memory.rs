@@ -73,7 +73,10 @@ impl<S: Send + Sync + 'static> RpcMemory<S> {
     )]
     /// Provision RPC fixture storage using the ordinary plan preparation entry point.
     pub fn prepare() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::prepare_with(|plan| plan.prepare())
+        fn prepare_plan(plan: MemoryPlan<'_>) -> Result<PreparedMemory<'static>, MemoryError> {
+            plan.prepare()
+        }
+        Self::prepare_with(prepare_plan)
     }
 
     /// Provision RPC fixture storage using the caller-selected plan preparation backing.
@@ -156,44 +159,7 @@ impl<S: Send + Sync + 'static> RpcMemory<S> {
         let server_cleanup = cleanup(&memory, region)?;
         let handler = construction(&recipes, |_| -100)?;
         let subscription = construction(&recipes, effect::PubSubError::Memory)?;
-        let invalidation_cleanup = cleanup(&memory, region)?;
-        let invalidation = InvalidationMemory::prepare(
-            &memory,
-            region,
-            effect::PubSubOptions {
-                capacity: NonZeroUsize::MIN,
-                overflow: effect::PubSubOverflow::Backpressure,
-                replay: effect::ReplayPolicy::None,
-            },
-            InvalidationMemoryCapacity {
-                instances: 1,
-                keys: 1,
-                keys_per_batch: 1,
-                batches: 2,
-                pending_writes: 1,
-                order_waiters: 1,
-                hub: effect::PubSubMemoryCapacity {
-                    subscriptions: 1,
-                    publication_waiters: 1,
-                    take_waiters_per_subscription: 1,
-                },
-                publications: effect::PubSubPublicationCapacity {
-                    publishers: 1,
-                    subscribers: 1,
-                    retained_values: 3,
-                },
-                shutdown: effect::PubSubShutdownCapacity {
-                    operations: 1,
-                    subscribers: 1,
-                    retired_values: 3,
-                },
-            },
-            &recipes,
-            &invalidation_cleanup,
-        )
-        .map_err(|_| MemoryError::UnsupportedRunContract)?;
-        let registry = InvalidationRegistry::new_with_memory(&invalidation)
-            .map_err(|_| MemoryError::UnsupportedRunContract)?;
+        let registry = prepare_invalidation_registry(&memory, region, &recipes)?;
         let keys = memory.slots(region, 3, |_| {
             FixedVector::prepare(memory.allocator(region)?, 1)
         })?;
@@ -213,4 +179,49 @@ impl<S: Send + Sync + 'static> RpcMemory<S> {
             subscription,
         })
     }
+}
+
+fn prepare_invalidation_registry(
+    memory: &PreparedMemory<'static>,
+    region: RegionId,
+    recipes: &FramePool<'static>,
+) -> Result<InvalidationRegistry, MemoryError> {
+    let invalidation_cleanup = cleanup(memory, region)?;
+    let invalidation = InvalidationMemory::prepare(
+        memory,
+        region,
+        effect::PubSubOptions {
+            capacity: NonZeroUsize::MIN,
+            overflow: effect::PubSubOverflow::Backpressure,
+            replay: effect::ReplayPolicy::None,
+        },
+        InvalidationMemoryCapacity {
+            instances: 1,
+            keys: 1,
+            keys_per_batch: 1,
+            batches: 2,
+            pending_writes: 1,
+            order_waiters: 1,
+            hub: effect::PubSubMemoryCapacity {
+                subscriptions: 1,
+                publication_waiters: 1,
+                take_waiters_per_subscription: 1,
+            },
+            publications: effect::PubSubPublicationCapacity {
+                publishers: 1,
+                subscribers: 1,
+                retained_values: 3,
+            },
+            shutdown: effect::PubSubShutdownCapacity {
+                operations: 1,
+                subscribers: 1,
+                retired_values: 3,
+            },
+        },
+        recipes,
+        &invalidation_cleanup,
+    )
+    .map_err(|_| MemoryError::UnsupportedRunContract)?;
+    InvalidationRegistry::new_with_memory(&invalidation)
+        .map_err(|_| MemoryError::UnsupportedRunContract)
 }

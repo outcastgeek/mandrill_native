@@ -1,12 +1,95 @@
 //! Exact-fit zero-slack partition demand, control-frame layout, error preservation,
 //! prepared logging, framed `Otel::*_in` combinators, and prepared `RequestHooks` tests.
 
-#[path = "../../effect/tests/fixtures/shared/prepared_provider.rs"]
-#[allow(
-    dead_code,
-    reason = "Shared fixture module also serves sibling provider tests"
-)]
-mod fixture;
+mod fixture {
+    use effect::memory::{
+        Bytes, FramePool, MemoryError, MemoryPlan, Partition, PreparedMemory, RegionId, SlotLease,
+        SlotPool,
+    };
+    use effect::prepared_provider::{
+        PreparedDiagnosticLease, ProviderBudget, ProviderDiagnostic, ProviderDiagnosticSinkLease,
+        ProviderNativeEnvelope, ProviderRefusal, ProviderWorkingSet,
+    };
+    use std::alloc::Layout;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    pub const REGION: RegionId = RegionId::named("provider-fixture");
+    pub const NATIVE: ProviderNativeEnvelope = ProviderNativeEnvelope {
+        workers: 1,
+        stack_bytes: 1024 * 1024,
+        contract: "one native worker, one prepared entry, existing borrowed runtime reactor",
+    };
+
+    pub fn memory() -> Result<PreparedMemory<'static>, MemoryError> {
+        let bytes = Bytes::new(2 * 1024 * 1024);
+        let partitions = [Partition {
+            id: REGION,
+            capacity: bytes,
+        }];
+        MemoryPlan::new(bytes, &partitions)?
+            .metadata(REGION)?
+            .prepare()
+    }
+
+    struct DiagnosticSink {
+        record: SlotLease<'static, Option<ProviderDiagnostic>>,
+        delivered: Arc<AtomicUsize>,
+    }
+
+    // SAFETY: Checks out a preallocated regional record per delivery and drops it immediately.
+    unsafe impl ProviderDiagnosticSinkLease for DiagnosticSink {
+        const CONTRACT: &'static str = "preallocated fixture record with immediate counted receipt";
+
+        fn deliver(mut self, event: ProviderDiagnostic) {
+            *self.record = Some(event);
+            self.delivered.fetch_add(1, Ordering::Relaxed);
+            drop(self.record.take());
+        }
+    }
+
+    pub struct Diagnostics {
+        records: SlotPool<'static, Option<ProviderDiagnostic>>,
+        frames: FramePool<'static>,
+        delivered: Arc<AtomicUsize>,
+    }
+
+    impl Diagnostics {
+        pub fn prepare(memory: &PreparedMemory<'static>) -> Result<Self, MemoryError> {
+            Ok(Self {
+                records: memory.slots(REGION, 3, |_| Ok(None))?,
+                frames: memory.frames(REGION, 3, Layout::new::<DiagnosticSink>())?,
+                delivered: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+
+        fn reserve(&self) -> Result<PreparedDiagnosticLease, ProviderRefusal> {
+            let frame = self.frames.reserve()?;
+            let record = self.records.try_checkout()?;
+            PreparedDiagnosticLease::new(
+                frame,
+                DiagnosticSink {
+                    record,
+                    delivered: Arc::clone(&self.delivered),
+                },
+            )
+        }
+
+        pub fn budget<D: ProviderWorkingSet>(
+            &self,
+            working_set: D,
+        ) -> Result<ProviderBudget<D>, ProviderRefusal> {
+            Ok(ProviderBudget {
+                working_set,
+                notification: self.reserve()?,
+                worker_retirement: self.reserve()?,
+                execution_retirement: self.reserve()?,
+            })
+        }
+    }
+}
 
 use effect::memory::{
     Bytes, MemoryError, MemoryPlan, Partition, PreparedMemory, RegionId, RunFrames,
@@ -21,12 +104,12 @@ use effect::{
 };
 use effect_otel::{
     BorrowedProviders, KeyValue, LatencyUnit, LogRouting, MetricDefinition, MetricPolicy,
-    NativeError, NativeInstrumentKind, Otel, OtelBackend, OtelBackendStorage, OtelContext,
-    OtelMetricError, OtelMetricRecorder, PreparedExport, PreparedExportBatch,
-    PreparedExportCapacity, PreparedOtelMetricCapacity, PreparedOtelRedaction,
-    PreparedOtelSignalCapacity, PreparedPropagationCapacity, PreparedPropagationCarriers,
-    PreparedProviderLifecycle, PreparedShutdownWorkers, Propagation, ProviderFactories, Redaction,
-    TracingStorage, otel,
+    NativeError, NativeInstrumentKind, Otel, OtelBackend, OtelBackendConfig, OtelBackendStorage,
+    OtelContext, OtelMetricError, OtelMetricRecorder, PreparedExport, PreparedExportBatch,
+    PreparedExportCapacity, PreparedOtelBackendConfig, PreparedOtelMetricCapacity,
+    PreparedOtelRedaction, PreparedOtelSignalCapacity, PreparedPropagationCapacity,
+    PreparedPropagationCarriers, PreparedProviderLifecycle, PreparedShutdownWorkers, Propagation,
+    ProviderFactories, Redaction, TracingStorage, otel,
 };
 use effect_tokio::TokioClock;
 use effect_tracing::PreparedTracingCapacity;
@@ -355,11 +438,91 @@ fn identity_attributes(
     Ok(())
 }
 
+fn minimal_metric_policy() -> MetricPolicy {
+    MetricPolicy::new(
+        NonZeroUsize::MIN,
+        NonZeroUsize::MIN,
+        |_| Err(OtelMetricError::InvalidDefinition),
+        |labels| Ok(labels.clone()),
+    )
+}
+
+const fn minimal_metric_capacity() -> PreparedOtelMetricCapacity {
+    PreparedOtelMetricCapacity {
+        drafts: NonZeroUsize::MIN,
+        labels_per_series: NonZeroUsize::MIN,
+        label_bytes_per_series: NonZeroUsize::MIN,
+    }
+}
+
+fn minimal_metric_demand() -> Result<effect_otel::PartitionDemand, MemoryError> {
+    minimal_metric_capacity().partition_demand(&minimal_metric_policy())
+}
+
+fn prepare_minimal_metrics(
+    memory: &PreparedMemory<'static>,
+    region: RegionId,
+    providers: BorrowedProviders,
+    scope: InstrumentationScope,
+) -> Result<OtelMetricRecorder, Box<dyn std::error::Error>> {
+    Ok(OtelMetricRecorder::new_prepared(
+        providers,
+        scope,
+        minimal_metric_policy(),
+        memory,
+        region,
+        minimal_metric_capacity(),
+    )?)
+}
+
+/// Prepare a direct `OtelBackend::new_prepared` instance against `memory` (`DATA` region).
+fn prepare_direct_signal_backend(
+    memory: &PreparedMemory<'static>,
+    providers: BorrowedProviders,
+    scope_name: &'static str,
+    capacity: PreparedOtelSignalCapacity,
+) -> Result<OtelBackend, Box<dyn std::error::Error>> {
+    let controls = memory.frames(CTRL, 4, OtelBackend::control_frame_layout())?;
+    let prepared_diag = PreparedDiagnostics::prepare(
+        memory,
+        CTRL,
+        PreparedDiagnosticCapacity {
+            entries: nonzero(2)?,
+            messages: nonzero(4)?,
+            bytes_per_message: Bytes::new(64),
+            snapshots: NonZeroUsize::MIN,
+        },
+        DiagnosticOverflow::DiscardNewest,
+    )?;
+    let scope = InstrumentationScope::builder(scope_name).build();
+    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
+    let metrics = prepare_minimal_metrics(memory, CTRL, providers.try_clone()?, scope)?;
+    let backend = OtelBackend::new_prepared(PreparedOtelBackendConfig {
+        dispatch,
+        memory,
+        region: DATA,
+        controls: &controls,
+        capacity,
+        prepared_redaction: PreparedOtelRedaction::from_functions(
+            identity_annotations,
+            identity_attributes,
+        ),
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        diagnostics: Diagnostics::new(
+            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
+            DiagnosticOverflow::DiscardNewest,
+        ),
+        prepared_diagnostics: prepared_diag,
+        providers,
+        context: OtelContext::default(),
+        metrics,
+        span_level: tracing::Level::INFO,
+        filter_sink: None,
+    })?;
+    Ok(backend)
+}
+
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Exact-fit and tight-refusal verification for PreparedOtelSignalCapacity"
-)]
 fn exact_fit_prepared_otel_signal_capacity_zero_slack() -> Result<(), Box<dyn std::error::Error>> {
     let (_t, _m, _l, providers) = default_providers()?;
     let capacity = PreparedOtelSignalCapacity {
@@ -379,59 +542,16 @@ fn exact_fit_prepared_otel_signal_capacity_zero_slack() -> Result<(), Box<dyn st
     assert_eq!(demand.partition_bytes, capacity.partition_bytes()?);
     assert_eq!(demand.storage_bytes, capacity.storage_bytes()?);
 
-    let memory = exact_data_with_controls_memory(
-        demand.partition_bytes,
-        Bytes::new(128 * 1024),
-        demand.alignment,
-    )?;
-    let controls = memory.frames(CTRL, 4, OtelBackend::control_frame_layout())?;
-    let bootstrap_tracing = TracingStorage::prepare(&controls, &memory, CTRL, NonZeroUsize::MIN)?;
-    let prepared_diag = PreparedDiagnostics::prepare(
+    let metric_demand = minimal_metric_demand()?;
+    let ctrl_bytes = Bytes::new(128 * 1024).checked_add(metric_demand.partition_bytes)?;
+    let alignment = demand.alignment.max(metric_demand.alignment);
+
+    let memory = exact_data_with_controls_memory(demand.partition_bytes, ctrl_bytes, alignment)?;
+    let backend = prepare_direct_signal_backend(
         &memory,
-        CTRL,
-        PreparedDiagnosticCapacity {
-            entries: nonzero(2)?,
-            messages: nonzero(4)?,
-            bytes_per_message: Bytes::new(64),
-            snapshots: NonZeroUsize::MIN,
-        },
-        DiagnosticOverflow::DiscardNewest,
-    )?;
-    let diagnostics = Diagnostics::new(
-        DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
-        DiagnosticOverflow::DiscardNewest,
-    );
-    let scope = InstrumentationScope::builder("exact-fit-signals").build();
-    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
-    let metrics = OtelMetricRecorder::new(
         providers.try_clone()?,
-        scope,
-        MetricPolicy::new(
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            |_| Err(OtelMetricError::InvalidDefinition),
-            |labels| Ok(labels.clone()),
-        ),
-    )?;
-    let backend = OtelBackend::new(
-        dispatch,
-        &OtelBackendStorage {
-            tracing: &bootstrap_tracing,
-            controls: &controls,
-        },
-        diagnostics,
-        providers.try_clone()?,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
-        metrics,
-        tracing::Level::INFO,
-    )?
-    .with_prepared_signals(
-        &memory,
-        DATA,
+        "exact-fit-signals",
         capacity,
-        PreparedOtelRedaction::from_functions(identity_annotations, identity_attributes),
-        prepared_diag.try_clone()?,
     )?;
     assert_eq!(memory.usage(DATA)?.active_backing, demand.partition_bytes);
     assert_eq!(memory.usage(DATA)?.active_payload, demand.storage_bytes);
@@ -440,74 +560,83 @@ fn exact_fit_prepared_otel_signal_capacity_zero_slack() -> Result<(), Box<dyn st
     // Shrinking DATA by one word must fail.
     let tight = exact_data_with_controls_memory(
         exact_minus_word(demand.partition_bytes),
-        Bytes::new(128 * 1024),
-        demand.alignment,
+        ctrl_bytes,
+        alignment,
     )?;
-    let tight_controls = tight.frames(CTRL, 4, OtelBackend::control_frame_layout())?;
-    let tight_bootstrap =
-        TracingStorage::prepare(&tight_controls, &tight, CTRL, NonZeroUsize::MIN)?;
-    let tight_diag = PreparedDiagnostics::prepare(
-        &tight,
-        CTRL,
-        PreparedDiagnosticCapacity {
-            entries: nonzero(2)?,
-            messages: nonzero(4)?,
-            bytes_per_message: Bytes::new(64),
-            snapshots: NonZeroUsize::MIN,
-        },
-        DiagnosticOverflow::DiscardNewest,
-    )?;
-    let scope = InstrumentationScope::builder("exact-fit-signals-tight").build();
-    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
-    let metrics = OtelMetricRecorder::new(
-        providers.try_clone()?,
-        scope,
-        MetricPolicy::new(
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            |_| Err(OtelMetricError::InvalidDefinition),
-            |labels| Ok(labels.clone()),
-        ),
-    )?;
-    let tight_result = OtelBackend::new(
-        dispatch,
-        &OtelBackendStorage {
-            tracing: &tight_bootstrap,
-            controls: &tight_controls,
-        },
-        Diagnostics::new(
-            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
-            DiagnosticOverflow::DiscardNewest,
-        ),
-        providers,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
-        metrics,
-        tracing::Level::INFO,
-    )?
-    .with_prepared_signals(
-        &tight,
-        DATA,
-        capacity,
-        PreparedOtelRedaction::from_functions(identity_annotations, identity_attributes),
-        tight_diag,
+    assert!(
+        prepare_direct_signal_backend(&tight, providers, "exact-fit-signals-tight", capacity)
+            .is_err()
     );
-    assert!(tight_result.is_err());
+    Ok(())
+}
+
+/// Verify exact-fit zero-slack preparation and 1-word tight refusal for one observer count.
+fn assert_lifecycle_exact_fit_case(
+    workers: &PreparedShutdownWorkers<UnitWork>,
+    report: &fixture::Diagnostics,
+    additional_observers: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let demand = PreparedProviderLifecycle::<UnitWork>::partition_demand(additional_observers)?;
+    assert_eq!(
+        demand.partition_bytes,
+        PreparedProviderLifecycle::<UnitWork>::partition_bytes(additional_observers)?
+    );
+    assert_eq!(
+        demand.storage_bytes,
+        PreparedProviderLifecycle::<UnitWork>::storage_bytes(additional_observers)?
+    );
+
+    let memory = exact_data_memory(demand.partition_bytes, demand.alignment)?;
+    let shutdown = workers
+        .reserve(report.budget(UnitWork).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let native_access = nonzero(3)?;
+    let factories = ProviderFactories::new(
+        AdmissionCapacity::Bounded(native_access),
+        |builder| Ok(builder.build()),
+        |builder| Ok(builder.build()),
+        |builder| Ok(builder.build()),
+    );
+    let lifecycle = PreparedProviderLifecycle::prepare(
+        &memory,
+        DATA,
+        factories,
+        native_access,
+        additional_observers,
+        shutdown,
+    )?;
+    assert_eq!(memory.usage(DATA)?.active_backing, demand.partition_bytes);
+    drop(lifecycle);
+
+    // Shrinking DATA by one word must fail.
+    let tight = exact_data_memory(exact_minus_word(demand.partition_bytes), demand.alignment)?;
+    let shutdown_tight = workers
+        .reserve(report.budget(UnitWork).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let factories_tight = ProviderFactories::new(
+        AdmissionCapacity::Unbounded,
+        |builder| Ok(builder.build()),
+        |builder| Ok(builder.build()),
+        |builder| Ok(builder.build()),
+    );
+    assert!(
+        PreparedProviderLifecycle::prepare(
+            &tight,
+            DATA,
+            factories_tight,
+            native_access,
+            additional_observers,
+            shutdown_tight,
+        )
+        .is_err()
+    );
     Ok(())
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Exact-fit zero-slack and admission-validation test for PreparedProviderLifecycle"
-)]
 fn exact_fit_prepared_provider_lifecycle_and_admission_validation()
 -> Result<(), Box<dyn std::error::Error>> {
-    #[allow(
-        clippy::redundant_closure_for_method_calls,
-        reason = "Higher-ranked lifetime on MemoryPlan requires explicit closure"
-    )]
-    let support = fixture::memory_with(|plan| plan.prepare())?;
+    let support = fixture::memory()?;
     let report = fixture::Diagnostics::prepare(&support)?;
     let panics = PreparedPanicPool::prepare(
         &support,
@@ -528,60 +657,7 @@ fn exact_fit_prepared_provider_lifecycle_and_admission_validation()
     .map_err(|error| format!("{error:?}"))?;
 
     for additional_observers in [0usize, 2usize] {
-        let demand = PreparedProviderLifecycle::<UnitWork>::partition_demand(additional_observers)?;
-        assert_eq!(
-            demand.partition_bytes,
-            PreparedProviderLifecycle::<UnitWork>::partition_bytes(additional_observers)?
-        );
-        assert_eq!(
-            demand.storage_bytes,
-            PreparedProviderLifecycle::<UnitWork>::storage_bytes(additional_observers)?
-        );
-
-        let memory = exact_data_memory(demand.partition_bytes, demand.alignment)?;
-        let shutdown = workers
-            .reserve(report.budget(UnitWork).map_err(|e| format!("{e:?}"))?)
-            .map_err(|e| format!("{e:?}"))?;
-        let native_access = nonzero(3)?;
-        let factories = ProviderFactories::new(
-            AdmissionCapacity::Bounded(native_access),
-            |builder| Ok(builder.build()),
-            |builder| Ok(builder.build()),
-            |builder| Ok(builder.build()),
-        );
-        let lifecycle = PreparedProviderLifecycle::prepare(
-            &memory,
-            DATA,
-            factories,
-            native_access,
-            additional_observers,
-            shutdown,
-        )?;
-        assert_eq!(memory.usage(DATA)?.active_backing, demand.partition_bytes);
-        drop(lifecycle);
-
-        // Shrinking DATA by one word must fail.
-        let tight = exact_data_memory(exact_minus_word(demand.partition_bytes), demand.alignment)?;
-        let shutdown_tight = workers
-            .reserve(report.budget(UnitWork).map_err(|e| format!("{e:?}"))?)
-            .map_err(|e| format!("{e:?}"))?;
-        let factories_tight = ProviderFactories::new(
-            AdmissionCapacity::Unbounded,
-            |builder| Ok(builder.build()),
-            |builder| Ok(builder.build()),
-            |builder| Ok(builder.build()),
-        );
-        assert!(
-            PreparedProviderLifecycle::prepare(
-                &tight,
-                DATA,
-                factories_tight,
-                native_access,
-                additional_observers,
-                shutdown_tight,
-            )
-            .is_err()
-        );
+        assert_lifecycle_exact_fit_case(&workers, &report, additional_observers)?;
     }
 
     // Conflicting bounded factory admission is explicitly rejected (no silent clamp).
@@ -692,17 +768,10 @@ fn exact_fit_prepared_shutdown_workers_zero_slack() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Verifies every OtelBackend and PreparedOtelRedaction control_frame_layout contract"
-)]
-fn exact_control_frame_layouts_fit_without_slack() -> Result<(), Box<dyn std::error::Error>> {
-    let (_t, _m, _l, providers) = default_providers()?;
-    let memory =
-        exact_data_with_controls_memory(Bytes::new(256 * 1024), Bytes::new(256 * 1024), 64)?;
-
-    // 1. PreparedOtelRedaction::control_frame_layout with stateful closures.
+/// Verify `PreparedOtelRedaction::control_frame_layout` with stateful closures fits in 1 frame.
+fn assert_redaction_control_frame_layout(
+    memory: &PreparedMemory<'static>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = 7usize;
     let ann_closure =
         move |source: &effect::Annotations,
@@ -722,8 +791,77 @@ fn exact_control_frame_layouts_fit_without_slack() -> Result<(), Box<dyn std::er
     assert_eq!(redaction_frames.active(), 1);
     drop(prepared_redaction);
     assert_eq!(redaction_frames.active(), 0);
+    Ok(())
+}
 
-    // 2. OtelBackend::control_frame_layout covers TracingStorage, PreparedSignals, tracers, loggers.
+/// Verify an exact 1-frame pool sized to `logger_prepared_control_frame_layout` succeeds with zero slack.
+fn assert_exact_prepared_logger_frame<R, M>(
+    memory: &PreparedMemory<'static>,
+    tracing: &TracingStorage,
+    lp_layout: Layout,
+    redact_ann: R,
+    redact_msg: M,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    R: Fn(&effect::PreparedTraceContext, &mut effect::PreparedTraceAnnotations<'_>) -> Result<(), effect::Defect>
+        + Send
+        + Sync
+        + 'static,
+    M: Fn(&str, &mut dyn FnMut(&str)) -> Result<(), effect::Defect> + Send + Sync + 'static,
+{
+    let (_t, _m, _l, providers) = default_providers()?;
+    let exact_lp_frames = memory.frames(CTRL, 1, lp_layout)?;
+    let scope = InstrumentationScope::builder("exact-lp").build();
+    let backend_for_exact_lp = OtelBackend::new(OtelBackendConfig {
+        dispatch: OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?,
+        storage: &OtelBackendStorage {
+            tracing,
+            controls: &exact_lp_frames,
+        },
+        diagnostics: Diagnostics::new(
+            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
+            DiagnosticOverflow::DiscardNewest,
+        ),
+        providers: providers.try_clone()?,
+        context: OtelContext::default(),
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        metrics: prepare_minimal_metrics(memory, DATA, providers, scope)?,
+        span_level: tracing::Level::INFO,
+    })?;
+    let exact_trace_pool = PreparedTracePool::prepare(
+        memory,
+        DATA,
+        PreparedTraceCapacity {
+            snapshots: 2,
+            annotations: 2,
+            bytes_per_snapshot: Bytes::new(96),
+        },
+    )?;
+    let _exact_lp = backend_for_exact_lp.logger_prepared(
+        LogLevel::Info,
+        exact_trace_pool,
+        redact_ann,
+        redact_msg,
+    )?;
+    assert_eq!(exact_lp_frames.active(), 1);
+    Ok(())
+}
+
+#[test]
+fn exact_control_frame_layouts_fit_without_slack() -> Result<(), Box<dyn std::error::Error>> {
+    let (_t, _m, _l, providers) = default_providers()?;
+    let metric_demand = minimal_metric_demand()?;
+    let data_bytes =
+        Bytes::new(256 * 1024).checked_add(metric_demand.partition_bytes.checked_mul(2)?)?;
+    let memory = exact_data_with_controls_memory(
+        data_bytes,
+        Bytes::new(256 * 1024),
+        64usize.max(metric_demand.alignment),
+    )?;
+
+    assert_redaction_control_frame_layout(&memory)?;
+
+    // OtelBackend::control_frame_layout covers TracingStorage, PreparedSignals, tracers, loggers.
     let envelope = OtelBackend::control_frame_layout();
     for layout in [
         TracingStorage::control_frame_layout(),
@@ -736,7 +874,7 @@ fn exact_control_frame_layouts_fit_without_slack() -> Result<(), Box<dyn std::er
         assert!(envelope.align() >= layout.align());
     }
 
-    // 3. Exact logger_prepared_control_frame_layout fits OtelBackend::logger_prepared in 1 frame.
+    // Exact logger_prepared_control_frame_layout fits OtelBackend::logger_prepared in 1 frame.
     let redact_ann = |source: &effect::PreparedTraceContext,
                       output: &mut effect::PreparedTraceAnnotations<'_>| {
         for (k, v) in source.annotations() {
@@ -766,86 +904,30 @@ fn exact_control_frame_layouts_fit_without_slack() -> Result<(), Box<dyn std::er
     )?;
     let scope = InstrumentationScope::builder("layout-fixture").build();
     let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
-    let metrics = OtelMetricRecorder::new(
-        providers.try_clone()?,
-        scope,
-        MetricPolicy::new(
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            |_| Err(OtelMetricError::InvalidDefinition),
-            |labels| Ok(labels.clone()),
-        ),
-    )?;
-    let backend = OtelBackend::new(
+    let metrics = prepare_minimal_metrics(&memory, DATA, providers.try_clone()?, scope)?;
+    let backend = OtelBackend::new(OtelBackendConfig {
         dispatch,
-        &OtelBackendStorage {
+        storage: &OtelBackendStorage {
             tracing: &tracing,
             controls: &controls,
         },
-        Diagnostics::new(
+        diagnostics: Diagnostics::new(
             DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
             DiagnosticOverflow::DiscardNewest,
         ),
         providers,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        context: OtelContext::default(),
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
         metrics,
-        tracing::Level::DEBUG,
-    )?;
+        span_level: tracing::Level::DEBUG,
+    })?;
     assert_eq!(backend.span_level(), tracing::Level::DEBUG);
     let _ordinary_tracer = backend.tracer()?;
     let _ordinary_logger = backend.logger(LogLevel::Info)?;
     let _prepared_logger =
         backend.logger_prepared(LogLevel::Info, trace_pool, redact_ann, redact_msg)?;
 
-    // Also confirm exact 1-frame pool for logger_prepared succeeds with 0 slack.
-    let exact_lp_frames = memory.frames(CTRL, 1, lp_layout)?;
-    let backend_for_exact_lp = OtelBackend::new(
-        OtelBackend::dispatch(
-            &default_providers()?.3,
-            InstrumentationScope::builder("exact-lp").build(),
-            LogRouting::EffectLogsOnly,
-        )?,
-        &OtelBackendStorage {
-            tracing: &tracing,
-            controls: &exact_lp_frames,
-        },
-        Diagnostics::new(
-            DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
-            DiagnosticOverflow::DiscardNewest,
-        ),
-        default_providers()?.3,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
-        OtelMetricRecorder::new(
-            default_providers()?.3,
-            InstrumentationScope::builder("exact-lp").build(),
-            MetricPolicy::new(
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN,
-                |_| Err(OtelMetricError::InvalidDefinition),
-                |labels| Ok(labels.clone()),
-            ),
-        )?,
-        tracing::Level::INFO,
-    )?;
-    let exact_trace_pool = PreparedTracePool::prepare(
-        &memory,
-        DATA,
-        PreparedTraceCapacity {
-            snapshots: 2,
-            annotations: 2,
-            bytes_per_snapshot: Bytes::new(96),
-        },
-    )?;
-    let _exact_lp = backend_for_exact_lp.logger_prepared(
-        LogLevel::Info,
-        exact_trace_pool,
-        redact_ann,
-        redact_msg,
-    )?;
-    assert_eq!(exact_lp_frames.active(), 1);
-    Ok(())
+    assert_exact_prepared_logger_frame(&memory, &tracing, lp_layout, redact_ann, redact_msg)
 }
 
 /// Test environment for prepared logger and `Otel::*_in` framed combinator verification.
@@ -874,11 +956,276 @@ impl effect_otel::HasOtel for FramedEnv {
     }
 }
 
+/// Build the metric policy used by `prepared_logger_and_otel_in_combinators_framed`.
+fn framed_combinator_metric_policy() -> Result<MetricPolicy, Box<dyn std::error::Error>> {
+    Ok(MetricPolicy::new(
+        nonzero(4)?,
+        nonzero(4)?,
+        |descriptor| {
+            let (kind, unit, latency_unit) = match descriptor.kind() {
+                MetricKind::Counter => (NativeInstrumentKind::CounterU64, "{item}", None),
+                MetricKind::Gauge => (NativeInstrumentKind::GaugeI64, "{level}", None),
+                MetricKind::Latency => (
+                    NativeInstrumentKind::HistogramU64,
+                    "ns",
+                    Some(LatencyUnit::Nanoseconds),
+                ),
+            };
+            Ok(MetricDefinition {
+                kind,
+                unit: Arc::from(unit),
+                latency_unit,
+            })
+        },
+        |labels| Ok(labels.clone()),
+    ))
+}
+
+/// Build the prepared `OtelBackend` + `Logger` used by `prepared_logger_and_otel_in_combinators_framed`.
+fn build_framed_combinator_backend(
+    memory: &PreparedMemory<'static>,
+    controls: &effect::memory::FramePool<'static>,
+    providers: BorrowedProviders,
+) -> Result<(OtelBackend, effect::Logger), Box<dyn std::error::Error>> {
+    let prepared_diag = PreparedDiagnostics::prepare(
+        memory,
+        CTRL,
+        PreparedDiagnosticCapacity {
+            entries: nonzero(8)?,
+            messages: nonzero(16)?,
+            bytes_per_message: Bytes::new(128),
+            snapshots: NonZeroUsize::MIN,
+        },
+        DiagnosticOverflow::DiscardNewest,
+    )?;
+    let signal_cap = PreparedOtelSignalCapacity {
+        tracing: PreparedTracingCapacity {
+            spans: nonzero(4)?,
+            name_bytes: Bytes::new(64),
+            annotations: 4,
+            annotation_bytes: Bytes::new(128),
+        },
+        records: nonzero(4)?,
+        record_bytes: Bytes::new(512),
+        event_name_bytes: Bytes::new(64),
+        attributes: 8,
+        links: 2,
+    };
+    let scope = InstrumentationScope::builder("framed-otel-test").build();
+    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
+    let metrics = OtelMetricRecorder::new_prepared(
+        providers.try_clone()?,
+        scope,
+        framed_combinator_metric_policy()?,
+        memory,
+        DATA,
+        PreparedOtelMetricCapacity {
+            drafts: nonzero(2)?,
+            labels_per_series: nonzero(4)?,
+            label_bytes_per_series: nonzero(64)?,
+        },
+    )?;
+    let redaction =
+        PreparedOtelRedaction::prepare(controls, identity_annotations, identity_attributes)?;
+    let backend = OtelBackend::new_prepared(PreparedOtelBackendConfig {
+        dispatch,
+        memory,
+        region: DATA,
+        controls,
+        capacity: signal_cap,
+        prepared_redaction: redaction,
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        diagnostics: Diagnostics::new(
+            DiagnosticCapacity::Bounded(nonzero(8)?),
+            DiagnosticOverflow::DiscardNewest,
+        ),
+        prepared_diagnostics: prepared_diag,
+        providers,
+        context: OtelContext::default(),
+        metrics,
+        span_level: tracing::Level::INFO,
+        filter_sink: None,
+    })?;
+    let trace_pool = PreparedTracePool::prepare(
+        memory,
+        DATA,
+        PreparedTraceCapacity {
+            snapshots: 4,
+            annotations: 4,
+            bytes_per_snapshot: Bytes::new(192),
+        },
+    )?;
+    let prepared_logger = backend.logger_prepared(
+        LogLevel::Info,
+        trace_pool,
+        |source, out| {
+            for (k, v) in source.annotations() {
+                out.push(k, v).map_err(effect::Defect::from)?;
+            }
+            Ok(())
+        },
+        |msg, emit| {
+            emit(if msg == "secret" { "[redacted]" } else { msg });
+            Ok(())
+        },
+    )?;
+    Ok((backend, prepared_logger))
+}
+
+/// Append the final context check, prepared log emission, and `Otel::log_in` step.
+fn append_framed_log_and_context_step(
+    storage: &EffectConstruction<FramedEnv, NativeError>,
+    prefix: effect::Effect<(), NativeError, FramedEnv>,
+    prepared_logger: &effect::Logger,
+) -> Result<effect::Effect<bool, NativeError, FramedEnv>, MemoryError> {
+    let inner_logger = prepared_logger.try_clone()?;
+    let s7 = storage.try_clone()?;
+    let s8 = storage.try_clone()?;
+    let s9 = storage.try_clone()?;
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: prefix,
+        body: move |()| Otel::current_context_in(&s7),
+    };
+    Ok(effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |ctx: OtelContext| {
+            let valid = ctx.span_context().is_valid();
+            inner_logger.emit(effect::LogEvent {
+                level: LogLevel::Info,
+                message: Arc::from("secret"),
+                context: effect::TraceContext::default(),
+            });
+            let log_prog = Otel::log_in(&s8, LogLevel::Info, "framed.log");
+            let s9_inner = match s9.try_clone() {
+                Ok(s) => s,
+                Err(e) => {
+                    return effect::effect_from_result! {
+                        once;
+                        storage: &s8,
+                        result: Err::<bool, _>(e),
+                        on_error: NativeError::Memory,
+                    };
+                }
+            };
+            effect! {
+                bind;
+                storage: &s8,
+                program: log_prog,
+                body: move |()| effect_sync! { storage: &s9_inner, body: move || valid, },
+            }
+        },
+    })
+}
+
+/// Build the nested framed `Otel::*_in` combinator program exercising tags, events, status, metrics, and logs.
+fn build_framed_combinator_body(
+    storage: &EffectConstruction<FramedEnv, NativeError>,
+    prepared_logger: &effect::Logger,
+    metric_descriptor: MetricDescriptor,
+) -> Result<effect::Effect<bool, NativeError, FramedEnv>, MemoryError> {
+    let s0 = storage.try_clone()?;
+    let s1 = storage.try_clone()?;
+    let s2 = storage.try_clone()?;
+    let s3 = storage.try_clone()?;
+    let s4 = storage.try_clone()?;
+    let s5 = storage.try_clone()?;
+    let s6 = storage.try_clone()?;
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: Otel::tag_in(storage, "mode", "prepared"),
+        body: move |()| Otel::tag_bool_in(&s0, "framed", true),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| Otel::tag_int_in(&s1, "items", 5),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| Otel::tag_number_in(&s2, "ratio", 0.5),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| Otel::event_with_in(&s3, "framed.evt", vec![KeyValue::new("ok", true)]),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| Otel::status_in(&s4, Status::Ok),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| Otel::count_in(&s5, "framed.count", 2),
+    };
+    let step = effect! {
+        bind;
+        storage: storage,
+        program: step,
+        body: move |()| match MetricSample::new(
+            metric_descriptor.clone(),
+            MetricLabels::default(),
+            MetricValue::Counter(3),
+        ) {
+            Ok(sample) => otel! { record_metric; storage: &s6, sample: sample, },
+            Err(error) => effect::effect_from_result! {
+                once;
+                storage: &s6,
+                result: Err::<(), _>(NativeError::Native(effect::Defect::new(
+                    error.to_string(),
+                ))),
+            },
+        },
+    };
+    append_framed_log_and_context_step(storage, step, prepared_logger)
+}
+
+/// Assert spans, logs, and metrics exported by `prepared_logger_and_otel_in_combinators_framed`.
+fn assert_framed_combinator_exports(
+    spans: &InMemorySpanExporter,
+    logs: &InMemoryLogExporter,
+    metrics_exp: &InMemoryMetricExporter,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let finished_spans = spans.get_finished_spans()?;
+    let root = finished_spans
+        .iter()
+        .find(|span| span.name == "framed.root")
+        .ok_or("missing framed.root span")?;
+    assert!(matches!(root.status, Status::Ok));
+    assert!(root.events.events.iter().any(|ev| ev.name == "framed.evt"));
+
+    let emitted_logs = logs.get_emitted_logs()?;
+    assert!(emitted_logs.len() >= 2);
+    assert!(emitted_logs.iter().any(|log| {
+        log.record.trace_context().map(|c| c.span_id) == Some(root.span_context.span_id())
+    }));
+
+    let exported_metrics = metrics_exp.get_finished_metrics()?;
+    let has_metric = |name: &str| {
+        exported_metrics
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .any(|metric| metric.name() == name)
+    };
+    assert!(has_metric("framed.count"));
+    assert!(has_metric("framed.samples"));
+    Ok(())
+}
+
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "End-to-end framed Otel::*_in combinators and prepared logger integration test"
-)]
 fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -910,118 +1257,8 @@ fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::e
     let work = memory.frames(DATA, 64, Layout::from_size_align(4096, 64)?)?;
     let cleanup = memory.frames(DATA, 32, Layout::from_size_align(4096, 64)?)?;
     let run_frames = RunFrames::new(work, cleanup)?.with_cancellation(&memory, DATA, 8, 8)?;
-    let bootstrap_tracing = TracingStorage::prepare(&controls, &memory, CTRL, NonZeroUsize::MIN)?;
-    let prepared_diag = PreparedDiagnostics::prepare(
-        &memory,
-        CTRL,
-        PreparedDiagnosticCapacity {
-            entries: nonzero(8)?,
-            messages: nonzero(16)?,
-            bytes_per_message: Bytes::new(128),
-            snapshots: NonZeroUsize::MIN,
-        },
-        DiagnosticOverflow::DiscardNewest,
-    )?;
-    let signal_cap = PreparedOtelSignalCapacity {
-        tracing: PreparedTracingCapacity {
-            spans: nonzero(4)?,
-            name_bytes: Bytes::new(64),
-            annotations: 4,
-            annotation_bytes: Bytes::new(128),
-        },
-        records: nonzero(4)?,
-        record_bytes: Bytes::new(512),
-        event_name_bytes: Bytes::new(64),
-        attributes: 8,
-        links: 2,
-    };
-    let scope = InstrumentationScope::builder("framed-otel-test").build();
-    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
-    let metric_policy = MetricPolicy::new(
-        nonzero(4)?,
-        nonzero(4)?,
-        |descriptor| {
-            let (kind, unit, latency_unit) = match descriptor.kind() {
-                MetricKind::Counter => (NativeInstrumentKind::CounterU64, "{item}", None),
-                MetricKind::Gauge => (NativeInstrumentKind::GaugeI64, "{level}", None),
-                MetricKind::Latency => (
-                    NativeInstrumentKind::HistogramU64,
-                    "ns",
-                    Some(LatencyUnit::Nanoseconds),
-                ),
-            };
-            Ok(MetricDefinition {
-                kind,
-                unit: Arc::from(unit),
-                latency_unit,
-            })
-        },
-        |labels| Ok(labels.clone()),
-    );
-    let metrics = OtelMetricRecorder::new_prepared(
-        providers.try_clone()?,
-        scope,
-        metric_policy,
-        &memory,
-        DATA,
-        PreparedOtelMetricCapacity {
-            drafts: nonzero(2)?,
-            labels_per_series: nonzero(4)?,
-            label_bytes_per_series: nonzero(64)?,
-        },
-    )?;
-    let redaction =
-        PreparedOtelRedaction::prepare(&controls, identity_annotations, identity_attributes)?;
-    let backend = OtelBackend::new(
-        dispatch,
-        &OtelBackendStorage {
-            tracing: &bootstrap_tracing,
-            controls: &controls,
-        },
-        Diagnostics::new(
-            DiagnosticCapacity::Bounded(nonzero(8)?),
-            DiagnosticOverflow::DiscardNewest,
-        ),
-        providers,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
-        metrics,
-        tracing::Level::INFO,
-    )?
-    .with_prepared_signals(
-        &memory,
-        DATA,
-        signal_cap,
-        redaction,
-        prepared_diag.try_clone()?,
-    )?;
-    let trace_pool = PreparedTracePool::prepare(
-        &memory,
-        DATA,
-        PreparedTraceCapacity {
-            snapshots: 4,
-            annotations: 4,
-            bytes_per_snapshot: Bytes::new(192),
-        },
-    )?;
-    let prepared_logger = backend.logger_prepared(
-        LogLevel::Info,
-        trace_pool,
-        |source, out| {
-            for (k, v) in source.annotations() {
-                out.push(k, v).map_err(effect::Defect::from)?;
-            }
-            Ok(())
-        },
-        |msg, emit| {
-            if msg == "secret" {
-                emit("[redacted]");
-            } else {
-                emit(msg);
-            }
-            Ok(())
-        },
-    )?;
+    let (backend, prepared_logger) =
+        build_framed_combinator_backend(&memory, &controls, providers)?;
     let tracer = backend.tracer()?;
     let storage: EffectConstruction<FramedEnv, NativeError> = effect! {
         construction;
@@ -1035,154 +1272,12 @@ fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::e
         tracer,
         otel: backend,
     });
-
-    // Run framed Otel::*_in combinators inside Otel::span_in + Otel::instrument_in.
     let metric_descriptor = MetricDescriptor::new(
         MetricName::new("framed.samples")?,
         MetricKind::Counter,
         MetricDomain::General,
     );
-    let inner_logger = prepared_logger.try_clone()?;
-    let body = effect! {
-        bind;
-        storage: &storage,
-        program: Otel::tag_in(&storage, "mode", "prepared"),
-        body: {
-            let storage = storage.try_clone()?;
-            let inner_logger = inner_logger.try_clone()?;
-            move |()| {
-                let s1 = storage.try_clone();
-                let s2 = storage.try_clone();
-                let s3 = storage.try_clone();
-                let s4 = storage.try_clone();
-                let s5 = storage.try_clone();
-                let s6 = storage.try_clone();
-                let s7 = storage.try_clone();
-                let (Ok(s1), Ok(s2), Ok(s3), Ok(s4), Ok(s5), Ok(s6), Ok(s7)) =
-                    (s1, s2, s3, s4, s5, s6, s7)
-                else {
-                    return effect::effect_from_result! {
-                        once;
-                        storage: &storage,
-                        result: Err::<bool, _>(MemoryError::OwnerLimit),
-                        on_error: NativeError::Memory,
-                    };
-                };
-                let descriptor = metric_descriptor.clone();
-                let logger_for_step = inner_logger.try_clone();
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: Otel::tag_bool_in(&storage, "framed", true),
-                    body: move |()| Otel::tag_int_in(&s1, "items", 5),
-                };
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| Otel::tag_number_in(&s2, "ratio", 0.5),
-                };
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| Otel::event_with_in(&s3, "framed.evt", vec![KeyValue::new("ok", true)]),
-                };
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| Otel::status_in(&s4, Status::Ok),
-                };
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| Otel::count_in(&s5, "framed.count", 2),
-                };
-                let step = effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| match MetricSample::new(
-                        descriptor.clone(),
-                        MetricLabels::default(),
-                        MetricValue::Counter(3),
-                    ) {
-                        Ok(sample) => Otel::record_metric_in(&s6, sample),
-                        Err(error) => effect::effect_from_result! {
-                            once;
-                            storage: &s6,
-                            result: Err::<(), _>(NativeError::Native(effect::Defect::new(
-                                error.to_string(),
-                            ))),
-                        },
-                    },
-                };
-                effect! {
-                    bind;
-                    storage: &storage,
-                    program: step,
-                    body: move |()| {
-                        let Ok(Ok(logger)) =
-                            logger_for_step.as_ref().map(effect::Logger::try_clone)
-                        else {
-                            return effect::effect_from_result! {
-                                once;
-                                storage: &s7,
-                                result: Err::<bool, _>(MemoryError::OwnerLimit),
-                                on_error: NativeError::Memory,
-                            };
-                        };
-                        let ctx_prog = Otel::current_context_in(&s7);
-                        let s8 = match s7.try_clone() {
-                            Ok(s) => s,
-                            Err(e) => {
-                                return effect::effect_from_result! {
-                                    once;
-                                    storage: &s7,
-                                    result: Err::<bool, _>(e),
-                                    on_error: NativeError::Memory,
-                                };
-                            }
-                        };
-                        effect! {
-                            bind;
-                            storage: &s7,
-                            program: ctx_prog,
-                            body: move |ctx: OtelContext| {
-                                let valid = ctx.span_context().is_valid();
-                                let trace_ctx = effect::TraceContext::default();
-                                logger.emit(effect::LogEvent {
-                                    level: LogLevel::Info,
-                                    message: Arc::from("secret"),
-                                    context: trace_ctx,
-                                });
-                                let log_prog = Otel::log_in(&s8, LogLevel::Info, "framed.log");
-                                let s9 = match s8.try_clone() {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        return effect::effect_from_result! {
-                                            once;
-                                            storage: &s8,
-                                            result: Err::<bool, _>(e),
-                                            on_error: NativeError::Memory,
-                                        };
-                                    }
-                                };
-                                effect! {
-                                    bind;
-                                    storage: &s8,
-                                    program: log_prog,
-                                    body: move |()| effect_sync! { storage: &s9, body: move || valid, },
-                                }
-                            },
-                        }
-                    },
-                }
-            }
-        },
-    };
+    let body = build_framed_combinator_body(&storage, &prepared_logger, metric_descriptor)?;
     let program = Otel::instrument_in(
         &storage,
         otel! {
@@ -1192,14 +1287,9 @@ fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::e
             effect: body,
         },
     );
-
     let exit = runtime.block_on(program.run_with_frames(env.clone(), run_frames.try_clone()?));
-    assert!(
-        matches!(exit, Exit::Success(true)),
-        "unexpected exit: {exit:?}"
-    );
+    assert!(matches!(exit, Exit::Success(true)), "unexpected exit: {exit:?}");
 
-    // Exercise Otel::use_providers_in and Otel::envelope_in as well.
     let provider_check = Otel::use_providers_in(&storage, |borrowed| {
         borrowed.ensure_open()?;
         Ok(42usize)
@@ -1220,34 +1310,7 @@ fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::e
     trace_provider.force_flush()?;
     meter_provider.force_flush()?;
     log_provider.force_flush()?;
-
-    let finished_spans = spans.get_finished_spans()?;
-    let root = finished_spans
-        .iter()
-        .find(|span| span.name == "framed.root")
-        .ok_or("missing framed.root span")?;
-    assert!(matches!(root.status, Status::Ok));
-    assert!(root.events.events.iter().any(|ev| ev.name == "framed.evt"));
-
-    let emitted_logs = logs.get_emitted_logs()?;
-    assert!(emitted_logs.len() >= 2);
-    assert!(emitted_logs.iter().any(|log| {
-        log.record.trace_context().map(|c| c.span_id) == Some(root.span_context.span_id())
-    }));
-
-    let exported_metrics = metrics_exp.get_finished_metrics()?;
-    let has_count = exported_metrics
-        .iter()
-        .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
-        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
-        .any(|metric| metric.name() == "framed.count");
-    let has_sample = exported_metrics
-        .iter()
-        .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
-        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
-        .any(|metric| metric.name() == "framed.samples");
-    assert!(has_count);
-    assert!(has_sample);
+    assert_framed_combinator_exports(&spans, &logs, &metrics_exp)?;
 
     log_provider.shutdown()?;
     trace_provider.shutdown()?;
@@ -1256,14 +1319,9 @@ fn prepared_logger_and_otel_in_combinators_framed() -> Result<(), Box<dyn std::e
 }
 
 #[cfg(feature = "server")]
-#[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "End-to-end prepared RequestHooks + HTTP/1 loopback span propagation integration test"
-)]
-fn prepared_request_hooks_zero_heap_span_and_install_contract()
--> Result<(), Box<dyn std::error::Error>> {
-    use effect_otel::server::{PreparedRequestSpan, RequestHooks, RequestObservation, RequestSpan};
+mod prepared_server_fixture {
+    use super::*;
+    use effect_otel::server::{PreparedRequestSpan, RequestHooks, RequestObservation};
     use effect_server::{
         BodyPolicy, HostPolicy, HttpProtocols, ServerError, endpoint, reply, router, server,
     };
@@ -1271,7 +1329,7 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug)]
-    enum AppError {
+    pub enum AppError {
         Server(ServerError),
         Otel(NativeError),
     }
@@ -1296,18 +1354,18 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
         task_spawner(provider = TokioTasks, get = &self.tasks),
         blocking_executor(provider = TokioBlocking, get = &self.blocking),
     )]
-    struct ServerEnv {
-        runtime: Arc<tokio::runtime::Runtime>,
-        tasks: TokioTasks,
-        blocking: TokioBlocking,
-        clock: Arc<TokioClock>,
-        tracer: Tracer,
-        otel: effect::memory::RegionalOwner<OtelBackend, effect::memory::RegionAllocator<'static>>,
-        cancellation: effect::Cancellation,
+    pub struct ServerEnv {
+        pub runtime: Arc<tokio::runtime::Runtime>,
+        pub tasks: TokioTasks,
+        pub blocking: TokioBlocking,
+        pub clock: Arc<TokioClock>,
+        pub tracer: Tracer,
+        pub otel: effect::memory::RegionalOwner<OtelBackend, effect::memory::RegionAllocator<'static>>,
+        pub cancellation: effect::Cancellation,
     }
 
     impl ServerEnv {
-        fn try_clone(&self) -> Result<Self, MemoryError> {
+        pub fn try_clone(&self) -> Result<Self, MemoryError> {
             Ok(Self {
                 runtime: Arc::clone(&self.runtime),
                 tasks: self.tasks.try_clone()?,
@@ -1320,12 +1378,366 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
         }
     }
 
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?,
-    );
+    pub struct PreparedHooksRuntime {
+        pub runtime: Arc<tokio::runtime::Runtime>,
+        pub root: Arc<ServerEnv>,
+        pub storage: EffectConstruction<ServerEnv, AppError>,
+        pub execution: effect::PreparedScopedExecution<AppError>,
+        pub run_frames: RunFrames,
+        pub observed_count: Arc<AtomicUsize>,
+        pub prepared_hooks: RequestHooks<AppError, ServerEnv>,
+        pub propagation: Propagation,
+        pub _scope_pool: effect::PreparedScopePool<AppError>,
+        pub _sealed: effect::memory::Memory<'static>,
+    }
+
+    struct ServerScopes {
+        run_frames: RunFrames,
+        scope_pool: effect::PreparedScopePool<AppError>,
+        execution: effect::PreparedScopedExecution<AppError>,
+    }
+
+    struct HooksAndPropagation {
+        observed_count: Arc<AtomicUsize>,
+        prepared_hooks: RequestHooks<AppError, ServerEnv>,
+        propagation: Propagation,
+    }
+
+    fn prepare_server_scopes(
+        memory: &PreparedMemory<'static>,
+    ) -> Result<ServerScopes, Box<dyn std::error::Error>> {
+        let work = memory.frames(DATA, 256, Layout::from_size_align(16384, 64)?)?;
+        let cleanup = memory.frames(DATA, 256, Layout::from_size_align(16384, 64)?)?;
+        let run_frames = RunFrames::new(work, cleanup)?
+            .with_cancellation(memory, DATA, 32, 16)?
+            .with_child_cancellation_groups(memory, DATA, 32, 16, nonzero(8)?, nonzero(8)?)?;
+        let cleanup_cfg = effect::PreparedCleanupConfig::new(
+            effect::PreparedCleanupPool::<AppError>::prepare(memory, DATA, 64, 16)?,
+            memory.frames(
+                DATA,
+                64,
+                effect::PreparedCleanupPool::<AppError>::frame_layout(),
+            )?,
+        );
+        let scope_panics = PreparedPanicPool::prepare(
+            memory,
+            DATA,
+            PreparedPanicConfig {
+                slots: 64,
+                bytes_per_message: Bytes::new(256),
+                overflow: PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let scope_callbacks = memory.frames(DATA, 128, Layout::from_size_align(4096, 64)?)?;
+        let scope_pool: effect::PreparedScopePool<AppError> = effect::effect_scope! {
+            prepare_pool;
+            memory: memory,
+            metadata: DATA,
+            scopes: 16,
+            limits: effect::PreparedScopeLimits {
+                finalizers: 16,
+                segments: 4,
+            },
+            panic_diagnostics: scope_panics,
+            callbacks: scope_callbacks,
+            cleanup: cleanup_cfg,
+        }?;
+        let execution = effect::effect_scope! {
+            prepare_execution;
+            scopes: &scope_pool,
+            frames: &run_frames,
+        }?;
+        Ok(ServerScopes {
+            run_frames,
+            scope_pool,
+            execution,
+        })
+    }
+
+    fn prepare_hooks_and_propagation(
+        memory: &PreparedMemory<'static>,
+        storage: &EffectConstruction<ServerEnv, AppError>,
+    ) -> Result<HooksAndPropagation, Box<dyn std::error::Error>> {
+        let observed_count = Arc::new(AtomicUsize::new(0));
+        let observed_counter = Arc::clone(&observed_count);
+        let observe_storage = storage.try_clone()?;
+        let metadata_cb = |req: &effect_server::Request,
+                           emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
+            let attrs = [KeyValue::new(
+                "http.method",
+                req.method().as_str().to_owned(),
+            )];
+            emit(PreparedRequestSpan {
+                name: "prepared.ping",
+                attributes: &attrs,
+            });
+        };
+        let observe_cb = move |_summary: RequestObservation| {
+            let counter = Arc::clone(&observed_counter);
+            effect_sync! {
+                storage: &observe_storage,
+                body: move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+            }
+        };
+        let hooks_layout =
+            RequestHooks::<AppError, ServerEnv>::control_frame_layout(&metadata_cb, &observe_cb);
+        let hooks_frames = memory.frames(CTRL, 1, hooks_layout)?;
+        let prepared_hooks = RequestHooks::new_prepared(
+            &hooks_frames,
+            storage,
+            Arc::from("server.request"),
+            metadata_cb,
+            observe_cb,
+            AppError::Otel,
+        )?;
+        assert_eq!(hooks_frames.active(), 1);
+
+        let prop_frames = memory.frames(
+            CTRL,
+            2,
+            Layout::from_size_align(
+                Propagation::control_frame_layout::<TraceContextPropagator>()
+                    .size()
+                    .max(PreparedPropagationCarriers::control_frame_layout().size()),
+                Propagation::control_frame_layout::<TraceContextPropagator>()
+                    .align()
+                    .max(PreparedPropagationCarriers::control_frame_layout().align()),
+            )?,
+        )?;
+        let carriers = prop_frames
+            .reserve()?
+            .initialize_shared(PreparedPropagationCarriers::prepare(
+                memory,
+                DATA,
+                PreparedPropagationCapacity {
+                    carriers: nonzero(2)?,
+                    fields: nonzero(8)?,
+                    values: nonzero(8)?,
+                    bytes: Bytes::new(256),
+                },
+            )?);
+        let propagation = Propagation::new(&prop_frames, TraceContextPropagator::new())?
+            .with_prepared_carriers(carriers);
+        Ok(HooksAndPropagation {
+            observed_count,
+            prepared_hooks,
+            propagation,
+        })
+    }
+
+    fn prepare_hooks_otel_backend(
+        memory: &PreparedMemory<'static>,
+        controls: &effect::memory::FramePool<'static>,
+        providers: BorrowedProviders,
+        diagnostics: &Diagnostics,
+    ) -> Result<OtelBackend, Box<dyn std::error::Error>> {
+        let prepared_diag = PreparedDiagnostics::prepare(
+            memory,
+            CTRL,
+            PreparedDiagnosticCapacity {
+                entries: nonzero(8)?,
+                messages: nonzero(16)?,
+                bytes_per_message: Bytes::new(128),
+                snapshots: NonZeroUsize::MIN,
+            },
+            DiagnosticOverflow::DiscardNewest,
+        )?;
+        let scope = InstrumentationScope::builder("prepared-hooks-test").build();
+        let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
+        let metrics = prepare_minimal_metrics(memory, CTRL, providers.try_clone()?, scope)?;
+        Ok(OtelBackend::new_prepared(PreparedOtelBackendConfig {
+            dispatch,
+            memory,
+            region: DATA,
+            controls,
+            capacity: PreparedOtelSignalCapacity {
+                tracing: PreparedTracingCapacity {
+                    spans: nonzero(4)?,
+                    name_bytes: Bytes::new(64),
+                    annotations: 4,
+                    annotation_bytes: Bytes::new(128),
+                },
+                records: nonzero(4)?,
+                record_bytes: Bytes::new(512),
+                event_name_bytes: Bytes::new(64),
+                attributes: 8,
+                links: 2,
+            },
+            prepared_redaction: PreparedOtelRedaction::from_functions(
+                identity_annotations,
+                identity_attributes,
+            ),
+            redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+            diagnostics: diagnostics.clone(),
+            prepared_diagnostics: prepared_diag,
+            providers,
+            context: OtelContext::default(),
+            metrics,
+            span_level: tracing::Level::INFO,
+            filter_sink: None,
+        })?)
+    }
+
+    pub fn build_prepared_hooks_runtime(
+        providers: BorrowedProviders,
+    ) -> Result<PreparedHooksRuntime, Box<dyn std::error::Error>> {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        );
+        let metric_demand = minimal_metric_demand()?;
+        let ctrl_bytes = Bytes::new(512 * 1024).checked_add(metric_demand.partition_bytes)?;
+        let memory = exact_data_with_controls_memory(
+            Bytes::new(16 * 1024 * 1024),
+            ctrl_bytes,
+            64usize.max(metric_demand.alignment),
+        )?;
+        let controls = memory.frames(CTRL, 64, Layout::from_size_align(4096, 64)?)?;
+        let recipes = memory.frames(DATA, 128, Layout::from_size_align(8192, 64)?)?;
+        let ServerScopes {
+            run_frames,
+            scope_pool,
+            execution,
+        } = prepare_server_scopes(&memory)?;
+        let storage: EffectConstruction<ServerEnv, AppError> = effect! {
+            construction;
+            pool: &recipes,
+            on_capacity: |err| AppError::Otel(NativeError::Memory(err)),
+        }?;
+        let diagnostics = Diagnostics::new(
+            DiagnosticCapacity::Bounded(nonzero(8)?),
+            DiagnosticOverflow::DiscardNewest,
+        );
+        let otel_backend =
+            prepare_hooks_otel_backend(&memory, &controls, providers, &diagnostics)?;
+        let tracer = otel_backend.tracer()?;
+        let otel = effect::memory::RegionalOwner::try_new_in(otel_backend, memory.allocator(CTRL)?)?;
+        let TokioProviders {
+            tasks,
+            blocking,
+            clock,
+        } = TokioProviders::new(
+            runtime.clone(),
+            AdmissionCapacity::Unbounded,
+            AdmissionCapacity::Unbounded,
+            diagnostics,
+        )
+        .map_err(|e| e.message().to_owned())?;
+        let root = Arc::new(ServerEnv {
+            runtime: runtime.clone(),
+            tasks,
+            blocking,
+            clock: Arc::new(clock),
+            tracer,
+            otel,
+            cancellation: effect::Cancellation::try_new()?,
+        });
+        let HooksAndPropagation {
+            observed_count,
+            prepared_hooks,
+            propagation,
+        } = prepare_hooks_and_propagation(&memory, &storage)?;
+        let sealed = memory.seal();
+        Ok(PreparedHooksRuntime {
+            runtime,
+            root,
+            storage,
+            execution,
+            run_frames,
+            observed_count,
+            prepared_hooks,
+            propagation,
+            _scope_pool: scope_pool,
+            _sealed: sealed,
+        })
+    }
+
+    pub fn build_base_ping_server(
+        root: &Arc<ServerEnv>,
+    ) -> Result<effect_server::Server<AppError, ServerEnv>, Box<dyn std::error::Error>> {
+        let ping = endpoint! {
+            reply! { text("pong".into()); }
+        };
+        let routes = router! {
+            get("/ping", ping);
+        };
+        let policy = server! {
+            policy;
+            body_policy: BodyPolicy {
+                frames: NonZeroUsize::MIN,
+                chunk_bytes: nonzero(256)?,
+            },
+            host_policy: HostPolicy {
+                drain: Duration::from_secs(5),
+            },
+            native_error: AppError::Server,
+            on_error: |_| effect_sync! { body: || reply! { text("err".into()); }, },
+        };
+        let selected_root = Arc::clone(root);
+        let listen: std::net::SocketAddr = "127.0.0.1:0".parse()?;
+        Ok(server! {
+            policy: policy,
+            environment: move |request: effect_server::Request| {
+                let projected = selected_root.try_clone().and_then(|mut env| {
+                    env.cancellation = request.cancellation().try_clone()?;
+                    Ok(Arc::new(env))
+                });
+                effect::effect_from_result! {
+                    once;
+                    result: projected,
+                    on_error: |error| AppError::Otel(NativeError::Memory(error)),
+                }
+            },
+            listen: listen,
+            protocols: HttpProtocols::Http1,
+            routes: routes,
+        }?)
+    }
+
+    pub async fn send_loopback_ping(
+        addr: std::net::SocketAddr,
+        traceparent: String,
+    ) -> Result<(), ServerError> {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(ServerError::Io)?;
+        let request_bytes = format!(
+            "GET /ping HTTP/1.1\r\nHost: {addr}\r\nTraceparent: {traceparent}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(request_bytes.as_bytes())
+            .await
+            .map_err(ServerError::Io)?;
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .map_err(ServerError::Io)?;
+        let text =
+            String::from_utf8(response).map_err(|e| ServerError::Invalid(e.to_string()))?;
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {text}"
+        );
+        assert!(text.ends_with("\r\n\r\npong"), "unexpected body: {text}");
+        Ok(())
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn prepared_request_hooks_zero_heap_span_and_install_contract()
+-> Result<(), Box<dyn std::error::Error>> {
+    use effect_otel::server::{RequestHooks, RequestSpan};
+    use effect_server::server;
+    use prepared_server_fixture::{
+        AppError, build_base_ping_server, build_prepared_hooks_runtime, send_loopback_ping,
+    };
+
     let spans = InMemorySpanExporter::default();
     let trace_provider = SdkTracerProvider::builder()
         .with_simple_exporter(spans.clone())
@@ -1334,247 +1746,12 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
     let logs = SdkLoggerProvider::builder().build();
     let providers = BorrowedProviders::new(&trace_provider, &metrics_provider, &logs)?;
 
-    let memory =
-        exact_data_with_controls_memory(Bytes::new(16 * 1024 * 1024), Bytes::new(512 * 1024), 64)?;
-    let controls = memory.frames(CTRL, 64, Layout::from_size_align(4096, 64)?)?;
-    let recipes = memory.frames(DATA, 128, Layout::from_size_align(8192, 64)?)?;
-    let work = memory.frames(DATA, 256, Layout::from_size_align(16384, 64)?)?;
-    let cleanup = memory.frames(DATA, 256, Layout::from_size_align(16384, 64)?)?;
-    let run_frames = RunFrames::new(work, cleanup)?
-        .with_cancellation(&memory, DATA, 32, 16)?
-        .with_child_cancellation_groups(&memory, DATA, 32, 16, nonzero(8)?, nonzero(8)?)?;
-    let cleanup_cfg = effect::PreparedCleanupConfig::new(
-        effect::PreparedCleanupPool::<AppError>::prepare(&memory, DATA, 64, 16)?,
-        memory.frames(
-            DATA,
-            64,
-            effect::PreparedCleanupPool::<AppError>::frame_layout(),
-        )?,
-    );
-    let scope_panics = PreparedPanicPool::prepare(
-        &memory,
-        DATA,
-        PreparedPanicConfig {
-            slots: 64,
-            bytes_per_message: Bytes::new(256),
-            overflow: PanicMessageOverflow::Utf8Prefix,
-        },
-    )?;
-    let scope_callbacks = memory.frames(DATA, 128, Layout::from_size_align(4096, 64)?)?;
-    let scope_pool: effect::PreparedScopePool<AppError> = effect::effect_scope! {
-        prepare_pool;
-        memory: &memory,
-        metadata: DATA,
-        scopes: 16,
-        limits: effect::PreparedScopeLimits {
-            finalizers: 16,
-            segments: 4,
-        },
-        panic_diagnostics: scope_panics,
-        callbacks: scope_callbacks,
-        cleanup: cleanup_cfg,
-    }?;
-    let execution = effect::effect_scope! {
-        prepare_execution;
-        scopes: &scope_pool,
-        frames: &run_frames,
-    }?;
-    let storage: EffectConstruction<ServerEnv, AppError> = effect! {
-        construction;
-        pool: &recipes,
-        on_capacity: |err| AppError::Otel(NativeError::Memory(err)),
-    }?;
-
-    let bootstrap_tracing = TracingStorage::prepare(&controls, &memory, CTRL, NonZeroUsize::MIN)?;
-    let prepared_diag = PreparedDiagnostics::prepare(
-        &memory,
-        CTRL,
-        PreparedDiagnosticCapacity {
-            entries: nonzero(8)?,
-            messages: nonzero(16)?,
-            bytes_per_message: Bytes::new(128),
-            snapshots: NonZeroUsize::MIN,
-        },
-        DiagnosticOverflow::DiscardNewest,
-    )?;
-    let scope = InstrumentationScope::builder("prepared-hooks-test").build();
-    let dispatch = OtelBackend::dispatch(&providers, scope.clone(), LogRouting::EffectLogsOnly)?;
-    let metrics = OtelMetricRecorder::new(
-        providers.try_clone()?,
-        scope,
-        MetricPolicy::new(
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            |_| Err(OtelMetricError::InvalidDefinition),
-            |labels| Ok(labels.clone()),
-        ),
-    )?;
-    let diagnostics = Diagnostics::new(
-        DiagnosticCapacity::Bounded(nonzero(8)?),
-        DiagnosticOverflow::DiscardNewest,
-    );
-    let otel_backend = OtelBackend::new(
-        dispatch,
-        &OtelBackendStorage {
-            tracing: &bootstrap_tracing,
-            controls: &controls,
-        },
-        diagnostics.clone(),
-        providers,
-        OtelContext::default(),
-        Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
-        metrics,
-        tracing::Level::INFO,
-    )?
-    .with_prepared_signals(
-        &memory,
-        DATA,
-        PreparedOtelSignalCapacity {
-            tracing: PreparedTracingCapacity {
-                spans: nonzero(4)?,
-                name_bytes: Bytes::new(64),
-                annotations: 4,
-                annotation_bytes: Bytes::new(128),
-            },
-            records: nonzero(4)?,
-            record_bytes: Bytes::new(512),
-            event_name_bytes: Bytes::new(64),
-            attributes: 8,
-            links: 2,
-        },
-        PreparedOtelRedaction::from_functions(identity_annotations, identity_attributes),
-        prepared_diag,
-    )?;
-    let tracer = otel_backend.tracer()?;
-    let otel = effect::memory::RegionalOwner::try_new_in(otel_backend, memory.allocator(CTRL)?)?;
-
-    let TokioProviders {
-        tasks,
-        blocking,
-        clock,
-    } = TokioProviders::new(
-        runtime.clone(),
-        AdmissionCapacity::Unbounded,
-        AdmissionCapacity::Unbounded,
-        diagnostics,
-    )
-    .map_err(|e| e.message().to_owned())?;
-    let root = Arc::new(ServerEnv {
-        runtime: runtime.clone(),
-        tasks,
-        blocking,
-        clock: Arc::new(clock),
-        tracer,
-        otel,
-        cancellation: effect::Cancellation::try_new()?,
-    });
-
-    // Provision exact-layout 1-frame pool for RequestHooks::new_prepared.
-    let observed_count = Arc::new(AtomicUsize::new(0));
-    let observed_counter = Arc::clone(&observed_count);
-    let observe_storage = storage.try_clone()?;
-    let metadata_cb = |req: &effect_server::Request,
-                       emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
-        let attrs = [KeyValue::new(
-            "http.method",
-            req.method().as_str().to_owned(),
-        )];
-        emit(PreparedRequestSpan {
-            name: "prepared.ping",
-            attributes: &attrs,
-        });
-    };
-    let observe_cb = move |_summary: RequestObservation| {
-        let counter = Arc::clone(&observed_counter);
-        effect_sync! {
-            storage: &observe_storage,
-            body: move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-            },
-        }
-    };
-    let hooks_layout =
-        RequestHooks::<AppError, ServerEnv>::control_frame_layout(&metadata_cb, &observe_cb);
-    let hooks_frames = memory.frames(CTRL, 1, hooks_layout)?;
-    let prepared_hooks = RequestHooks::new_prepared(
-        &hooks_frames,
-        &storage,
-        Arc::from("server.request"),
-        metadata_cb,
-        observe_cb,
-        AppError::Otel,
-    )?;
-    assert_eq!(hooks_frames.active(), 1);
-
-    let prop_frames = memory.frames(
-        CTRL,
-        2,
-        Layout::from_size_align(
-            Propagation::control_frame_layout::<TraceContextPropagator>()
-                .size()
-                .max(PreparedPropagationCarriers::control_frame_layout().size()),
-            Propagation::control_frame_layout::<TraceContextPropagator>()
-                .align()
-                .max(PreparedPropagationCarriers::control_frame_layout().align()),
-        )?,
-    )?;
-    let carriers = prop_frames
-        .reserve()?
-        .initialize_shared(PreparedPropagationCarriers::prepare(
-            &memory,
-            DATA,
-            PreparedPropagationCapacity {
-                carriers: nonzero(2)?,
-                fields: nonzero(8)?,
-                values: nonzero(8)?,
-                bytes: Bytes::new(256),
-            },
-        )?);
-    let propagation = Propagation::new(&prop_frames, TraceContextPropagator::new())?
-        .with_prepared_carriers(carriers);
-    let _sealed = memory.seal();
-
-    let ping = endpoint! {
-        reply! { text("pong".into()); }
-    };
-    let routes = router! {
-        get("/ping", ping);
-    };
-    let policy = server! {
-        policy;
-        body_policy: BodyPolicy {
-            frames: NonZeroUsize::MIN,
-            chunk_bytes: nonzero(256)?,
-        },
-        host_policy: HostPolicy {
-            drain: Duration::from_secs(5),
-        },
-        native_error: AppError::Server,
-        on_error: |_| effect_sync! { body: || reply! { text("err".into()); }, },
-    };
-    let selected_root = Arc::clone(&root);
-    let listen: std::net::SocketAddr = "127.0.0.1:0".parse()?;
-    let base_server = server! {
-        policy: policy,
-        environment: move |request: effect_server::Request| {
-            let projected = selected_root.try_clone().and_then(|mut env| {
-                env.cancellation = request.cancellation().try_clone()?;
-                Ok(Arc::new(env))
-            });
-            effect::effect_from_result! {
-                once;
-                result: projected,
-                on_error: |error| AppError::Otel(NativeError::Memory(error)),
-            }
-        },
-        listen: listen,
-        protocols: HttpProtocols::Http1,
-        routes: routes,
-    }?;
+    let rt = build_prepared_hooks_runtime(providers)?;
+    let base_server = build_base_ping_server(&rt.root)?;
 
     // Verify install_prepared rejects ordinary RequestHooks::new.
     let ordinary_hooks = RequestHooks::new(
-        &storage,
+        &rt.storage,
         |_| RequestSpan {
             name: Arc::from("ordinary"),
             attributes: Vec::new(),
@@ -1583,12 +1760,14 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
         AppError::Otel,
     )?;
     assert!(matches!(
-        ordinary_hooks.install_prepared(base_server.try_clone()?, propagation.try_clone()?),
+        ordinary_hooks.install_prepared(base_server.try_clone()?, rt.propagation.try_clone()?),
         Err(MemoryError::UnsupportedRunContract)
     ));
 
     // Install prepared hooks and execute a real HTTP/1 request over loopback.
-    let server = prepared_hooks.install_prepared(base_server, propagation)?;
+    let server = rt
+        .prepared_hooks
+        .install_prepared(base_server, rt.propagation)?;
     let expected_trace_id = "0123456789abcdef0123456789abcdef";
     let expected_parent_id = "0123456789abcdef";
     let traceparent = format!("00-{expected_trace_id}-{expected_parent_id}-01");
@@ -1596,46 +1775,24 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
     let host_program = server! {
         with_host;
         source: server,
-        storage: &storage,
-        execution: &execution,
+        storage: &rt.storage,
+        execution: &rt.execution,
         body: move |host| {
             let addr = host.address;
             let traceparent = traceparent.clone();
             effect::effect_try_future! {
                 with_env;
-                body: move |_, _| {
-                    let traceparent = traceparent.clone();
-                    async move {
-                        let mut stream = tokio::net::TcpStream::connect(addr)
-                            .await
-                            .map_err(ServerError::Io)?;
-                        let request_bytes = format!(
-                            "GET /ping HTTP/1.1\r\nHost: {addr}\r\nTraceparent: {traceparent}\r\nConnection: close\r\n\r\n"
-                        );
-                        stream
-                            .write_all(request_bytes.as_bytes())
-                            .await
-                            .map_err(ServerError::Io)?;
-                        let mut response = Vec::new();
-                        stream
-                            .read_to_end(&mut response)
-                            .await
-                            .map_err(ServerError::Io)?;
-                        let text = String::from_utf8(response)
-                            .map_err(|e| ServerError::Invalid(e.to_string()))?;
-                        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected response: {text}");
-                        assert!(text.ends_with("\r\n\r\npong"), "unexpected body: {text}");
-                        Ok(())
-                    }
-                },
+                body: move |_, _| send_loopback_ping(addr, traceparent.clone()),
                 on_error: AppError::Server,
             }
         },
     };
 
-    let exit = runtime.block_on(host_program.run_with_frames(root.clone(), run_frames));
+    let exit = rt
+        .runtime
+        .block_on(host_program.run_with_frames(rt.root.clone(), rt.run_frames));
     assert!(matches!(exit, Exit::Success(())), "host exited: {exit:?}");
-    assert_eq!(observed_count.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.observed_count.load(Ordering::SeqCst), 1);
 
     trace_provider.force_flush()?;
     let finished = spans.get_finished_spans()?;
@@ -1652,10 +1809,469 @@ fn prepared_request_hooks_zero_heap_span_and_install_contract()
         kv.key.as_str() == "http.method" && kv.value == opentelemetry::Value::String("GET".into())
     }));
 
-    runtime.block_on(root.tasks.stop()?.wait())?;
-    runtime.block_on(root.blocking.stop()?.wait())?;
+    rt.runtime.block_on(rt.root.tasks.stop()?.wait())?;
+    rt.runtime.block_on(rt.root.blocking.stop()?.wait())?;
     logs.shutdown()?;
     trace_provider.shutdown()?;
     metrics_provider.shutdown()?;
+    Ok(())
+}
+
+/// Helper fixture assembling a framed `FramedEnv`, `EffectConstruction`, `RunFrames`, and `FilterLogSink`.
+struct ChildSpanFixture {
+    runtime: Arc<tokio::runtime::Runtime>,
+    trace_provider: SdkTracerProvider,
+    meter_provider: SdkMeterProvider,
+    log_provider: SdkLoggerProvider,
+    spans: InMemorySpanExporter,
+    sink: Arc<effect_tracing::FilterLogSink>,
+    env: Arc<FramedEnv>,
+    storage: EffectConstruction<FramedEnv, NativeError>,
+    run_frames: RunFrames,
+    scope_pool: effect::PreparedScopePool<NativeError>,
+    _sealed: effect::memory::Memory<'static>,
+}
+
+/// Prepare the regional scope pool and run frames for [`prepare_child_span_fixture`].
+fn prepare_child_span_scope_pool(
+    memory: &PreparedMemory<'static>,
+) -> Result<(RunFrames, effect::PreparedScopePool<NativeError>), MemoryError> {
+    let work = memory.frames(DATA, 128, Layout::from_size_align(8192, 64).map_err(|_| MemoryError::InvalidLayout)?)?;
+    let cleanup = memory.frames(DATA, 64, Layout::from_size_align(8192, 64).map_err(|_| MemoryError::InvalidLayout)?)?;
+    let run_frames = RunFrames::new(work, cleanup)?.with_cancellation(memory, DATA, 16, 16)?;
+    let cleanup_cfg = effect::PreparedCleanupConfig::new(
+        effect::PreparedCleanupPool::<NativeError>::prepare(memory, DATA, 16, 8)?,
+        memory.frames(
+            DATA,
+            16,
+            effect::PreparedCleanupPool::<NativeError>::frame_layout(),
+        )?,
+    );
+    let panics = PreparedPanicPool::prepare(
+        memory,
+        DATA,
+        PreparedPanicConfig {
+            slots: 16,
+            bytes_per_message: Bytes::new(128),
+            overflow: PanicMessageOverflow::Utf8Prefix,
+        },
+    )?;
+    let scope_callbacks = memory.frames(DATA, 32, Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?)?;
+    let scope_pool: effect::PreparedScopePool<NativeError> = effect::effect_scope! {
+        prepare_pool;
+        memory: memory,
+        metadata: DATA,
+        scopes: 8,
+        limits: effect::PreparedScopeLimits {
+            finalizers: 8,
+            segments: 2,
+        },
+        panic_diagnostics: panics,
+        callbacks: scope_callbacks,
+        cleanup: cleanup_cfg,
+    }?;
+    Ok((run_frames, scope_pool))
+}
+
+fn prepare_child_span_fixture(
+    directives: &str,
+) -> Result<ChildSpanFixture, Box<dyn std::error::Error>> {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?,
+    );
+    let spans = InMemorySpanExporter::default();
+    let logs = InMemoryLogExporter::default();
+    let trace_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let meter_provider = SdkMeterProvider::builder().build();
+    let log_provider = SdkLoggerProvider::builder()
+        .with_simple_exporter(logs)
+        .build();
+    let providers = BorrowedProviders::new(&trace_provider, &meter_provider, &log_provider)?;
+    let sink = Arc::new(effect_tracing::FilterLogSink::new(64, |key| {
+        key.eq_ignore_ascii_case("password")
+    }));
+    sink.set_directives_atomic(directives, false, true)?;
+
+    let metric_demand = minimal_metric_demand()?;
+    let memory = exact_data_with_controls_memory(
+        Bytes::new(2 * 1024 * 1024).checked_add(metric_demand.partition_bytes)?,
+        Bytes::new(512 * 1024),
+        64usize.max(metric_demand.alignment),
+    )?;
+    let controls = memory.frames(CTRL, 64, Layout::from_size_align(4096, 64)?)?;
+    let (run_frames, scope_pool) = prepare_child_span_scope_pool(&memory)?;
+    let bootstrap_tracing = TracingStorage::prepare(&controls, &memory, CTRL, nonzero(8)?)?;
+    let scope = InstrumentationScope::builder("child-span-fixture").build();
+    let dispatch = OtelBackend::dispatch_with_layer(
+        &providers,
+        scope.clone(),
+        LogRouting::EffectLogsOnly,
+        effect_otel::FilterSinkLayer::new(Arc::clone(&sink)),
+    )?;
+    let metrics = prepare_minimal_metrics(&memory, DATA, providers.try_clone()?, scope)?;
+    let backend = OtelBackend::new(OtelBackendConfig {
+        dispatch,
+        storage: &OtelBackendStorage {
+            tracing: &bootstrap_tracing,
+            controls: &controls,
+        },
+        diagnostics: Diagnostics::new(
+            DiagnosticCapacity::Bounded(nonzero(8)?),
+            DiagnosticOverflow::DiscardNewest,
+        ),
+        providers,
+        context: OtelContext::default(),
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        metrics,
+        span_level: tracing::Level::INFO,
+    })?
+    .with_filter_sink(Arc::clone(&sink));
+    let tracer = backend.tracer()?;
+    let storage: EffectConstruction<FramedEnv, NativeError> = effect! {
+        construction;
+        pool: &controls,
+        on_capacity: NativeError::Memory,
+    }?;
+    let sealed = memory.seal();
+    let env = Arc::new(FramedEnv {
+        clock: TokioClock::new(Arc::clone(&runtime)),
+        tracer,
+        otel: backend,
+    });
+    Ok(ChildSpanFixture {
+        runtime,
+        trace_provider,
+        meter_provider,
+        log_provider,
+        spans,
+        sink,
+        env,
+        storage,
+        run_frames,
+        scope_pool,
+        _sealed: sealed,
+    })
+}
+
+#[test]
+fn otel_log_with_in_fast_reject_and_structured_json() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_child_span_fixture("app::allowed=info")?;
+    let s1 = fixture.storage.try_clone()?;
+    let body = effect! {
+        bind;
+        storage: &fixture.storage,
+        program: otel! {
+            log_with;
+            storage: &fixture.storage,
+            level: LogLevel::Debug,
+            target: "app::denied",
+            event_name: "should.reject",
+            attributes: [KeyValue::new("k", 1_i64)],
+        },
+        body: move |()| otel! {
+            log_with;
+            storage: &s1,
+            level: LogLevel::Info,
+            target: "app::allowed",
+            event_name: "order.accepted",
+            attributes: [
+                KeyValue::new("order.id", 99_i64),
+                KeyValue::new("priority", true),
+                KeyValue::new("password", "hidden"),
+            ],
+        },
+    };
+    let root = Otel::instrument_in(
+        &fixture.storage,
+        otel! {
+            child_span;
+            storage: &fixture.storage,
+            name: "order.root",
+            target: "app::allowed",
+            kind: SpanKind::Server,
+            attributes: [KeyValue::new("svc", "orders")],
+            effect: body,
+        },
+    );
+    let exit = fixture.runtime.block_on(
+        root.run_with_frames(Arc::clone(&fixture.env), fixture.run_frames.try_clone()?),
+    );
+    assert!(matches!(exit, Exit::Success(())));
+    let recent = fixture.sink.read_recent_logs();
+    assert!(!recent.contains("should.reject"));
+    assert!(recent.contains("\"event\":\"order.accepted\""));
+    assert!(recent.contains("\"order.id\":99"));
+    assert!(recent.contains("\"priority\":true"));
+    assert!(!recent.contains("hidden"));
+
+    fixture.log_provider.shutdown()?;
+    fixture.trace_provider.shutdown()?;
+    fixture.meter_provider.shutdown()?;
+    Ok(())
+}
+
+fn assert_classified_exit_spans(finished: &[opentelemetry_sdk::trace::SpanData]) {
+    let find_span = |n: &str| finished.iter().find(|s| s.name == n);
+    assert!(matches!(
+        find_span("exit.ok").map(|s| &s.status),
+        Some(Status::Ok)
+    ));
+    assert!(find_span("exit.fail").is_some_and(|s| {
+        matches!(s.status, Status::Error { .. })
+            && s.attributes.iter().any(|kv| kv.key.as_str() == "error.type")
+    }));
+    assert!(find_span("exit.die").is_some_and(|s| {
+        matches!(s.status, Status::Error { .. })
+            && s.attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "exception.type")
+    }));
+    assert!(find_span("exit.interrupt").is_some_and(|s| {
+        s.attributes.iter().any(|kv| {
+            kv.key.as_str() == "cancelled" && kv.value == opentelemetry::Value::Bool(true)
+        })
+    }));
+    assert!(find_span("exit.finalization").is_some_and(|s| {
+        matches!(s.status, Status::Error { .. })
+            && s.attributes.iter().any(|kv| {
+                kv.key.as_str() == "cleanup.failures" && kv.value == opentelemetry::Value::I64(1)
+            })
+    }));
+}
+
+#[test]
+fn otel_child_span_in_exit_classification() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_child_span_fixture("app=info")?;
+    let execution = effect::effect_scope! {
+        prepare_execution;
+        scopes: &fixture.scope_pool,
+        frames: &fixture.run_frames,
+    }?;
+    let run_case = |name: &'static str,
+                    prog: effect::Effect<(), NativeError, FramedEnv>|
+     -> Result<Exit<(), NativeError>, MemoryError> {
+        let wrapped = Otel::instrument_in(
+            &fixture.storage,
+            otel! {
+                child_span;
+                storage: &fixture.storage,
+                name: name,
+                target: "app::worker",
+                kind: SpanKind::Internal,
+                attributes: [KeyValue::new("case", name)],
+                effect: prog,
+            },
+        );
+        Ok(fixture.runtime.block_on(
+            wrapped.run_with_frames(Arc::clone(&fixture.env), fixture.run_frames.try_clone()?),
+        ))
+    };
+
+    assert!(matches!(
+        run_case("exit.ok", effect_sync! { storage: &fixture.storage, body: || (), })?,
+        Exit::Success(())
+    ));
+    assert!(matches!(
+        run_case(
+            "exit.fail",
+            effect::effect_fail! { storage: &fixture.storage, error: NativeError::NoActiveSpan, },
+        )?,
+        Exit::Fail(NativeError::NoActiveSpan)
+    ));
+    assert!(matches!(
+        run_case(
+            "exit.die",
+            effect::effect_die! {
+                storage: &fixture.storage,
+                defect: effect::Defect::static_message("boom"),
+            },
+        )?,
+        Exit::Die(_)
+    ));
+    assert!(matches!(
+        run_case(
+            "exit.interrupt",
+            effect::effect_future! {
+                exit_with_context;
+                storage: &fixture.storage,
+                body: |_, _| std::future::ready(Exit::Interrupted),
+            },
+        )?,
+        Exit::Interrupted
+    ));
+
+    let fin_prog: effect::Effect<(), NativeError, FramedEnv> = effect::effect_scope! {
+        storage: &fixture.storage,
+        execution: &execution,
+        body: move |scope: effect::Scope<NativeError>| {
+            effect::effect_finalizer! {
+                release;
+                scope: scope,
+                release: || effect::effect_resource! {
+                    release_try_sync;
+                    body: || Err(NativeError::NoActiveSpan),
+                },
+            }
+        },
+    };
+    assert!(matches!(
+        run_case("exit.finalization", fin_prog)?,
+        Exit::FinalizationFailed(_)
+    ));
+
+    fixture.trace_provider.force_flush()?;
+    let finished = fixture.spans.get_finished_spans()?;
+    assert_classified_exit_spans(&finished);
+
+    fixture.log_provider.shutdown()?;
+    fixture.trace_provider.shutdown()?;
+    fixture.meter_provider.shutdown()?;
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn server_phase_span_and_request_metadata_helpers() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_child_span_fixture("app::http=info")?;
+    let phase = effect_otel::server::RequestPhase::Handler;
+    assert_eq!(phase.as_str(), "handler");
+    assert_eq!(phase.span_name(), "http.phase.handler");
+    assert_eq!(effect_otel::server::phase_attr::PHASE, "http.request.phase");
+    let prog = Otel::instrument_in(
+        &fixture.storage,
+        effect_otel::server::phase_span_in(
+            &fixture.storage,
+            phase,
+            "app::http",
+            [KeyValue::new(
+                effect_otel::server::phase_attr::HTTP_ROUTE,
+                "/orders/:id",
+            )],
+            effect_sync! { storage: &fixture.storage, body: || 200_u16, },
+        ),
+    );
+    let exit = fixture.runtime.block_on(
+        prog.run_with_frames(Arc::clone(&fixture.env), fixture.run_frames.try_clone()?),
+    );
+    assert!(matches!(exit, Exit::Success(200)));
+    fixture.trace_provider.force_flush()?;
+    let finished = fixture.spans.get_finished_spans()?;
+    assert!(finished.iter().any(|s| {
+        s.name == "http.phase.handler"
+            && s.attributes.iter().any(|kv| {
+                kv.key.as_str() == effect_otel::server::phase_attr::PHASE
+                    && kv.value == opentelemetry::Value::String("handler".into())
+            })
+            && s.attributes.iter().any(|kv| {
+                kv.key.as_str() == effect_otel::server::phase_attr::HTTP_ROUTE
+                    && kv.value == opentelemetry::Value::String("/orders/:id".into())
+            })
+    }));
+    fixture.log_provider.shutdown()?;
+    fixture.trace_provider.shutdown()?;
+    fixture.meter_provider.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn prepared_signals_backend_start_set_attr_and_end_span() -> Result<(), Box<dyn std::error::Error>> {
+    let spans = InMemorySpanExporter::default();
+    let logs = InMemoryLogExporter::default();
+    let trace_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let meter_provider = SdkMeterProvider::builder().build();
+    let log_provider = SdkLoggerProvider::builder()
+        .with_simple_exporter(logs)
+        .build();
+    let providers = BorrowedProviders::new(&trace_provider, &meter_provider, &log_provider)?;
+    let sink = Arc::new(effect_tracing::FilterLogSink::new(32, |key| {
+        key.eq_ignore_ascii_case("password")
+    }));
+    sink.set_directives_atomic("app::prepared=info", false, true)?;
+
+    let metric_demand = minimal_metric_demand()?;
+    let memory = exact_data_with_controls_memory(
+        Bytes::new(2 * 1024 * 1024).checked_add(metric_demand.partition_bytes)?,
+        Bytes::new(512 * 1024),
+        64usize.max(metric_demand.alignment),
+    )?;
+    let controls = memory.frames(CTRL, 64, OtelBackend::control_frame_layout())?;
+    let storage = TracingStorage::prepare(&controls, &memory, DATA, nonzero(8)?)?;
+    let scope = InstrumentationScope::builder("prepared-span-regression").build();
+    let dispatch = OtelBackend::dispatch_with_layer(
+        &providers,
+        scope.clone(),
+        LogRouting::EffectLogsOnly,
+        effect_otel::FilterSinkLayer::new(Arc::clone(&sink)),
+    )?;
+    let metrics = prepare_minimal_metrics(&memory, DATA, providers.try_clone()?, scope)?;
+    let signal_cap = PreparedOtelSignalCapacity {
+        tracing: PreparedTracingCapacity {
+            spans: nonzero(8)?,
+            name_bytes: Bytes::new(128),
+            annotations: 8,
+            annotation_bytes: Bytes::new(256),
+        },
+        records: nonzero(8)?,
+        record_bytes: Bytes::new(512),
+        event_name_bytes: Bytes::new(128),
+        attributes: 8,
+        links: 4,
+    };
+    let prepared_diag = PreparedDiagnostics::prepare(
+        &memory,
+        DATA,
+        PreparedDiagnosticCapacity {
+            entries: nonzero(8)?,
+            messages: nonzero(8)?,
+            bytes_per_message: Bytes::new(128),
+            snapshots: NonZeroUsize::MIN,
+        },
+        DiagnosticOverflow::DiscardNewest,
+    )?;
+    let backend = OtelBackend::new(OtelBackendConfig {
+        dispatch,
+        storage: &OtelBackendStorage {
+            tracing: &storage,
+            controls: &controls,
+        },
+        diagnostics: Diagnostics::new(
+            DiagnosticCapacity::Bounded(nonzero(8)?),
+            DiagnosticOverflow::DiscardNewest,
+        ),
+        providers,
+        context: OtelContext::default(),
+        redaction: Redaction::new(|a| Ok(a.clone()), |a| Ok(a.to_vec()), |m| Ok(Arc::from(m))),
+        metrics,
+        span_level: tracing::Level::INFO,
+    })?
+    .with_prepared_signals(
+        &memory,
+        DATA,
+        signal_cap,
+        PreparedOtelRedaction::from_functions(|_, _| Ok(()), |_, _| Ok(())),
+        prepared_diag,
+    )?
+    .with_filter_sink(sink);
+    let _sealed = memory.seal();
+
+    let (id, ctx) = backend.start_span("prepared.regression", &SpanKind::Server, None, tracing::Level::INFO)?;
+    assert!(ctx.span_context().is_valid());
+    backend.set_span_attribute(&id, &KeyValue::new("route", "/prepared"))?;
+    backend.end_span(id, effect::SpanOutcome::Succeeded)?;
+
+    trace_provider.force_flush()?;
+    let finished = spans.get_finished_spans()?;
+    assert!(finished.iter().any(|s| s.name == "prepared.regression"));
+
+    log_provider.shutdown()?;
+    trace_provider.shutdown()?;
+    meter_provider.shutdown()?;
     Ok(())
 }

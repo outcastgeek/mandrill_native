@@ -316,10 +316,10 @@ fn cancellation_skips_start_and_success_continuation() -> Result<(), Box<dyn std
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let token = Cancellation::try_new()?;
-    let requester = token.try_clone().expect("test clone");
+    let requester = Arc::new(token.try_clone()?);
     let witness = Arc::clone(&calls);
     let program: Effect<usize, ()> = effect! {
-        let requester = requester.try_clone().expect("test clone");
+        let requester = Arc::clone(&requester);
         let witness = Arc::clone(&witness);
         let value = effect_sync! { body: move || { let _ = requester.request(); 7 }, }?;
         let _ = witness.fetch_add(1, Ordering::SeqCst);

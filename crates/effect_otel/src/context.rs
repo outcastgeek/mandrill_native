@@ -16,6 +16,23 @@ use opentelemetry::trace::TraceContextExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+/// Private context carrier retaining the 64-bit parent span ID across native context handoffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AttachedParentSpanId(u64);
+
+/// Read the attached 64-bit parent span ID carried in a native OpenTelemetry context, if present.
+pub fn attached_parent_span_id(context: &opentelemetry::Context) -> Option<u64> {
+    context.get::<AttachedParentSpanId>().map(|id| id.0)
+}
+
+/// Attach an explicit 64-bit parent span ID (`0` for root spans) onto a native OpenTelemetry context.
+pub fn with_attached_parent_span_id(
+    context: &opentelemetry::Context,
+    parent_span_id: u64,
+) -> opentelemetry::Context {
+    context.with_value(AttachedParentSpanId(parent_span_id))
+}
+
 /// Detached distributed identity, flags, tracestate and baggage.
 ///
 /// This retains no live local span owner. Re-entry is explicit and does not
@@ -24,22 +41,32 @@ use std::sync::Arc;
 pub struct OtelContext {
     /// Native immutable context with its live span replaced by a nonrecording one.
     native: opentelemetry::Context,
+    /// Optional 64-bit parent span identifier (`0` when root or absent).
+    parent_span_id: u64,
 }
 
 impl OtelContext {
     /// Capture only propagation identity from a native context.
-    /// Baggage remains immutable; no ambient context is changed.
+    /// Baggage, W3C `tracestate`, and attached `parent_span_id` remain immutable;
+    /// no ambient context is changed.
     #[must_use]
     pub fn from_native(context: &opentelemetry::Context) -> Self {
-        let detached = if context.has_active_span() {
+        let parent_span_id = attached_parent_span_id(context).unwrap_or(0);
+        let mut detached = if context.has_active_span() {
             opentelemetry::Context::new()
                 .with_remote_span_context(context.span().span_context().clone())
         } else {
             opentelemetry::Context::new()
         };
+        if parent_span_id != 0 {
+            detached = detached.with_value(AttachedParentSpanId(parent_span_id));
+        }
         let baggage = context.baggage();
         if baggage.is_empty() {
-            return Self { native: detached };
+            return Self {
+                native: detached,
+                parent_span_id,
+            };
         }
         let baggage = baggage.iter().map(|(key, (value, metadata))| {
             opentelemetry::baggage::KeyValueMetadata::new(
@@ -50,6 +77,7 @@ impl OtelContext {
         });
         Self {
             native: detached.with_baggage(baggage),
+            parent_span_id,
         }
     }
 
@@ -70,6 +98,12 @@ impl OtelContext {
         self.native.span().span_context().clone()
     }
 
+    /// Return the 64-bit parent span identifier (`0` when root or absent).
+    #[must_use]
+    pub const fn parent_span_id(&self) -> u64 {
+        self.parent_span_id
+    }
+
     /// Construct a detached remote [`OtelContext`] directly from W3C 128-bit trace ID halves,
     /// 64-bit span ID, and 8-bit trace flags.
     #[must_use]
@@ -77,6 +111,19 @@ impl OtelContext {
         trace_id_hi: u64,
         trace_id_lo: u64,
         span_id: u64,
+        trace_flags: u8,
+    ) -> Self {
+        Self::from_trace_ids_with_parent(trace_id_hi, trace_id_lo, span_id, 0, trace_flags)
+    }
+
+    /// Construct a detached remote [`OtelContext`] directly from W3C 128-bit trace ID halves,
+    /// 64-bit span ID, 64-bit parent span ID (`0` when root or absent), and 8-bit trace flags.
+    #[must_use]
+    pub fn from_trace_ids_with_parent(
+        trace_id_hi: u64,
+        trace_id_lo: u64,
+        span_id: u64,
+        parent_span_id: u64,
         trace_flags: u8,
     ) -> Self {
         let trace_bytes = ((u128::from(trace_id_hi) << 64) | u128::from(trace_id_lo)).to_be_bytes();
@@ -87,8 +134,13 @@ impl OtelContext {
             true,
             opentelemetry::trace::TraceState::default(),
         );
+        let mut native = opentelemetry::Context::new().with_remote_span_context(sc);
+        if parent_span_id != 0 {
+            native = native.with_value(AttachedParentSpanId(parent_span_id));
+        }
         Self {
-            native: opentelemetry::Context::new().with_remote_span_context(sc),
+            native,
+            parent_span_id,
         }
     }
 
@@ -100,7 +152,19 @@ impl OtelContext {
         sc.is_valid().then(|| split_span_context(&sc))
     }
 
-    /// Scope an immutable baggage update, including optional native metadata.
+    /// Extract `(trace_id_hi, trace_id_lo, span_id, parent_span_id, trace_flags)` when this
+    /// context holds a valid OpenTelemetry `SpanContext`.
+    #[must_use]
+    pub fn trace_ids_with_parent(&self) -> Option<(u64, u64, u64, u64, u8)> {
+        let sc = self.span_context();
+        sc.is_valid().then(|| {
+            let (hi, lo, sid, flags) = split_span_context(&sc);
+            (hi, lo, sid, self.parent_span_id, flags)
+        })
+    }
+
+    /// Scope an immutable baggage update, including optional native metadata, while preserving
+    /// W3C `tracestate` and `parent_span_id`.
     /// The caller owns selection/redaction of entries before propagation.
     #[must_use]
     pub fn with_baggage(
@@ -120,6 +184,7 @@ impl OtelContext {
             });
         Self {
             native: self.native.with_baggage(existing.chain(entries)),
+            parent_span_id: self.parent_span_id,
         }
     }
 }
@@ -129,6 +194,7 @@ impl std::fmt::Debug for OtelContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OtelContext")
             .field("valid", &self.span_context().is_valid())
+            .field("has_parent_span_id", &(self.parent_span_id != 0))
             .field("baggage_entries", &self.native.baggage().len())
             .finish()
     }

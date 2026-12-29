@@ -7,15 +7,17 @@
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillRayonJobKind, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, REGION_RAYON, prepare_subregion_exact_bytes};
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
+use crate::runtime::{
+    MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, status_name, u64_to_i64_sat, usize_to_i64_sat,
+};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{FramePool, MemoryError, MemoryPolicy, PreparedMemory, RegionId};
 use effect::prepared_provider::{
     PreparedCancellation, PreparedDiagnosticLease, PreparedReceipt, ProviderBudget,
-    ProviderDiagnostic, ProviderDiagnosticSinkLease, ProviderNativeEnvelope, ProviderRefusal,
-    ProviderSettlement, ProviderStartupError, ProviderWorkingSet,
+    ProviderDiagnostic, ProviderDiagnosticSinkLease, ProviderDiagnosticSite, ProviderNativeEnvelope,
+    ProviderRefusal, ProviderSettlement, ProviderStartupError, ProviderWorkingSet,
 };
-use effect::{Cancellation, Effect, Exit, effect_future, effect_try_cpu, effect_try_future};
+use effect::{Cancellation, Effect, Exit, LogLevel, effect_future, effect_try_cpu, effect_try_future};
 use effect_rayon::RayonCpu;
 use effect_server::native::http::HeaderValue;
 use effect_server::partition_demand::frame_pool_demand;
@@ -24,11 +26,13 @@ use effect_server_web::native::zstd::zstd_safe::{
     CONTENTSIZE_ERROR, CONTENTSIZE_UNKNOWN, get_frame_content_size,
 };
 use effect_server_web::security::compute_strong_etag;
+use effect_tracing::SinkFieldValue;
 use std::alloc::Layout;
 use std::convert::Infallible;
 use std::io::Read as _;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const MIN_ZSTD_LEVEL: i32 = -7;
 const MAX_ZSTD_LEVEL: i32 = 22;
@@ -42,13 +46,55 @@ unsafe impl ProviderWorkingSet for PreparedWork {
     const CONTRACT: &'static str = "mandrill regional prepared cpu worker";
 }
 
-struct RegionalDiagSink;
+/// Per-runtime atomic diagnostic counters for `RayonCpu::prepare` side-channel leases
+/// (stored inside `MandrillRuntimeEnv`, zero process-global statics).
+pub struct RayonDiagnosticCounters {
+    notification: AtomicU64,
+    worker_retirement: AtomicU64,
+    execution_retirement: AtomicU64,
+}
 
-// SAFETY: Zero-sized no-op diagnostic sink lease with non-empty contract identity and zero external allocations.
+impl RayonDiagnosticCounters {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            notification: AtomicU64::new(0),
+            worker_retirement: AtomicU64::new(0),
+            execution_retirement: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.notification.load(Ordering::Acquire),
+            self.worker_retirement.load(Ordering::Acquire),
+            self.execution_retirement.load(Ordering::Acquire),
+        )
+    }
+
+    fn total(&self) -> u64 {
+        let (n, w, e) = self.snapshot();
+        n.saturating_add(w).saturating_add(e)
+    }
+}
+
+struct RegionalDiagSink(Arc<RayonDiagnosticCounters>);
+
+// SAFETY: Regional diagnostic sink lease carrying a per-runtime `Arc<RayonDiagnosticCounters>`
+// with non-empty contract identity and zero external allocations on `deliver`; increments
+// per-runtime atomic counters by diagnostic site without panicking or formatting.
 unsafe impl ProviderDiagnosticSinkLease for RegionalDiagSink {
     const CONTRACT: &'static str = "mandrill regional prepared cpu diagnostic sink";
 
-    fn deliver(self, _event: ProviderDiagnostic) {}
+    fn deliver(self, event: ProviderDiagnostic) {
+        let counter = match event.site {
+            ProviderDiagnosticSite::Notification => &self.0.notification,
+            ProviderDiagnosticSite::WorkerRetirement => &self.0.worker_retirement,
+            ProviderDiagnosticSite::ExecutionRetirement => &self.0.execution_retirement,
+        };
+        counter.fetch_add(1, Ordering::Release);
+        drop(event.payload);
+    }
 }
 
 const fn map_provider_refusal(err: ProviderRefusal) -> (MandrillStatus, &'static str) {
@@ -84,10 +130,14 @@ const fn map_startup_err(err: &ProviderStartupError) -> (MandrillStatus, &'stati
     }
 }
 
-fn reserve_diag_budget(pool: &FramePool<'static>) -> Result<ProviderBudget<PreparedWork>, MemoryError> {
+fn reserve_diag_budget(
+    pool: &FramePool<'static>,
+    counters: &Arc<RayonDiagnosticCounters>,
+) -> Result<ProviderBudget<PreparedWork>, MemoryError> {
     let mk = || -> Result<PreparedDiagnosticLease, MemoryError> {
         let res = pool.reserve::<RegionalDiagSink>()?;
-        PreparedDiagnosticLease::new(res, RegionalDiagSink).map_err(|_| MemoryError::NoSlot)
+        PreparedDiagnosticLease::new(res, RegionalDiagSink(Arc::clone(counters)))
+            .map_err(|_| MemoryError::NoSlot)
     };
     Ok(ProviderBudget {
         working_set: PreparedWork,
@@ -324,18 +374,49 @@ fn build_rayon_event(
             op_id,
             ..MandrillEvent::empty()
         },
-        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillEvent {
-            kind: MandrillEventKind::RayonCpuComplete as u32,
-            status: MandrillStatus::InternalDefect.as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
-        Err(mem) => MandrillEvent {
-            kind: MandrillEventKind::RayonCpuComplete as u32,
-            status: map_memory_status(mem).as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
+        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+            let active = env.rayon_cpu.as_ref().map_or(0, RayonCpu::active);
+            let workers = env.rayon_cpu.as_ref().map_or(0, RayonCpu::worker_count);
+            env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_rayon::pool",
+                "rayon.admission.rejected",
+                &[
+                    ("op_id", SinkFieldValue::U64(op_id)),
+                    ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                    ("workers", SinkFieldValue::I64(usize_to_i64_sat(workers))),
+                ],
+            );
+            MandrillEvent {
+                kind: MandrillEventKind::RayonCpuComplete as u32,
+                status: MandrillStatus::InternalDefect.as_i32(),
+                op_id,
+                ..MandrillEvent::empty()
+            }
+        }
+        Err(mem) => {
+            let st = map_memory_status(mem);
+            if st == MandrillStatus::NoSlot {
+                let active = env.rayon_cpu.as_ref().map_or(0, RayonCpu::active);
+                let workers = env.rayon_cpu.as_ref().map_or(0, RayonCpu::worker_count);
+                env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_rayon::pool",
+                    "rayon.admission.rejected",
+                    &[
+                        ("op_id", SinkFieldValue::U64(op_id)),
+                        ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                        ("workers", SinkFieldValue::I64(usize_to_i64_sat(workers))),
+                    ],
+                );
+            }
+            MandrillEvent {
+                kind: MandrillEventKind::RayonCpuComplete as u32,
+                status: st.as_i32(),
+                op_id,
+                ..MandrillEvent::empty()
+            }
+        }
     };
     event.trace_id_hi = trace_id_hi;
     event.trace_id_lo = trace_id_lo;
@@ -360,7 +441,7 @@ fn build_rayon_dispatch_effect(
             } else {
                 0
             };
-            let pushed = env.event_ring.push_async(event).await.is_ok();
+            let pushed = env.event_ring.push_async(&env, event).await.is_ok();
             if !pushed && pinned_id > 0 {
                 let _ = env.payloads.release(pinned_id);
             }
@@ -374,7 +455,7 @@ fn dispatch_rayon_effect(
     label: &'static str,
     cpu_eff: Effect<RayonOutput, MandrillStatus, OpEnv>,
 ) -> BridgeResult<()> {
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let op_cancel = rt.env.register_op_cancellation(op_id)?;
     let eff = build_rayon_dispatch_effect(
         Arc::clone(&rt.env),
@@ -407,8 +488,29 @@ pub fn submit_job(
     require_rayon_enabled(rt)?;
     let max_out = usize::try_from(rt.config.event_ring_bytes).unwrap_or(65_536);
     let owned: Arc<[u8]> = Arc::from(input);
+    let in_bytes = owned.len();
+    let env_obs = Arc::clone(&rt.env);
     let cpu_eff = effect_try_cpu! {
-        body: move |cancel| run_single_cpu_job(kind, &owned, max_out, &cancel),
+        body: move |cancel| {
+            let res = run_single_cpu_job(kind, &owned, max_out, &cancel);
+            if matches!(kind, MandrillRayonJobKind::ZstdDecompress)
+                && let Err(err) = res
+                && matches!(err, MandrillStatus::MemoryUnderbudget | MandrillStatus::ProtocolError)
+            {
+                env_obs.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_rayon::zstd",
+                    "rayon.zstd.cap_exceeded",
+                    &[
+                        ("op", SinkFieldValue::Str("zstd_decompress")),
+                        ("in_bytes", SinkFieldValue::I64(usize_to_i64_sat(in_bytes))),
+                        ("max_out_bytes", SinkFieldValue::I64(usize_to_i64_sat(max_out))),
+                        ("err", SinkFieldValue::Str(status_name(err))),
+                    ],
+                );
+            }
+            res
+        },
         on_error: core::convert::identity,
     };
     dispatch_rayon_effect(rt, op_id, "job", cpu_eff)
@@ -459,12 +561,35 @@ pub fn submit_zstd_decompress_ex(
     require_rayon_enabled(rt)?;
     let owned: Arc<[u8]> = Arc::from(input);
     let dict_owned: Arc<[u8]> = Arc::from(dict);
+    let in_bytes = owned.len();
+    let env_obs = Arc::clone(&rt.env);
     let cpu_eff = effect_try_cpu! {
         body: move |cancel| {
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
-            let out = zstd_decompress_bounded(&owned, max_output_bytes, &dict_owned)?;
+            let out = match zstd_decompress_bounded(&owned, max_output_bytes, &dict_owned) {
+                Ok(v) => v,
+                Err(err) => {
+                    if matches!(err, MandrillStatus::MemoryUnderbudget | MandrillStatus::ProtocolError) {
+                        env_obs.otel_emit_borrowed(
+                            LogLevel::Warn,
+                            "effect_rayon::zstd",
+                            "rayon.zstd.cap_exceeded",
+                            &[
+                                ("op", SinkFieldValue::Str("zstd_decompress_ex")),
+                                ("in_bytes", SinkFieldValue::I64(usize_to_i64_sat(in_bytes))),
+                                (
+                                    "max_out_bytes",
+                                    SinkFieldValue::I64(usize_to_i64_sat(max_output_bytes)),
+                                ),
+                                ("err", SinkFieldValue::Str(status_name(err))),
+                            ],
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
@@ -482,9 +607,13 @@ pub fn submit_hash_batch(
     items: Vec<Vec<u8>>,
 ) -> BridgeResult<()> {
     require_rayon_enabled(rt)?;
+    let item_count = items.len();
+    let in_bytes: usize = items.iter().fold(0_usize, |acc, v| acc.saturating_add(v.len()));
     let items = Arc::new(items);
+    let env_obs = Arc::clone(&rt.env);
     let cpu_eff = effect_try_cpu! {
         body: move |cancel| -> Result<RayonOutput, MandrillStatus> {
+            let started = Instant::now();
             let cap = items
                 .len()
                 .checked_mul(32)
@@ -502,6 +631,18 @@ pub fn submit_hash_batch(
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
+            let dur_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            env_obs.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect_rayon::batch",
+                "rayon.batch.completed",
+                &[
+                    ("op", SinkFieldValue::Str("hash_batch")),
+                    ("items", SinkFieldValue::I64(usize_to_i64_sat(item_count))),
+                    ("in_bytes", SinkFieldValue::I64(usize_to_i64_sat(in_bytes))),
+                    ("dur_ms", SinkFieldValue::I64(u64_to_i64_sat(dur_ms))),
+                ],
+            );
             Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
@@ -519,9 +660,13 @@ pub fn submit_compress_batch(
 ) -> BridgeResult<()> {
     validate_zstd_level(level)?;
     require_rayon_enabled(rt)?;
+    let item_count = items.len();
+    let in_bytes: usize = items.iter().fold(0_usize, |acc, v| acc.saturating_add(v.len()));
     let items = Arc::new(items);
+    let env_obs = Arc::clone(&rt.env);
     let cpu_eff = effect_try_cpu! {
         body: move |cancel| -> Result<RayonOutput, MandrillStatus> {
+            let started = Instant::now();
             let mut compressed = Vec::new();
             compressed
                 .try_reserve_exact(items.len())
@@ -549,6 +694,18 @@ pub fn submit_compress_batch(
                 out.extend_from_slice(&len_u32.to_le_bytes());
                 out.extend_from_slice(&item);
             }
+            let dur_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            env_obs.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect_rayon::batch",
+                "rayon.batch.completed",
+                &[
+                    ("op", SinkFieldValue::Str("compress_batch")),
+                    ("items", SinkFieldValue::I64(usize_to_i64_sat(item_count))),
+                    ("in_bytes", SinkFieldValue::I64(usize_to_i64_sat(in_bytes))),
+                    ("dur_ms", SinkFieldValue::I64(u64_to_i64_sat(dur_ms))),
+                ],
+            );
             Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
@@ -595,6 +752,39 @@ fn settle_prepared_receipt<J: Send + 'static>(
     res
 }
 
+fn report_rayon_provider_diagnostics(
+    env: &MandrillRuntimeEnv,
+    before: (u64, u64, u64),
+    after: (u64, u64, u64),
+) {
+    let sites = [
+        (LogLevel::Warn, "notification", after.0.saturating_sub(before.0)),
+        (
+            LogLevel::Error,
+            "worker_retirement",
+            after.1.saturating_sub(before.1),
+        ),
+        (
+            LogLevel::Error,
+            "execution_retirement",
+            after.2.saturating_sub(before.2),
+        ),
+    ];
+    for (level, site, count) in sites {
+        if count > 0 {
+            env.otel_emit_borrowed(
+                level,
+                "effect_rayon::pool",
+                "rayon.provider.diagnostic",
+                &[
+                    ("site", SinkFieldValue::Str(site)),
+                    ("count", SinkFieldValue::I64(u64_to_i64_sat(count))),
+                ],
+            );
+        }
+    }
+}
+
 /// Execute one regional fixed-worker job via `effect_rayon::RayonCpu::prepare`
 /// and cleanly stop/join/close its regional storage.
 pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult<u64> {
@@ -629,10 +819,15 @@ pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult
     .map_err(|err| map_startup_err(&err))?;
     let sealed = mem.seal();
     let submitter = provider.submitter().map_err(map_mem)?;
-    let accepted = submitter.reserve().map_err(map_provider_refusal)?;
+    let accepted = submitter.reserve().map_err(|err| {
+        observe_rayon_admission_rejected(&rt.env, 0, active(rt), worker_count(rt));
+        map_provider_refusal(err)
+    })?;
+    let counters = Arc::clone(&rt.env.rayon_diagnostics);
+    let counters_for_submit = Arc::clone(&counters);
     let receipt = accepted
         .submit(
-            || reserve_diag_budget(&diag),
+            || reserve_diag_budget(&diag, &counters_for_submit),
             |_, cancel| {
                 effect::prepared_provider::SynchronousJob::new(
                     Box::new(move |c: PreparedCancellation| {
@@ -642,7 +837,12 @@ pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult
                 )
             },
         )
-        .map_err(|_| (MandrillStatus::NoSlot, "RayonCpu::prepare submit refused"))?;
+        .map_err(|_| {
+            observe_rayon_admission_rejected(&rt.env, 0, active(rt), worker_count(rt));
+            (MandrillStatus::NoSlot, "RayonCpu::prepare submit refused")
+        })?;
+    let before = counters.snapshot();
+    let before_diag = counters.total();
     let timeout = Duration::from_millis(u64::from(rt.env.policy.teardown_drain_timeout_ms));
     let result = settle_prepared_receipt(rt, receipt, timeout);
     drop(submitter);
@@ -652,5 +852,30 @@ pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult
     drop(provider);
     sealed.close();
     drop(sealed);
+    report_rayon_provider_diagnostics(&rt.env, before, counters.snapshot());
+    if counters.total() > before_diag && result.is_ok() {
+        return Err((
+            MandrillStatus::InternalDefect,
+            "RayonCpu::prepare side-channel provider diagnostic recorded",
+        ));
+    }
     result
+}
+
+fn observe_rayon_admission_rejected(
+    env: &MandrillRuntimeEnv,
+    op_id: u64,
+    active_jobs: usize,
+    workers: usize,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_rayon::pool",
+        "rayon.admission.rejected",
+        &[
+            ("op_id", SinkFieldValue::U64(op_id)),
+            ("active", SinkFieldValue::I64(usize_to_i64_sat(active_jobs))),
+            ("workers", SinkFieldValue::I64(usize_to_i64_sat(workers))),
+        ],
+    );
 }

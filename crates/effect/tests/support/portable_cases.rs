@@ -96,7 +96,15 @@ pub async fn portable_cases(backing: &'static fx::memory::RegionAllocator<'stati
         offset: 3,
         ..Environment::try_default()?
     });
-    let (driver, observer) = memory.owned_cancellable(&resource_program, env);
+    let (driver, observer) = resource_program.try_owned_run_cancellable_with_frames(
+        env,
+        memory.frames.try_clone()?,
+        |error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "scope fixture exhausted owned-run storage: {error:?}"
+            )))
+        },
+    )?;
     driver.await;
     assert_eq!(observer.await, Exit::Success(5));
     assert_eq!(releases.load(Ordering::SeqCst), 1);

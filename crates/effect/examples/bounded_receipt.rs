@@ -69,14 +69,52 @@ fn receipt(
     }
 }
 
+fn prepare_receipt_scopes(
+    prepared: &effect::memory::PreparedMemory<'static>,
+    metadata: RegionId,
+    payload: RegionId,
+    scope_limits: PreparedScopeLimits,
+    callback_count: usize,
+    callback_layout: std::alloc::Layout,
+) -> Result<effect::PreparedScopePool<ReceiptError>, MemoryError> {
+    let scope_count = 1_usize;
+    // Two scope-close buffers and one resource-refusal buffer per scope.
+    // This example selects four retained secondary failures per buffer.
+    let cleanup_count = scope_count
+        .checked_mul(3)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let cleanup_pool =
+        effect::PreparedCleanupPool::<ReceiptError>::prepare(prepared, payload, cleanup_count, 4)?;
+    let cleanup_frames = prepared.frames(
+        payload,
+        cleanup_count,
+        effect::PreparedCleanupPool::<ReceiptError>::frame_layout(),
+    )?;
+    effect_scope! {
+        prepare_pool; memory: prepared, metadata: metadata, scopes: scope_count,
+        limits: scope_limits,
+        callbacks: prepared.frames(payload, callback_count, callback_layout)?,
+        cleanup: effect::PreparedCleanupConfig::new(cleanup_pool, cleanup_frames),
+    }
+}
+
+fn finish_receipt_run(exit: Exit<(), ReceiptError>) -> Result<(), Box<dyn std::error::Error>> {
+    match exit {
+        Exit::Success(()) => Ok(()),
+        Exit::Fail(error) => Err(error.into()),
+        Exit::Die(error) => Err(std::io::Error::other(format!("{error:?}")).into()),
+        Exit::Interrupted => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
+        Exit::FinalizationFailed(_) => Err(std::io::Error::other("receipt cleanup failed").into()),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backing = program_memory::initialize(64 * 1024 * 1024)?;
     let scope_limits = PreparedScopeLimits {
         finalizers: 4,
         segments: 1,
     };
-    let scope_count = 1_usize;
-    let scope_demand = scope_limits.pool_demand::<ReceiptError>(scope_count)?;
+    let scope_demand = scope_limits.pool_demand::<ReceiptError>(1)?;
     let configuration = memory! {
         total: 192 KiB, mode: prepared, metadata: metadata,
         partition metadata: 32 KiB, partition receipts: 128 KiB,
@@ -116,24 +154,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .checked_mul(2)
             .ok_or(MemoryError::ArithmeticOverflow)?,
     );
-    // Two scope-close buffers and one resource-refusal buffer per scope.
-    // This example selects four retained secondary failures per buffer.
-    let cleanup_count = scope_count
-        .checked_mul(3)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let cleanup_pool =
-        effect::PreparedCleanupPool::<ReceiptError>::prepare(&prepared, payload, cleanup_count, 4)?;
-    let cleanup_frames = prepared.frames(
+    let scope_pool = prepare_receipt_scopes(
+        &prepared,
+        metadata,
         payload,
-        cleanup_count,
-        effect::PreparedCleanupPool::<ReceiptError>::frame_layout(),
+        scope_limits,
+        callback_count,
+        resource_demand.callback_layout,
     )?;
-    let scope_pool = effect_scope! {
-        prepare_pool; memory: prepared, metadata: metadata, scopes: scope_count,
-        limits: scope_limits,
-        callbacks: prepared.frames(payload, callback_count, resource_demand.callback_layout)?,
-        cleanup: effect::PreparedCleanupConfig::new(cleanup_pool, cleanup_frames),
-    }?;
     let binding = effect_resource! { prepare_future; plan: resource_plan, memory: prepared, metadata: metadata, resources: receipts.capacity(), }?;
     let admission = Admission::prepare(
         &prepared,
@@ -163,16 +191,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         },
     };
-    match futures_executor::block_on(effect! {
+    finish_receipt_run(futures_executor::block_on(effect! {
         run_with_frames;
         program: application,
         environment: environment,
         frames: run_frames,
-    }) {
-        Exit::Success(()) => Ok(()),
-        Exit::Fail(error) => Err(error.into()),
-        Exit::Die(error) => Err(std::io::Error::other(format!("{error:?}")).into()),
-        Exit::Interrupted => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
-        Exit::FinalizationFailed(_) => Err(std::io::Error::other("receipt cleanup failed").into()),
-    }
+    }))
 }

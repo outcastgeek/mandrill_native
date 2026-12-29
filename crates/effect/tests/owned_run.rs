@@ -16,39 +16,39 @@ mod owned_run_frames;
 mod drive;
 
 /// Requires the observed future to implement `Send` at compile time.
-fn send_future<F: Future + Send>(_: &F) {}
+const fn send_future<F: Future + Send>(_: &F) {}
 
 #[test]
 /// Verify owned-run observation accepts payloads requiring neither `Clone` nor `Sync`.
-fn observation_does_not_require_clone_or_sync_payloads() {
+fn observation_does_not_require_clone_or_sync_payloads() -> Result<(), Box<dyn std::error::Error>> {
     let program: Effect<Cell<usize>, Cell<usize>> = effect_sync! { body: || Cell::new(42), };
     let (driver, observer) = program
         .try_owned_run_with_frames(
             Arc::new(()),
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     send_future(&driver);
     send_future(&observer);
     let ((), outcome) = block_on(join(driver, observer));
     assert!(matches!(outcome, Exit::Success(value) if value.get() == 42));
+    Ok(())
 }
 
 #[test]
 /// Verify completion remains observable when it precedes observer registration.
-fn completion_before_observer_registration_is_retained() {
+fn completion_before_observer_registration_is_retained() -> Result<(), Box<dyn std::error::Error>> {
     let program: Effect<usize, ()> =
         effect_sync! { body: { let __dsl_value = 42; move || __dsl_value }, };
     let (driver, observer) = program
         .try_owned_run_with_frames(
             Arc::new(()),
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     block_on(driver);
     assert_eq!(block_on(observer), Exit::Success(42));
+    Ok(())
 }
 
 #[test]
@@ -66,10 +66,9 @@ fn losing_observer_does_not_drop_execution_or_its_cleanup() -> Result<(), Box<dy
     let (mut driver, observer) = program
         .try_owned_run_cancellable_with_frames(
             Arc::clone(&cancellation),
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     drive::suspended(std::pin::Pin::new(&mut driver));
     drop(observer);
     assert!(cancellation.request());
@@ -80,18 +79,18 @@ fn losing_observer_does_not_drop_execution_or_its_cleanup() -> Result<(), Box<dy
 
 #[test]
 /// Verify execution-owner loss produces a failure outcome.
-fn losing_owner_is_reported_as_failure_instead_of_success() {
+fn losing_owner_is_reported_as_failure_instead_of_success() -> Result<(), Box<dyn std::error::Error>> {
     let program: Effect<(), ()> = effect_future! { body: |_| std::future::pending(), };
     let (driver, observer) = program
         .try_owned_run_with_frames(
             Arc::new(()),
-            owned_run_frames::frames(),
+            owned_run_frames::frames()?,
             owned_run_frames::unexpected_capacity,
-        )
-        .expect("owned-run handles");
+        )?;
     drop(driver);
     assert_eq!(
         block_on(observer),
         Exit::Die(Defect::from(LibraryDefect::RunDriverDropped))
     );
+    Ok(())
 }

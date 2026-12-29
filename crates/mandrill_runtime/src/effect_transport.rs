@@ -14,7 +14,10 @@ use crate::http_helpers::{format_headers_text, pack_headers_binary};
 use crate::memory::{
     BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
 };
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
+use crate::runtime::{
+    MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, OtelOpEnv, race_futures, status_name,
+    u64_to_i64_sat,
+};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::http::{
     FetchFailure, HasHttpTransport, HttpBody, HttpBodyMemory, HttpBodyMemoryCapacity,
@@ -37,19 +40,20 @@ use effect::websocket::{
 };
 use effect::{
     AsyncQueue, Cancellation, Defect, DefectKind, Deferred, Effect, EffectEnvironment, Exit,
-    LibraryDefect, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
+    LibraryDefect, LogLevel, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
     PreparedPanicConfig, PreparedPanicPool, PreparedProviderAdmission, PreparedScopeLimits,
     PreparedUtf8DiagnosticPool, QueueCapacity, QueueError, QueueShutdown, ResourceValue, effect,
     effect_drop_guard, effect_future, effect_socket, effect_try_future, effect_try_sync,
 };
 use effect_otel::native::TraceContextPropagator;
-use effect_otel::{OtelContext, PropagatingTransport, Propagation};
+use effect_otel::{KeyValue, OtelContext, PropagatingTransport, Propagation, SpanKind, otel};
 use effect_server::native::http::Uri;
 use effect_server::partition_demand::{
     PartitionDemand, frame_pool_demand, layout_envelope, prepared_cancellation_pool_demand,
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
 };
 use effect_tokio::TokioClock;
+use effect_tracing::SinkFieldValue;
 use std::alloc::Layout;
 use std::convert::Infallible;
 use std::future::Future;
@@ -290,13 +294,71 @@ fn take_ready_deferred<A: Send + 'static>(
         frames: frames,
     };
     let mut pinned = core::pin::pin!(fut);
-    match poll_while_woken(pinned.as_mut()) {
+    match poll_trampoline_noop(pinned.as_mut(), 16) {
         Poll::Ready(Exit::Success(val)) => Some(val),
         Poll::Ready(
             Exit::Fail(()) | Exit::Interrupted | Exit::Die(_) | Exit::FinalizationFailed(_),
         )
         | Poll::Pending => None,
     }
+}
+
+fn extract_safe_url_labels(url: &str) -> (String, String) {
+    Uri::from_str(url).map_or_else(
+        |_| (String::from("http"), String::from("unknown")),
+        |uri| {
+            let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
+            let host = uri
+                .authority()
+                .map_or("unknown", effect_server::native::http::uri::Authority::host)
+                .to_owned();
+            (scheme, host)
+        },
+    )
+}
+
+fn observe_http_client_failure(
+    env: &MandrillRuntimeEnv,
+    op_id: u64,
+    method: &str,
+    timeout_ms: u32,
+    status: MandrillStatus,
+) {
+    let event = if status == MandrillStatus::Timeout {
+        "http.client.timeout"
+    } else {
+        "http.client.failed"
+    };
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect::http",
+        event,
+        &[
+            ("op_id", SinkFieldValue::U64(op_id)),
+            ("method", SinkFieldValue::Str(method)),
+            ("status", SinkFieldValue::Str(status_name(status))),
+            ("timeout_ms", SinkFieldValue::I64(i64::from(timeout_ms))),
+        ],
+    );
+}
+
+fn observe_ws_client_closed(
+    env: &MandrillRuntimeEnv,
+    conn_id: u64,
+    close_code: u16,
+    normal: bool,
+) {
+    let level = if normal { LogLevel::Debug } else { LogLevel::Warn };
+    env.otel_emit_borrowed(
+        level,
+        "effect::websocket",
+        "ws.client.closed",
+        &[
+            ("conn_id", SinkFieldValue::I64(u64_to_i64_sat(conn_id))),
+            ("close_code", SinkFieldValue::I64(i64::from(close_code))),
+            ("normal", SinkFieldValue::Bool(normal)),
+        ],
+    );
 }
 
 fn parse_http_url(url: &str) -> BridgeResult<Option<(String, String)>> {
@@ -1339,6 +1401,8 @@ impl EffectTransportState {
             ));
         }
         let loopback_target = parse_http_url(spec.url)?;
+        let (url_scheme, server_address) = extract_safe_url_labels(spec.url);
+        let method_owned = spec.method.to_ascii_uppercase();
         let op_cancel = rt.env.register_op_cancellation(op_id)?;
         let driver_cancel = match op_cancel.try_clone() {
             Ok(c) => c,
@@ -1362,25 +1426,29 @@ impl EffectTransportState {
                 return Err(err);
             }
         };
-        let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let mut fut = Box::pin(effect! {
             run_cancellable_with_frames;
             program: bundle.program,
             environment: bundle.transport_env,
             frames: bundle.frames,
         });
-        if let Poll::Ready(exit) = poll_once_with_otel(fut.as_mut(), trace_hi, trace_lo, span_id) {
+        if let Poll::Ready(exit) = poll_http_start_with_otel(
+            fut.as_mut(),
+            &self.pending_http,
+            op_id,
+            (trace_hi, trace_lo, span_id),
+        ) {
             drop(fut);
             let _ = self.pending_http.remove(&op_id);
             bundle.memory.close();
             drop(bundle.memory);
             rt.env.unregister_op_cancellation(op_id);
-            let ev = self.finalize_http_exit(
-                op_id,
-                trace_hi,
-                trace_lo,
-                map_fetch_exit(&rt.env, exit, &bundle.captured_meta, &bundle.binary_body),
-            );
+            let mapped = map_fetch_exit(&rt.env, exit, &bundle.captured_meta, &bundle.binary_body);
+            if let Err(st) = mapped {
+                observe_http_client_failure(&rt.env, op_id, &method_owned, spec.timeout_ms, st);
+            }
+            let ev = self.finalize_http_exit(op_id, trace_hi, trace_lo, mapped);
             return rt.spawn_tracked_effect(
                 op_id,
                 "http_client",
@@ -1393,6 +1461,9 @@ impl EffectTransportState {
             rt,
             PendingHttpLaunch {
                 op_id,
+                method: method_owned,
+                url_scheme,
+                server_address,
                 timeout_ms: spec.timeout_ms,
                 trace_hi,
                 trace_lo,
@@ -1413,6 +1484,9 @@ impl EffectTransportState {
     ) -> BridgeResult<()> {
         let PendingHttpLaunch {
             op_id,
+            method,
+            url_scheme,
+            server_address,
             timeout_ms,
             trace_hi,
             trace_lo,
@@ -1455,6 +1529,9 @@ impl EffectTransportState {
             driver_cancel,
             next_id: self.alloc_id(),
             op_id,
+            method,
+            url_scheme,
+            server_address,
             timeout_ms,
             trace_hi,
             trace_lo,
@@ -1494,21 +1571,12 @@ impl EffectTransportState {
         if raw_timeout_ms == 0 {
             return Err(MandrillStatus::InvalidArg);
         }
-        let timeout_ms =
-            u32::try_from(raw_timeout_ms).map_err(|_| MandrillStatus::InvalidArg)?;
+        let timeout_ms = u32::try_from(raw_timeout_ms).map_err(|_| MandrillStatus::InvalidArg)?;
         let op_id = OTLP_OP_ID_BASE | self.next_otlp_op_id.fetch_add(1, Ordering::Relaxed);
-        let op_cancel = self
-            .env
-            .register_op_cancellation(op_id)
-            .map_err(|(st, _)| st)?;
-        let headers = [("content-type", "application/json")];
+        let op_cancel = self.env.register_op_cancellation(op_id).map_err(|(st, _)| st)?;
         let spec = HttpClientRequestSpec {
-            method: "POST",
-            url,
-            headers: &headers,
-            body: payload,
-            timeout_ms,
-            max_response_bytes: OTLP_MAX_RESPONSE_BYTES,
+            method: "POST", url, headers: &[("content-type", "application/json")],
+            body: payload, timeout_ms, max_response_bytes: OTLP_MAX_RESPONSE_BYTES,
         };
         let bundle = match prepare_http_bundle(
             otel_alloc,
@@ -1525,14 +1593,19 @@ impl EffectTransportState {
                 return Err(st);
             }
         };
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let mut fut = Box::pin(effect! {
             run_cancellable_with_frames;
             program: bundle.program,
             environment: bundle.transport_env,
             frames: bundle.frames,
         });
-        if let Poll::Ready(exit) = poll_once_with_otel(fut.as_mut(), trace_hi, trace_lo, span_id) {
+        if let Poll::Ready(exit) = poll_http_start_with_otel(
+            fut.as_mut(),
+            &self.pending_http,
+            op_id,
+            (trace_hi, trace_lo, span_id),
+        ) {
             drop(fut);
             let _ = self.pending_http.remove(&op_id);
             bundle.memory.close();
@@ -1599,23 +1672,22 @@ impl EffectTransportState {
             env_c.event_ring.end_inflight(id);
             env_c.unregister_op_cancellation(id);
         };
+        let _cleanup = effect_drop_guard! {
+            value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
+            cleanup: cleanup_fn,
+        };
         let sleep = match self.env.prepared_clock.reserve_sleep(timeout) {
             Ok(s) => s,
             Err(err) => {
                 drop(fut);
-                cleanup_fn((env, pending, op_id, memory));
                 return Err(map_clock_err(&err));
             }
         };
         let program: Effect<u16, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
             once;
             body: move |cancel: Cancellation| async move {
-                let _cleanup = effect_drop_guard! {
-                    value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
-                    cleanup: cleanup_fn,
-                };
                 let outcome = async {
-                    if let Err(st) = env.event_ring.push_async(ev).await {
+                    if let Err(st) = env.event_ring.push_async(&env, ev).await {
                         drop(fut);
                         return Err(st);
                     }
@@ -1932,6 +2004,10 @@ impl EffectTransportState {
         let (conn, ws_frames) = self.clone_ws_connection(conn_id)?;
         let exit = drive_ws_recv(&rt.env, &conn, ws_frames, timeout_ms)?;
         let outcome = map_ws_recv_exit(exit)?;
+        if let WsRecvOutcome::Closed { status, .. } = &outcome {
+            let code = status.unwrap_or(1005);
+            observe_ws_client_closed(&rt.env, conn_id, code, code == 1000);
+        }
         if ws_outcome_len(&outcome) > out_cap {
             let _ = self.ws_clients.get_mut_with(&conn_id, |c| {
                 c.pending_recv = Some(clone_ws_outcome(&outcome));
@@ -1990,11 +2066,24 @@ impl EffectTransportState {
         let eff: Effect<(), WebSocketError, MandrillRuntimeEnv> = conn.close();
         let exit = rt.env.block_on_with_frames(&eff, ws_frames);
         match exit {
-            Exit::Success(()) => Ok(()),
-            Exit::Fail(err) => Err(map_ws_error(&err)),
-            Exit::Interrupted => Err((MandrillStatus::Cancelled, "ws_client_close interrupted")),
-            Exit::Die(d) => Err((map_defect_status(&d), "ws_client_close defect")),
+            Exit::Success(()) => {
+                observe_ws_client_closed(&rt.env, conn_id, code, code == 1000);
+                Ok(())
+            }
+            Exit::Fail(err) => {
+                observe_ws_client_closed(&rt.env, conn_id, code, false);
+                Err(map_ws_error(&err))
+            }
+            Exit::Interrupted => {
+                observe_ws_client_closed(&rt.env, conn_id, code, false);
+                Err((MandrillStatus::Cancelled, "ws_client_close interrupted"))
+            }
+            Exit::Die(d) => {
+                observe_ws_client_closed(&rt.env, conn_id, code, false);
+                Err((map_defect_status(&d), "ws_client_close defect"))
+            }
             Exit::FinalizationFailed(_) => {
+                observe_ws_client_closed(&rt.env, conn_id, code, false);
                 Err((MandrillStatus::InternalDefect, "ws_client_close finalization failed"))
             }
         }
@@ -2059,6 +2148,7 @@ impl EffectTransportState {
             .remove(&conn_id)
             .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
         client.teardown();
+        observe_ws_client_closed(&rt.env, conn_id, 1000, true);
         emit_ws_client_event(&rt.env, 0, conn_id, 0);
         Ok(())
     }
@@ -2086,6 +2176,9 @@ impl EffectTransportState {
 
 struct PendingHttpLaunch {
     op_id: u64,
+    method: String,
+    url_scheme: String,
+    server_address: String,
     timeout_ms: u32,
     trace_hi: u64,
     trace_lo: u64,
@@ -2115,6 +2208,9 @@ struct HttpAwaitContext {
     driver_cancel: Cancellation,
     next_id: u64,
     op_id: u64,
+    method: String,
+    url_scheme: String,
+    server_address: String,
     timeout_ms: u32,
     trace_hi: u64,
     trace_lo: u64,
@@ -2123,28 +2219,35 @@ struct HttpAwaitContext {
     memory: Memory<'static>,
 }
 
-struct FlagWaker(AtomicBool);
-
-impl std::task::Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+fn poll_trampoline_noop<F: Future>(mut fut: Pin<&mut F>, max_steps: u16) -> Poll<F::Output> {
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..max_steps {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Poll::Ready(out);
+        }
     }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
+    Poll::Pending
 }
 
-fn poll_while_woken<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
-    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&flag));
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..256 {
-        flag.0.store(false, Ordering::Release);
+fn poll_http_start_with_otel<F: Future>(
+    mut fut: Pin<&mut F>,
+    pending: &RegionalHandleTable<PendingHttpOp>,
+    op_id: u64,
+    trace: (u64, u64, u64),
+) -> Poll<F::Output> {
+    let (trace_hi, trace_lo, span_id) = trace;
+    let _otel_guard = (trace_hi != 0 || trace_lo != 0).then(|| {
+        OtelContext::from_trace_ids(trace_hi, trace_lo, span_id, 0x01)
+            .native()
+            .clone()
+            .attach()
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..128_u16 {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(out) => return Poll::Ready(out),
             Poll::Pending => {
-                if !flag.0.load(Ordering::Acquire) {
+                if pending.contains_key(&op_id) {
                     return Poll::Pending;
                 }
             }
@@ -2153,23 +2256,8 @@ fn poll_while_woken<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
     Poll::Pending
 }
 
-fn poll_once_with_otel<F: Future>(
-    fut: Pin<&mut F>,
-    trace_hi: u64,
-    trace_lo: u64,
-    span_id: u64,
-) -> Poll<F::Output> {
-    let _otel_guard = (trace_hi != 0 || trace_lo != 0).then(|| {
-        OtelContext::from_trace_ids(trace_hi, trace_lo, span_id, 0x01)
-            .native()
-            .clone()
-            .attach()
-    });
-    poll_while_woken(fut)
-}
-
 fn emit_ws_client_event(env: &Arc<MandrillRuntimeEnv>, op_id: u64, conn_id: u64, aux_id: u64) {
-    let (trace_hi, trace_lo, _) = env.current_trace_ids();
+    let (trace_hi, trace_lo, _) = crate::otel::call_trace_triplet();
     let ev = MandrillEvent {
         kind: MandrillEventKind::WsClientEvent as u32,
         status: MandrillStatus::Ok.as_i32(),
@@ -2211,7 +2299,7 @@ fn drive_ws_recv(
     };
     let res = if timeout_ms == 0 {
         let mut pinned = core::pin::pin!(recv_fut);
-        match poll_while_woken(pinned.as_mut()) {
+        match poll_trampoline_noop(pinned.as_mut(), 32) {
             Poll::Ready(out) => Ok(out),
             Poll::Pending => {
                 let _ = recv_cancel_stop.request();
@@ -2379,8 +2467,101 @@ async fn await_http_body_outcome(
     }
 }
 
+type BoxedHttpFetchFuture =
+    Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>;
+
+struct SpannedHttpArgs {
+    env: Arc<MandrillRuntimeEnv>,
+    pending: Arc<RegionalHandleTable<PendingHttpOp>>,
+    driver_cancel: Cancellation,
+    op_id: u64,
+    method: String,
+    url_scheme: String,
+    server_address: String,
+    timeout_ms: u32,
+    captured_meta: CapturedHttpMeta,
+    binary_body: Deferred<Vec<u8>, ()>,
+}
+
+async fn await_http_with_client_span(
+    fut: BoxedHttpFetchFuture,
+    args: SpannedHttpArgs,
+) -> Result<CompletedHttpResponse, MandrillStatus> {
+    let SpannedHttpArgs {
+        env,
+        pending,
+        driver_cancel,
+        op_id,
+        method,
+        url_scheme,
+        server_address,
+        timeout_ms,
+        captured_meta,
+        binary_body,
+    } = args;
+    if env.current_otel_backend().is_some()
+        && let Ok(storage) = effect! {
+            construction;
+            pool: &env.otel_frames,
+            on_capacity: map_memory_status,
+        }
+        && let Ok(dc) = driver_cancel.try_clone()
+    {
+        let env_span = Arc::clone(&env);
+        let inner: Effect<CompletedHttpResponse, MandrillStatus, OtelOpEnv> = effect_try_future! {
+            once;
+            storage: &storage,
+            body: move |_c: Cancellation| async move {
+                await_http_body_outcome(
+                    fut,
+                    &env_span,
+                    &pending,
+                    dc,
+                    op_id,
+                    timeout_ms,
+                    (&captured_meta, &binary_body),
+                )
+                .await
+            },
+            on_error: core::convert::identity,
+        };
+        let span_attrs: Arc<[KeyValue]> = Arc::from([
+            KeyValue::new("http.request.method", method),
+            KeyValue::new("url.scheme", url_scheme),
+            KeyValue::new("server.address", server_address),
+        ]);
+        let spanned = otel! {
+            child_span;
+            storage: &storage,
+            name: "http.client.request",
+            target: "effect::http",
+            kind: SpanKind::Client,
+            attributes: span_attrs,
+            effect: inner,
+        };
+        return match env.run_otel_framed(spanned).await {
+            Ok(Exit::Success(resp)) => Ok(resp),
+            Ok(Exit::Fail(st)) => Err(st),
+            Ok(Exit::Interrupted) => Err(MandrillStatus::Cancelled),
+            Ok(Exit::Die(d)) => Err(map_defect_status(&d)),
+            Ok(Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
+            Err(mem) => Err(map_memory_status(mem)),
+        };
+    }
+    await_http_body_outcome(
+        fut,
+        &env,
+        &pending,
+        driver_cancel,
+        op_id,
+        timeout_ms,
+        (&captured_meta, &binary_body),
+    )
+    .await
+}
+
 fn drive_http_effect(
-    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
+    fut: BoxedHttpFetchFuture,
     ctx: HttpAwaitContext,
 ) -> Effect<(), (), MandrillRuntimeEnv> {
     type HttpMemCleanup = (
@@ -2408,6 +2589,9 @@ fn drive_http_effect(
                 driver_cancel,
                 next_id,
                 op_id,
+                method,
+                url_scheme,
+                server_address,
                 timeout_ms,
                 trace_hi,
                 trace_lo,
@@ -2420,17 +2604,26 @@ fn drive_http_effect(
                     value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
                     cleanup: cleanup_fn,
                 };
-                await_http_body_outcome(
+                await_http_with_client_span(
                     fut,
-                    &env,
-                    &pending,
-                    driver_cancel,
-                    op_id,
-                    timeout_ms,
-                    (&captured_meta, &binary_body),
+                    SpannedHttpArgs {
+                        env: Arc::clone(&env),
+                        pending: Arc::clone(&pending),
+                        driver_cancel,
+                        op_id,
+                        method: method.clone(),
+                        url_scheme,
+                        server_address,
+                        timeout_ms,
+                        captured_meta,
+                        binary_body,
+                    },
                 )
                 .await
             };
+            if let Err(st) = &result {
+                observe_http_client_failure(&env, op_id, &method, timeout_ms, *st);
+            }
             let ev = store_completed_http_event(
                 &completed,
                 &table_alloc,
@@ -2772,7 +2965,7 @@ fn launch_ws_owner_task(
     let finish_fn: fn(DoneDrop) = |(env, d)| {
         let _ = env.complete_deferred_now(&d, Exit::Success(()));
     };
-    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(&rt.env),
         crate::event_ring::InFlightMeta {

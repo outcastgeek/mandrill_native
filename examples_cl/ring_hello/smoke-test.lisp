@@ -16,6 +16,40 @@
 
 (in-package #:ring-hello-smoke)
 
+(defun %recent-spans (srv)
+  (effect-ring:test-run-effect
+   srv
+   (coalton:coalton
+    (coalton:the (effect:Effect effect-ring:RingEnv effect:RuntimeError coalton:String)
+                 (effect-otel:otel-recent-spans)))))
+
+(defun %filter-allows-debug-p (srv target)
+  (effect-ring:test-run-effect
+   srv
+   (coalton:coalton
+    (coalton:the (effect:Effect effect-ring:RingEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogDebug)))))
+
+(defun %filter-allows-info-p (srv target)
+  (effect-ring:test-run-effect
+   srv
+   (coalton:coalton
+    (coalton:the (effect:Effect effect-ring:RingEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogInfo)))))
+
+(defun %configure-tracing! (srv filter trace-ring-p)
+  (effect-ring:test-run-effect
+   srv
+   (coalton:coalton
+    (coalton:the (effect:Effect effect-ring:RingEnv effect:RuntimeError coalton:Unit)
+                 (effect-otel:otel-configure-tracing
+                  (coalton:lisp (coalton:-> coalton:String) () filter)
+                  (coalton:lisp (coalton:-> coalton:Boolean) () trace-ring-p))))))
+
 (defun run-ring-hello-smoke ()
   (with-test-server (srv ring-hello:*ring-hello-app*
                          :budget (ring-hello:ring-hello-budget)
@@ -102,7 +136,33 @@
                  :body '("event: ready" "data: ring-sse-online" "data: done"))
     ;; 9. 404 & 405 Method Not Allowed
     (expect-http (get! srv "/missing") :status 404)
-    (expect-http (post! srv :health) :status 405 :headers '(:allow "GET")))
+    (expect-http (post! srv :health) :status 405 :headers '(:allow "GET"))
+    ;; 10. Quiet SRE filter checks, recent span waterfall, & opt-in verbose tracing check
+    (assert (not (%filter-allows-debug-p srv "effect::fiber")) ()
+            "Quiet default must deny effect::fiber DEBUG")
+    (assert (%filter-allows-info-p srv "ring_hello") ()
+            "Quiet default must allow ring_hello INFO")
+    (let ((spans (%recent-spans srv)))
+      (assert (and (stringp spans) (search "ring_hello::greet" spans)) ()
+              "Expected ring_hello::greet span in otel-recent-spans, got: ~S" spans))
+    (%configure-tracing!
+     srv "warn,effect::fiber=debug,mandrill_runtime::event_ring=debug,effect_ring::access=info,ring_hello=info" t)
+    (assert (%filter-allows-debug-p srv "effect::fiber") ()
+            "Opt-in verbose filter must allow effect::fiber DEBUG")
+    (assert (%filter-allows-info-p srv "effect_ring::access") ()
+            "Opt-in verbose filter must allow effect_ring::access INFO")
+    (expect-http (get! srv '(:greet :who "Grace")) :status 200 :body "Hello, Grace!")
+    (let ((vlogs (test-recent-logs srv))
+          (inflight (test-inflight-ops srv))
+          (fibers (test-inflight-fibers srv)))
+      (assert (search "ring.access" vlogs) ()
+              "Expected structured ring.access log under opt-in filter, got: ~S" vlogs)
+      (assert (search "route=greet" vlogs) ()
+              "Expected normalized route=greet in ring.access log, got: ~S" vlogs)
+      (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
+              "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
+      (assert (and (listp fibers) (plusp (length fibers))) ()
+              "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))
   (format t "[PASS] examples_cl/ring_hello smoke verification succeeded (pure Ring + Fast-Twitch extras + 0 leaks)~%")
   (finish-output)
   t)

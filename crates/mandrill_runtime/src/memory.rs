@@ -12,16 +12,18 @@ use crate::abi::{
 };
 use crate::event_ring::InFlightOp;
 use crate::ffi::{BridgeResult, map_memory_status};
+use crate::runtime::{MandrillRuntimeEnv, usize_to_i64_sat};
 use effect::memory::{
     Allocation, Bytes, Memory, MemoryError, MemoryPlan, MemoryPolicy, MemoryReport, MemoryUsage,
     Partition, PreparedMemory, ProgramAllocator, ProgramAllocatorError, ProgramAllocatorUsage,
     RegionAllocator, RegionId, RunFramesUsage, SlotPoolUsage, StaticBootstrap, Text,
 };
 use effect::{
-    Cache, Cancellation, DiagnosticOverflow, PanicMessageOverflow, PreparedConsole,
-    PreparedPanicConfig, PreparedQueue, PreparedQueueCapacity, QueueCapacity, QueueError,
+    Cache, Cancellation, DiagnosticOverflow, GaugeValue, LogLevel, MetricKind, MetricValue,
+    PanicMessageOverflow, PreparedConsole, PreparedPanicConfig, PreparedQueue,
+    PreparedQueueCapacity, QueueCapacity, QueueError,
 };
-use effect_otel::Otel;
+use effect_otel::{Otel, PreparedOtelMetricCapacity, PreparedOwnedProviders};
 use effect_rayon::native::ThreadPool as RayonThreadPool;
 use effect_server::partition_demand::{
     PartitionDemand, fixed_index_demand, frame_pool_demand, layout_envelope,
@@ -33,6 +35,7 @@ use effect_sql::native_allocator::{
 };
 use effect_tokio::native::Runtime as TokioRuntime;
 use effect_tokio::{PreparedTokioClock, PreparedTokioDeadline, TokioClock};
+use effect_tracing::{PreparedFilterLogSinkCapacity, SinkFieldValue};
 use std::alloc::{Layout, System};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -94,6 +97,115 @@ pub(crate) const DEFAULT_TEARDOWN_DRAIN_TIMEOUT_MS: u32 = 5_000;
 
 /// Work-frame multiplier per admitted concurrent `Effect` run (`evaluate_frames` + `dispatch_stored`).
 pub(crate) const RUN_FRAMES_WORK_MULTIPLIER: usize = 3;
+
+/// Per-line UTF-8 capacity for regional `FilterLogSink` log/span ring buffers in `REGION_TRACING`.
+pub(crate) const FILTER_SINK_LINE_BYTES: usize = 1024;
+
+/// Maximum per-target filter rules retained in regional `FilterLogSink` rule storage.
+pub(crate) const FILTER_SINK_MAX_RULES: usize = 64;
+
+/// Maximum independently retained label series per metric descriptor in `REGION_OTEL`.
+pub(crate) const OTEL_METRIC_SERIES_PER_DESCRIPTOR: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(7);
+
+/// Concurrent staging drafts reserved in `OtelMetricRecorder::new_prepared`.
+const OTEL_METRIC_DRAFTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
+
+/// Maximum labels per metric series in `OtelMetricRecorder::new_prepared`.
+const OTEL_METRIC_LABELS_PER_SERIES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(7);
+
+/// Maximum UTF-8 label bytes per metric series in `OtelMetricRecorder::new_prepared`.
+const OTEL_METRIC_LABEL_BYTES_PER_SERIES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// Single-source regional `PreparedOtelMetricCapacity` shared by demand checks and `otel.rs`.
+#[must_use]
+pub(crate) const fn otel_metric_capacity() -> PreparedOtelMetricCapacity {
+    PreparedOtelMetricCapacity {
+        drafts: OTEL_METRIC_DRAFTS,
+        labels_per_series: OTEL_METRIC_LABELS_PER_SERIES,
+        label_bytes_per_series: OTEL_METRIC_LABEL_BYTES_PER_SERIES,
+    }
+}
+
+/// Single-source regional `FilterLogSink` capacity derived fail-closed from `diagnostic_capacity`.
+pub(crate) fn filter_log_sink_capacity(
+    diagnostic_capacity: u32,
+) -> BridgeResult<PreparedFilterLogSinkCapacity> {
+    let slots = usize::try_from(diagnostic_capacity)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((
+            MandrillStatus::InvalidConfig,
+            "diagnostic_capacity must be > 0 for FilterLogSink",
+        ))?
+        .get();
+    Ok(PreparedFilterLogSinkCapacity {
+        max_logs: slots,
+        max_protected_logs: slots,
+        max_spans: slots,
+        line_bytes: Bytes::new(FILTER_SINK_LINE_BYTES),
+        max_rules: FILTER_SINK_MAX_RULES,
+    })
+}
+
+/// Exact regional demand floors for `REGION_OTEL` and `REGION_TRACING` when enabled.
+#[derive(Clone, Copy)]
+pub(crate) struct OtelPartitionDemand {
+    pub(crate) min_otel_bytes: usize,
+    pub(crate) min_tracing_bytes: usize,
+    pub(crate) alignment: usize,
+}
+
+/// Compute exact `FilterLogSink::partition_demand` + `PreparedOtelMetricCapacity::partition_demand`
+/// floors for the configured `REGION_OTEL` / `REGION_TRACING` partitions.
+pub(crate) fn compute_otel_demand(cfg: &MandrillBudgetConfig) -> BridgeResult<OtelPartitionDemand> {
+    if cfg.otel_bytes == 0 && cfg.tracing_bytes == 0 {
+        return Ok(OtelPartitionDemand {
+            min_otel_bytes: 0,
+            min_tracing_bytes: 0,
+            alignment: BASE_ALIGNMENT,
+        });
+    }
+    let map_mem = |e: MemoryError| (map_memory_status(e), "otel/tracing demand calculation failed");
+    let sink_demand = filter_log_sink_capacity(cfg.diagnostic_capacity)?
+        .partition_demand()
+        .map_err(map_mem)?;
+    let metric_cap = usize::try_from(cfg.diagnostic_capacity)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((
+            MandrillStatus::InvalidConfig,
+            "diagnostic_capacity must be > 0 for OtelMetricRecorder",
+        ))?;
+    let metric_policy = crate::otel::build_otel_metric_policy(metric_cap);
+    let metric_demand = otel_metric_capacity()
+        .partition_demand(&metric_policy)
+        .map_err(map_mem)?;
+    let sink_bytes = sink_demand.partition_bytes.get();
+    let metric_bytes = metric_demand.partition_bytes.get();
+    let (min_otel_bytes, min_tracing_bytes) = if cfg.otel_bytes > 0 && cfg.tracing_bytes > 0 {
+        (metric_bytes, sink_bytes)
+    } else if cfg.otel_bytes > 0 {
+        (
+            metric_bytes
+                .checked_add(sink_bytes)
+                .ok_or((MandrillStatus::InvalidConfig, "otel demand overflow"))?,
+            0,
+        )
+    } else {
+        (
+            0,
+            metric_bytes
+                .checked_add(sink_bytes)
+                .ok_or((MandrillStatus::InvalidConfig, "tracing demand overflow"))?,
+        )
+    };
+    Ok(OtelPartitionDemand {
+        min_otel_bytes,
+        min_tracing_bytes,
+        alignment: BASE_ALIGNMENT.max(metric_demand.alignment),
+    })
+}
 
 /// Validated extended runtime policy parsed fail-closed from [`MandrillRuntimePolicyConfig`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +435,93 @@ pub(crate) const fn runtime_region_from_index(idx: u32) -> Option<RegionId> {
     }
 }
 
+/// Low-cardinality static region label for `mandrill_runtime::memory` metrics and logs.
+#[must_use]
+pub(crate) const fn region_label(idx: u32) -> &'static str {
+    match idx {
+        MANDRILL_REGION_EVENT_RING => "event_ring",
+        MANDRILL_REGION_TOKIO => "tokio",
+        MANDRILL_REGION_RAYON => "rayon",
+        MANDRILL_REGION_SERVER => "server",
+        MANDRILL_REGION_HTML => "html",
+        MANDRILL_REGION_CMS => "cms",
+        MANDRILL_REGION_SQL => "sql",
+        MANDRILL_REGION_IDENTITY => "identity",
+        MANDRILL_REGION_WEB => "web",
+        MANDRILL_REGION_OTEL => "otel",
+        MANDRILL_REGION_TRACING => "tracing",
+        _ => "process",
+    }
+}
+
+/// Record regional active/peak byte gauges and emit `memory.high_watermark` (`WARN`) when `>= 85%`.
+pub(crate) fn observe_region_usage(
+    env: &MandrillRuntimeEnv,
+    region: &'static str,
+    usage: MemoryUsage,
+) {
+    let active = usage.active_backing.get();
+    let peak = usage.high_water_backing.get();
+    let committed = usage.committed.get();
+    env.otel_record_metric_once(
+        "mandrill_memory_active_bytes",
+        MetricKind::Gauge,
+        &[("region", region)],
+        MetricValue::Gauge(GaugeValue::Integer(i128::from(usize_to_u64(active)))),
+    );
+    env.otel_record_metric_once(
+        "mandrill_memory_peak_bytes",
+        MetricKind::Gauge,
+        &[("region", region)],
+        MetricValue::Gauge(GaugeValue::Integer(i128::from(usize_to_u64(peak)))),
+    );
+    if committed > 0 && active.saturating_mul(100) >= committed.saturating_mul(85) {
+        let pct = active.saturating_mul(100) / committed;
+        env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "mandrill_runtime::memory",
+            "memory.high_watermark",
+            &[
+                ("region", SinkFieldValue::Str(region)),
+                ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                ("committed", SinkFieldValue::I64(usize_to_i64_sat(committed))),
+                ("peak", SinkFieldValue::I64(usize_to_i64_sat(peak))),
+                ("pct", SinkFieldValue::I64(usize_to_i64_sat(pct))),
+            ],
+        );
+    }
+}
+
+/// Emit `memory.partition.exhausted` (`ERROR`) and increment `mandrill_memory_exhausted_total`.
+pub(crate) fn observe_partition_exhausted(
+    env: &MandrillRuntimeEnv,
+    region: &'static str,
+    requested: usize,
+    usage: Option<MemoryUsage>,
+) {
+    let (committed, active, cap) = usage.map_or((0, 0, 0), |u| {
+        (u.committed.get(), u.active_backing.get(), u.reserved.get())
+    });
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "mandrill_runtime::memory",
+        "memory.partition.exhausted",
+        &[
+            ("region", SinkFieldValue::Str(region)),
+            ("requested", SinkFieldValue::I64(usize_to_i64_sat(requested))),
+            ("committed", SinkFieldValue::I64(usize_to_i64_sat(committed))),
+            ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+            ("cap", SinkFieldValue::I64(usize_to_i64_sat(cap))),
+        ],
+    );
+    env.otel_record_metric_once(
+        "mandrill_memory_exhausted_total",
+        MetricKind::Counter,
+        &[("region", region)],
+        MetricValue::Counter(1),
+    );
+}
+
 /// Snapshot `REGION_PROCESS` usage once `GLOBAL` has been activated.
 #[must_use]
 pub(crate) fn process_region_usage() -> Option<MemoryUsage> {
@@ -445,14 +644,15 @@ pub(crate) const fn program_allocator_usage_to_abi(
     }
 }
 
-/// Minimum envelope for `MandrillRuntimeEnv`'s regional `RunFrames` work/cleanup frames,
-/// computed strictly from the real `crates/effect*` async frame layouts.
+/// Minimum envelope for `MandrillRuntimeEnv`'s regional `RunFrames` work/cleanup frames
+/// (and shared `otel_frames`), computed strictly from the real `crates/effect*` async frame layouts.
 pub(crate) fn run_frames_work_layout() -> Result<Layout, MemoryError> {
     let base_async = Layout::from_size_align(1536, 64).map_err(|_| MemoryError::InvalidLayout)?;
     layout_envelope(&[
         TokioClock::sleep_frame_layout(),
         Cache::<u64, u64, MemoryError>::work_frame_layout()?,
         Otel::span_hook_frame_layout(),
+        PreparedOwnedProviders::<crate::otel::OtelShutdownWork>::close_work_frame_layout(),
         base_async,
     ])
 }
@@ -702,6 +902,7 @@ pub(crate) fn compute_foundation_demand_with_policy(
     let ring = EventRingShape::from_config_with_policy(cfg, policy)?;
     let event_ring_demand = compute_event_ring_demand(&ring)?;
     let tokio_demand = compute_tokio_demand(cfg, &ring, policy)?;
+    let otel_demand = compute_otel_demand(cfg)?;
 
     let rayon_demand = if cfg.rayon_workers > 0 {
         frame_pool_demand(1, Layout::new::<RayonThreadPool>())
@@ -718,6 +919,7 @@ pub(crate) fn compute_foundation_demand_with_policy(
         .max(event_ring_demand.alignment)
         .max(tokio_demand.alignment)
         .max(rayon_demand.alignment)
+        .max(otel_demand.alignment)
         .next_power_of_two();
     if let Some(custom) = policy.custom_alignment {
         alignment = alignment.max(custom);
@@ -730,11 +932,22 @@ pub(crate) fn compute_foundation_demand_with_policy(
     } else {
         align_up_usize(rayon_demand.bytes.get(), alignment).map_err(map_mem)?
     };
+    let min_otel = if otel_demand.min_otel_bytes == 0 {
+        0
+    } else {
+        align_up_usize(otel_demand.min_otel_bytes, alignment).map_err(map_mem)?
+    };
+    let min_tracing = if otel_demand.min_tracing_bytes == 0 {
+        0
+    } else {
+        align_up_usize(otel_demand.min_tracing_bytes, alignment).map_err(map_mem)?
+    };
 
     let proc_align = process_root_alignment().map_err(map_mem)?;
     let min_process = min_process_root_bytes(proc_align).map_err(map_mem)?;
 
-    let (active_optional, optional_sum) = optional_partition_summary(cfg, min_rayon > 0)?;
+    let (active_optional, optional_sum) =
+        optional_partition_summary(cfg, min_rayon > 0, usize_to_u64(min_otel), usize_to_u64(min_tracing))?;
     let root_control = root_control_bytes(2 + active_optional, alignment).map_err(map_mem)?;
     let foundation_total = root_control
         .checked_add(min_event_ring)
@@ -766,7 +979,19 @@ pub(crate) fn compute_foundation_demand(
 fn optional_partition_summary(
     cfg: &MandrillBudgetConfig,
     has_rayon: bool,
+    min_otel_bytes: u64,
+    min_tracing_bytes: u64,
 ) -> BridgeResult<(usize, u64)> {
+    let otel_eff = if cfg.otel_bytes > 0 {
+        cfg.otel_bytes.max(min_otel_bytes)
+    } else {
+        0
+    };
+    let tracing_eff = if cfg.tracing_bytes > 0 {
+        cfg.tracing_bytes.max(min_tracing_bytes)
+    } else {
+        0
+    };
     let specs = [
         cfg.server_bytes,
         cfg.html_bytes,
@@ -774,8 +999,8 @@ fn optional_partition_summary(
         cfg.sql_bytes,
         cfg.identity_bytes,
         cfg.web_bytes,
-        cfg.otel_bytes,
-        cfg.tracing_bytes,
+        otel_eff,
+        tracing_eff,
     ];
     let count = usize::from(has_rayon) + specs.iter().filter(|&&b| b > 0).count();
     let sum = specs
@@ -1071,6 +1296,19 @@ pub(crate) fn prepare_runtime_memory_with_policy(
         return Err((
             MandrillStatus::MemoryUnderbudget,
             "configured budget below exact foundation demand",
+        ));
+    }
+    let otel_demand = compute_otel_demand(cfg)?;
+    if cfg.tracing_bytes > 0 && cfg.tracing_bytes < usize_to_u64(otel_demand.min_tracing_bytes) {
+        return Err((
+            MandrillStatus::MemoryUnderbudget,
+            "tracing_bytes below exact FilterLogSink/OTel regional demand",
+        ));
+    }
+    if cfg.otel_bytes > 0 && cfg.otel_bytes < usize_to_u64(otel_demand.min_otel_bytes) {
+        return Err((
+            MandrillStatus::MemoryUnderbudget,
+            "otel_bytes below exact OTel metric/regional demand",
         ));
     }
     let alignment = usize::try_from(demand.required_alignment)

@@ -225,19 +225,7 @@ mod tests {
     #[test]
     /// Verify that owned allocator retains backing and unique mutation excludes aliases.
     fn owned_allocator_retains_backing_and_unique_mutation_excludes_aliases()
-    -> Result<(), MemoryError> {
-        let region = RegionId(0);
-        let bytes = Bytes::new(64 * 1024);
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )?
-        .metadata(region)?
-        .alignment(128)?
-        .prepare()?;
+    -> Result<(), Box<dyn std::error::Error>> {
         #[repr(align(128))]
         /// Test value retaining its observable destruction counter.
         struct Value {
@@ -252,6 +240,18 @@ mod tests {
                 self.drops.fetch_add(1, Ordering::SeqCst);
             }
         }
+        let region = RegionId(0);
+        let bytes = Bytes::new(64 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(128)?
+        .prepare()?;
         let drops = Arc::new(AtomicUsize::new(0));
         let allocator = memory.allocator(region)?;
         let (owner, allocations) = crate::telemetry::counted_test_allocations(|| {
@@ -265,7 +265,7 @@ mod tests {
         });
         assert_eq!(allocations, 0);
         let mut owner = owner?;
-        assert_eq!((&*owner as *const Value as usize) % 128, 0);
+        assert_eq!(((&raw const *owner) as usize) % 128, 0);
         let alias = owner.try_clone()?;
         assert!(owner.get_mut().is_none());
         drop(alias);
@@ -277,7 +277,7 @@ mod tests {
             drop(owner);
         })
         .join()
-        .unwrap();
+        .map_err(|_| "regional owner drop thread panicked")?;
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         Ok(())
     }

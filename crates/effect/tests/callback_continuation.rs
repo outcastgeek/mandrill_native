@@ -69,7 +69,7 @@ fn provider_failure_does_not_consume_the_continuation_input() {
     let program: Effect<Payload, &'static str> = effect! {
         bind;
         program: source,
-        body: move |_| {
+        body: move |()| {
             let value = input.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             effect_try_sync! {
                 once;

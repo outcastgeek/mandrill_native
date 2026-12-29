@@ -7,13 +7,15 @@ use crate::ffi::map_memory_status;
 use crate::memory::{clone_region_alloc, prepare_subregion_with_alloc};
 use crate::runtime::MandrillRuntimeEnv;
 use crate::sql::{OwnedSqlCell, OwnedSqlParam, SqlRowset, map_sql_error};
+use crate::sql_telemetry::mandrill_status_code_str;
 use effect::memory::{
     Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, RegionAllocator, RegionId,
 };
 use effect::{
-    Deferred, Effect, Exit, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
-    PreparedPanicConfig, PreparedPanicPool, PreparedQueue, PreparedQueueCapacity, QueueCapacity,
-    QueueError, QueueShutdown, effect, effect_future, effect_try_future,
+    Deferred, Effect, Exit, LogLevel, PanicMessageOverflow, PreparedCleanupConfig,
+    PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, PreparedQueue,
+    PreparedQueueCapacity, QueueCapacity, QueueError, QueueShutdown, effect, effect_future,
+    effect_try_future,
 };
 use effect_server::partition_demand::{
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, prepared_queue_demand,
@@ -23,11 +25,29 @@ use effect_sql::{
     NativeCursor, NativeSession, PreparedSqlBindingRef, PreparedSqlStatement,
     PreparedSqlStatementError, PreparedSqlStatementPool, SqlError, SqlStatement, sql,
 };
+use effect_tracing::SinkFieldValue;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Instant;
+
+/// Optional zero-allocation `OTel` context carried by SQL row/cursor extractors.
+pub struct SqlCursorOtel {
+    pub env: Arc<MandrillRuntimeEnv>,
+    pub cursor_id: u64,
+}
+
+impl SqlCursorOtel {
+    #[must_use]
+    pub fn clone_shared(&self) -> Self {
+        Self {
+            env: Arc::clone(&self.env),
+            cursor_id: self.cursor_id,
+        }
+    }
+}
 
 const SQL_ACTOR_PANIC_MSG_BYTES: usize = 128;
 const SQL_ACTOR_CLEANUP_ENTRIES: usize = 4;
@@ -82,8 +102,11 @@ impl<T: Send + 'static> RegionalActorQueue<T> {
             .checked_add(spec.producers)
             .and_then(|n| n.checked_add(spec.takers))
             .ok_or(MandrillStatus::InvalidConfig)?;
+        let panic_slots_nz = NonZeroUsize::new(panic_slots)
+            .ok_or(MandrillStatus::InvalidConfig)?
+            .get();
         let panic_cfg = PreparedPanicConfig {
-            slots: panic_slots.max(1),
+            slots: panic_slots_nz,
             bytes_per_message: Bytes::new(SQL_ACTOR_PANIC_MSG_BYTES),
             overflow: PanicMessageOverflow::Utf8Prefix,
         };
@@ -563,22 +586,60 @@ fn append_param_statement(
     res.map_err(|e| map_sql_error(&e))
 }
 
-fn extract_row_cells(row: &TursoRow) -> Result<Vec<OwnedSqlCell>, MandrillStatus> {
+fn emit_row_decode_failed(otel: Option<&SqlCursorOtel>, row: &TursoRow, idx: usize, st: MandrillStatus) {
+    let Some(ctx) = otel else {
+        return;
+    };
+    let col_name = row.columns().get(idx).map_or("", Column::name);
+    ctx.env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_sql::row",
+        "sql.row.decode_failed",
+        &[
+            ("column", SinkFieldValue::Str(col_name)),
+            (
+                "ordinal",
+                SinkFieldValue::I64(i64::try_from(idx).unwrap_or(i64::MAX)),
+            ),
+            ("err", SinkFieldValue::Str(mandrill_status_code_str(st))),
+        ],
+    );
+}
+
+fn extract_row_cells(
+    row: &TursoRow,
+    otel: Option<&SqlCursorOtel>,
+) -> Result<Vec<OwnedSqlCell>, MandrillStatus> {
     let mut cells = Vec::with_capacity(row.len());
     for col_idx in 0..row.len() {
-        cells.push(extract_cell(row, col_idx)?);
+        cells.push(extract_cell_observed(row, col_idx, otel)?);
     }
     Ok(cells)
 }
 
 /// Extract a single `TursoRow` into a 1-row `SqlRowset` without buffering any subsequent rows.
-pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, MandrillStatus> {
+pub fn extract_single_row(
+    row: &TursoRow,
+    otel: Option<&SqlCursorOtel>,
+) -> Result<SqlRowset, MandrillStatus> {
     let col_names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-    let cells = extract_row_cells(row)?;
+    let cells = extract_row_cells(row, otel)?;
     Ok(SqlRowset {
         col_names,
         rows: vec![cells],
     })
+}
+
+fn extract_cell_observed(
+    row: &TursoRow,
+    idx: usize,
+    otel: Option<&SqlCursorOtel>,
+) -> Result<OwnedSqlCell, MandrillStatus> {
+    let res = extract_cell(row, idx);
+    if let Err(st) = res {
+        emit_row_decode_failed(otel, row, idx, st);
+    }
+    res
 }
 
 /// Extract one typed cell from `row` at `idx`.
@@ -625,17 +686,50 @@ pub fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, Mandrill
     Ok(OwnedSqlCell::Blob(blob.into_boxed_slice()))
 }
 
+fn log_cursor_closed(
+    otel: Option<&SqlCursorOtel>,
+    yielded: u64,
+    hit_eof: bool,
+    started: Instant,
+) {
+    let Some(ctx) = otel else {
+        return;
+    };
+    let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let close_reason = if hit_eof { "eof" } else { "early_drop" };
+    ctx.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_sql::cursor",
+        "sql.cursor.closed",
+        &[
+            (
+                "cursor",
+                SinkFieldValue::I64(i64::try_from(ctx.cursor_id).unwrap_or(i64::MAX)),
+            ),
+            (
+                "yielded",
+                SinkFieldValue::I64(i64::try_from(yielded).unwrap_or(i64::MAX)),
+            ),
+            ("close_reason", SinkFieldValue::Str(close_reason)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+}
+
 /// Build a lazy `Effect` draining a `NativeCursor` into a `SqlRowset`, enforcing optional
 /// `max_rows` (`MandrillStatus::RowLimit`) and closing the cursor on completion.
 pub fn collect_cursor_rowset_effect(
     mut cursor: NativeCursor,
     max_rows: usize,
+    otel: Option<SqlCursorOtel>,
 ) -> Effect<SqlRowset, MandrillStatus, MandrillRuntimeEnv> {
     effect_try_future! {
         once;
         body: move |_cancel| async move {
+            let started = Instant::now();
             let mut col_names: Vec<String> = Vec::new();
             let mut rows: Vec<Vec<OwnedSqlCell>> = Vec::new();
+            let mut hit_eof = false;
             let res = loop {
                 match cursor.next_row().await {
                     Ok(Some(row)) => {
@@ -646,16 +740,23 @@ pub fn collect_cursor_rowset_effect(
                             col_names =
                                 row.columns().iter().map(|c| c.name().to_owned()).collect();
                         }
-                        match extract_row_cells(&row) {
+                        match extract_row_cells(&row, otel.as_ref()) {
                             Ok(cells) => rows.push(cells),
                             Err(st) => break Err(st),
                         }
                     }
-                    Ok(None) => break Ok(SqlRowset { col_names, rows }),
+                    Ok(None) => {
+                        hit_eof = true;
+                        break Ok(SqlRowset { col_names, rows });
+                    }
                     Err(e) => break Err(map_sql_error(&e)),
                 }
             };
+            let yielded = res.as_ref().map_or(0_u64, |rs| {
+                u64::try_from(rs.rows.len()).unwrap_or(u64::MAX)
+            });
             let _ = cursor.close().await;
+            log_cursor_closed(otel.as_ref(), yielded, hit_eof, started);
             res
         },
         on_error: core::convert::identity,
@@ -669,6 +770,7 @@ fn pull_one_cursor_row_effect(
     mut cursor: NativeCursor,
     max_rows: usize,
     yielded: u64,
+    otel: Option<SqlCursorOtel>,
 ) -> Effect<CursorStepOutcome, MandrillStatus, MandrillRuntimeEnv> {
     effect_try_future! {
         once;
@@ -679,7 +781,7 @@ fn pull_one_cursor_row_effect(
                     if max_rows > 0 && yielded >= max_u64 {
                         Err(MandrillStatus::RowLimit)
                     } else {
-                        extract_single_row(&row).map(Some)
+                        extract_single_row(&row, otel.as_ref()).map(Some)
                     }
                 }
                 Ok(None) => Ok(None),
@@ -696,11 +798,14 @@ fn finish_cursor_step(
     reply: &Deferred<Option<SqlRowset>, MandrillStatus>,
     step_exit: Exit<CursorStepOutcome, MandrillStatus>,
     yielded: &mut u64,
+    hit_eof: &mut bool,
 ) -> Option<NativeCursor> {
     match step_exit {
         Exit::Success((next_cur, res)) => {
             if matches!(res, Ok(Some(_))) {
                 *yielded = yielded.saturating_add(1);
+            } else if matches!(res, Ok(None)) {
+                *hit_eof = true;
             }
             let reply_exit = match res {
                 Ok(opt) => Exit::Success(opt),
@@ -724,6 +829,36 @@ fn finish_cursor_step(
     }
 }
 
+struct CursorActorClose {
+    cursor_opt: Option<NativeCursor>,
+    owned_session: Option<NativeSession>,
+    otel: Option<SqlCursorOtel>,
+    yielded: u64,
+    hit_eof: bool,
+    started: Instant,
+    close_reply: Option<Deferred<(), MandrillStatus>>,
+}
+
+async fn close_cursor_actor_resources(env: &Arc<MandrillRuntimeEnv>, close: CursorActorClose) {
+    if let Some(cur) = close.cursor_opt {
+        let _ = cur.close().await;
+    }
+    if let Some(session) = close.owned_session {
+        let _ = session.close().await;
+        drop(session);
+    }
+    log_cursor_closed(
+        close.otel.as_ref(),
+        close.yielded,
+        close.hit_eof,
+        close.started,
+    );
+    if let Some(reply) = close.close_reply {
+        let _ = env.complete_deferred_now(&reply, Exit::Success(()));
+        drop(reply);
+    }
+}
+
 /// Build a lazy `Effect` driving a streaming `NativeCursor` command loop, yielding ONE row per
 /// `Next` command with zero `fetch_all` buffering and enforcing `max_rows` (`RowLimit`).
 pub fn drive_cursor_actor_effect(
@@ -731,72 +866,44 @@ pub fn drive_cursor_actor_effect(
     owned_session: Option<NativeSession>,
     max_rows: usize,
     cmd_rx: PreparedQueue<CursorCommand>,
+    otel: Option<SqlCursorOtel>,
 ) -> Effect<u64, MandrillStatus, MandrillRuntimeEnv> {
-    let state = Arc::new(MetadataLock::new(Some((cursor, owned_session, cmd_rx))));
+    let state = Arc::new(MetadataLock::new(Some((cursor, owned_session, cmd_rx, otel))));
     effect_future! {
         exit_with_context;
         body: move |env: Arc<MandrillRuntimeEnv>, ctx| {
             let state = Arc::clone(&state);
             async move {
-                let Some((cursor, owned_session, cmd_rx)) = state.with(Option::take) else {
+                let Some((cursor, owned_session, cmd_rx, otel)) = state.with(Option::take) else {
                     return Exit::Fail(MandrillStatus::Closed);
                 };
+                let started = Instant::now();
                 let mut cursor_opt = Some(cursor);
                 let mut yielded: u64 = 0;
+                let mut hit_eof = false;
                 let mut close_reply: Option<Deferred<(), MandrillStatus>> = None;
                 loop {
-                    let Ok(take_q) = cmd_rx.try_clone() else {
-                        break;
-                    };
-                    let cmd_exit = effect! {
-                        run_in_context;
-                        context: ctx,
-                        program: take_prepared_command_effect(take_q),
-                        environment: Arc::clone(&env),
-                    }
-                    .await;
-                    let Exit::Success(cmd) = cmd_exit else {
-                        break;
-                    };
+                    let Ok(take_q) = cmd_rx.try_clone() else { break; };
+                    let cmd_exit = effect! { run_in_context; context: ctx, program: take_prepared_command_effect(take_q), environment: Arc::clone(&env) }.await;
+                    let Exit::Success(cmd) = cmd_exit else { break; };
                     match cmd {
                         CursorCommand::Next { reply } => {
                             let Some(cur) = cursor_opt.take() else {
-                                let _ = env
-                                    .complete_deferred_now(&reply, Exit::Fail(MandrillStatus::Closed));
+                                let _ = env.complete_deferred_now(&reply, Exit::Fail(MandrillStatus::Closed));
                                 drop(reply);
                                 break;
                             };
-                            let step_exit = effect! {
-                                run_in_context;
-                                context: ctx,
-                                program: pull_one_cursor_row_effect(cur, max_rows, yielded),
-                                environment: Arc::clone(&env),
-                            }
-                            .await;
-                            cursor_opt = finish_cursor_step(&env, &reply, step_exit, &mut yielded);
+                            let step_prog = pull_one_cursor_row_effect(cur, max_rows, yielded, otel.as_ref().map(SqlCursorOtel::clone_shared));
+                            let step_exit = effect! { run_in_context; context: ctx, program: step_prog, environment: Arc::clone(&env) }.await;
+                            cursor_opt = finish_cursor_step(&env, &reply, step_exit, &mut yielded, &mut hit_eof);
                             drop(reply);
-                            if cursor_opt.is_none() {
-                                break;
-                            }
+                            if cursor_opt.is_none() { break; }
                         }
-                        CursorCommand::Close { reply } => {
-                            close_reply = Some(reply);
-                            break;
-                        }
+                        CursorCommand::Close { reply } => { close_reply = Some(reply); break; }
                     }
                 }
                 drop(cmd_rx);
-                if let Some(cur) = cursor_opt.take() {
-                    let _ = cur.close().await;
-                }
-                if let Some(session) = owned_session {
-                    let _ = session.close().await;
-                    drop(session);
-                }
-                if let Some(reply) = close_reply {
-                    let _ = env.complete_deferred_now(&reply, Exit::Success(()));
-                    drop(reply);
-                }
+                close_cursor_actor_resources(&env, CursorActorClose { cursor_opt, owned_session, otel, yielded, hit_eof, started, close_reply }).await;
                 Exit::Success(yielded)
             }
         },

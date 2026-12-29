@@ -28,6 +28,10 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     /// Create the selected bounded worker queue and spawn the requested native workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning any native worker thread fails.
     pub fn new(workers: NonZeroUsize, queued: NonZeroUsize) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(queued.get());
         let receiver = Arc::new(Mutex::new(receiver));
@@ -62,6 +66,7 @@ impl WorkerPool {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *count -= 1;
+                        drop(count);
                         changed.notify_all();
                     }
                 })
@@ -92,8 +97,12 @@ impl WorkerPool {
                     .try_send(work)
                     .map_err(|error| Defect::new(error.to_string()))
             });
-        if result.is_err() {
+        let failed = result.is_err();
+        if failed {
             *count -= 1;
+        }
+        drop(count);
+        if failed {
             changed.notify_all();
         }
         result
@@ -110,9 +119,14 @@ impl WorkerPool {
                 .wait(count)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        drop(count);
     }
 
     /// Assert that no native job reported a defect to this provider.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any scheduled worker job recorded a defect.
     pub fn assert_healthy(&self) {
         assert!(
             self.failures

@@ -3,8 +3,11 @@
 use crate::abi::MandrillStatus;
 use crate::event_ring::StackFmt;
 use crate::ffi::{map_defect_status, map_memory_status};
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{Cancellation, Effect, Exit, effect, effect_from_result, effect_try_future};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OtelOpEnv};
+use effect::{
+    Cancellation, Effect, EffectConstruction, Exit, MetricKind, MetricValue,
+    effect, effect_from_result, effect_try_future,
+};
 use effect_server::native::axum::body::Body;
 use effect_server::native::headers::{ETag, LastModified};
 use effect_server::native::http::header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderName};
@@ -23,6 +26,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Identity string `Scalar` codec for dynamic `effect_server::Route` captures and `Field` extraction.
@@ -329,7 +333,7 @@ pub fn cookie_get(header_val: &str, name: &str) -> Result<String, MandrillStatus
     let req = Request::from_native(http_req, cancel).map_err(|_| MandrillStatus::InternalDefect)?;
     let bounds = FieldBounds {
         count: std::num::NonZeroUsize::MIN,
-        length: std::num::NonZeroUsize::new(header_val.len().max(1))
+        length: std::num::NonZeroUsize::new(header_val.len())
             .unwrap_or(std::num::NonZeroUsize::MIN),
         unit: TextUnit::Bytes,
     };
@@ -1207,5 +1211,58 @@ pub fn parse_multipart_packed(
         Exit::Interrupted => Err(MandrillStatus::Cancelled),
         Exit::Die(d) => Err(map_defect_status(&d)),
         Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+    }
+}
+
+// ===========================================================================
+// Effect-Native Telemetry Composition Helpers (`OtelOpEnv` + Zero-Alloc Paths)
+// ===========================================================================
+
+/// Map an HTTP status code to a static low-cardinality class label (`"2xx"`..`"5xx"`).
+#[must_use]
+pub const fn http_status_class(status: u16) -> &'static str {
+    match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
+/// Zero-overhead telemetry recipe constructor delegating directly to `MandrillRuntimeEnv::otel_frames`
+/// (zero extra regional sub-allocations, zero `SyncWake`, automatic teardown before `seal()`).
+pub struct OtelTelemetryFrames;
+
+impl OtelTelemetryFrames {
+    /// Obtain regional `EffectConstruction<OtelOpEnv, MandrillStatus>` from `env.otel_frames`.
+    #[must_use]
+    pub fn ensure_storage(
+        env: &MandrillRuntimeEnv,
+    ) -> Option<EffectConstruction<OtelOpEnv, MandrillStatus>> {
+        let _backend = env.current_otel_backend()?;
+        effect! {
+            construction;
+            pool: &env.otel_frames,
+            on_capacity: map_memory_status,
+        }
+        .ok()
+    }
+
+    /// Record a counter Golden Signal ONCE via `MandrillRuntimeEnv::otel_record_metric_once`
+    /// (zero `SyncWake`, zero `BTreeMap`).
+    pub fn record_counter(
+        env: &Arc<MandrillRuntimeEnv>,
+        name: &'static str,
+        value: u64,
+        labels: &[(&'static str, &str)],
+    ) {
+        env.otel_record_metric_once(
+            name,
+            MetricKind::Counter,
+            labels,
+            MetricValue::Counter(value),
+        );
     }
 }

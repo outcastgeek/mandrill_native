@@ -74,7 +74,7 @@ impl<E: Send + 'static> Scope<E> {
                 let context=native.admitted()?.with_run_frames(execution.frames.try_clone()?)?.try_protected()?;
                 let frames=context.frames().ok_or(MemoryError::MissingRuntimeStorage)?;
                 let terminal=runtime::PreparedNestedReservation::reserve(frames)?;
-                let errors=crate::PreparedExitMapper::admit(&acquisition_cleanup)?;
+                let errors = crate::effect_future! { exit_mapper_admit; cleanup: &acquisition_cleanup, }?;
                 let owner=execution.scopes.checkout()?;
                 let scope=crate::effect_scope!{from_prepared;scope:owner.handle()?,storage:&selected,}?;
                 let close=owner.reserve_close_ordinary(frames,&context)?;
@@ -87,7 +87,7 @@ impl<E: Send + 'static> Scope<E> {
             let Some(controls)=child.controls.lock().take() else{return Exit::Die(crate::LibraryDefect::WorkflowConsumed.into())};
             let closed=runtime::evaluate_raw_reserved(&controls.context,controls.terminal,|finish|
                 controls.close.dispatch(Exit::Success(()),runtime::prepared_graph::Continuation(finish)).0).await;
-            controls.errors.map(closed,|error|(child.map.value())(error))
+            crate::effect_future! { exit_mapper_map; mapper: controls.errors, outcome: closed, on_error: |error| (child.map.value())(error), }
         },};
         let selected = match target.try_clone() {
             Ok(selected) => selected,
@@ -146,7 +146,7 @@ where
         let admitted=(|| {
             let program=program.try_clone_preserving_refusal()?;
             let map=map.try_clone()?;
-            let errors=crate::PreparedExitMapper::admit(&cleanup)?;
+            let errors = crate::effect_future! { exit_mapper_admit; cleanup: &cleanup, }?;
             let frames=native.admitted()?.frames().ok_or(MemoryError::MissingRuntimeStorage)?;
             let terminal=runtime::PreparedNestedReservation::<A,E>::reserve(frames)?;
             Ok::<_,MemoryError>((program,map,errors,terminal,native.admitted()?.try_capture()?,native.admitted()?.try_capture()?))
@@ -155,7 +155,7 @@ where
             let (program,map,errors,terminal,execution,context)=match admitted{Ok(admitted)=>admitted,Err(error)=>return runtime::capacity_failure(on_capacity,error)};
             let result=runtime::evaluate_context_reserved(&context,terminal,
                 |finish|program.execute(environment,execution,finish)).await;
-            errors.map(result,|error|(map.value())(error))
+            crate::effect_future! { exit_mapper_map; mapper: errors, outcome: result, on_error: |error| (map.value())(error), }
         }
     },}
 }

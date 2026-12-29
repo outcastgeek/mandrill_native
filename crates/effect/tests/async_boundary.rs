@@ -35,10 +35,10 @@ fn every_registered_waiter_and_late_waiter_observes_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
     let token = Cancellation::try_new()?;
     let witnesses = (0..32)
-        .map(|_| token.try_clone().expect("test clone"))
-        .collect::<Vec<_>>();
+        .map(|_| token.try_clone())
+        .collect::<Result<Vec<_>, _>>()?;
     let waiters = witnesses.iter().map(Cancellation::cancelled);
-    let requester = token.try_clone().expect("test clone");
+    let requester = token.try_clone()?;
     let (results, ()) = block_on(futures_util::future::join(join_all(waiters), async move {
         assert!(requester.request());
     }));
@@ -68,7 +68,7 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup()
 
     for _ in 0..256 {
         let token = Cancellation::try_new()?;
-        let requester = token.try_clone().expect("test clone");
+        let requester = token.try_clone()?;
         let start = Arc::new(Barrier::new(2));
         let other = Arc::clone(&start);
         let worker = std::thread::spawn(move || {
@@ -94,11 +94,11 @@ fn concurrent_request_and_registration_cannot_lose_a_wakeup()
 /// Verify cooperative async cancellation publishes interruption after native work settles.
 fn cooperative_async_cancellation_waits_for_settlement() -> Result<(), Box<dyn std::error::Error>> {
     let token = Cancellation::try_new()?;
-    let requested = token.try_clone().expect("test clone");
+    let requested = token.try_clone()?;
     let settled = Arc::new(AtomicUsize::new(0));
     let witness = Arc::clone(&settled);
     let entered = Cancellation::try_new()?;
-    let entered_witness = entered.try_clone().expect("test clone");
+    let entered_witness = entered.try_clone()?;
     let program: Effect<(), ()> = effect_future! { body: move |token| {
         let _ = entered_witness.request();
         let witness = Arc::clone(&witness);
@@ -147,7 +147,7 @@ fn unwinding_panics_are_defects_at_each_user_boundary() -> Result<(), Box<dyn st
         Exit::Die(Defect::from_panic(Box::new("next")))
     );
     let token = Cancellation::try_new()?;
-    let requester = token.try_clone().expect("test clone");
+    let requester = token.try_clone()?;
     let panicking: Effect<(), ()> = effect_sync! { body: move || {
         let _ = requester.request();
         std::panic::resume_unwind(Box::new("cancel and panic"))
@@ -175,12 +175,12 @@ fn mapped_native_result_and_recovery_mapper_defects() {
         block_on(sync.run(Arc::new(()))),
         Exit::Fail(String::from("error-8"))
     );
-    let recover: Effect<(), ()> = effect_recover! { program: effect_try_sync! { body: move || Err(()), on_error: ::core::convert::identity, }, recover: |_| std::panic::resume_unwind(Box::new("recover")), };
+    let recover: Effect<(), ()> = effect_recover! { program: effect_try_sync! { body: move || Err(()), on_error: ::core::convert::identity, }, recover: |()| std::panic::resume_unwind(Box::new("recover")), };
     assert_eq!(
         block_on(recover.run(Arc::new(()))),
         Exit::Die(Defect::from_panic(Box::new("recover")))
     );
-    let mapped: Effect<(), ()> = effect_map_error! { program: { let __dsl_program: Effect < () , () > = effect_try_sync! { body: move || Err(()), on_error: ::core::convert::identity, }; __dsl_program }, map: |_| std::panic::resume_unwind(Box::new("map error")), };
+    let mapped: Effect<(), ()> = effect_map_error! { program: { let __dsl_program: Effect < () , () > = effect_try_sync! { body: move || Err(()), on_error: ::core::convert::identity, }; __dsl_program }, map: |()| std::panic::resume_unwind(Box::new("map error")), };
     assert_eq!(
         block_on(mapped.run(Arc::new(()))),
         Exit::Die(Defect::from_panic(Box::new("map error")))

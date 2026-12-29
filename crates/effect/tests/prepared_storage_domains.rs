@@ -44,7 +44,7 @@ fn key(segment: u64) -> Result<StableKey<TestDomain>, String> {
 }
 
 /// Drive an effect to completion and report every unsuccessful exit as a test error.
-fn run<A: Send + 'static, E: Debug + Send + 'static>(effect: Effect<A, E>) -> Result<A, String> {
+fn run<A: Send + 'static, E: Debug + Send + 'static>(effect: &Effect<A, E>) -> Result<A, String> {
     match block_on(effect.run(Arc::new(()))) {
         Exit::Success(value) => Ok(value),
         Exit::Fail(error) => Err(format!("{error:?}")),
@@ -167,13 +167,13 @@ fn prepared_workflow_history_continuations_fence_changes_but_pages_remain_valid(
     let _sealed = prepared.seal();
     let definition = checked(WorkflowDefinitionId::new("prepared"))?;
     let version = WorkflowVersion::new(NonZeroU32::MIN);
-    run(engine.register(WorkflowRegistration {
+    run(&engine.register(WorkflowRegistration {
         id: definition.clone(),
         version,
         compatibility: Arc::from(&b"v1"[..]),
     }))?;
     let run_id = WorkflowRunId::from_stable(key(0)?);
-    run(engine.start_head(
+    run(&engine.start_head(
         WorkflowHandle {
             run: run_id.clone(),
             definition,
@@ -182,7 +182,7 @@ fn prepared_workflow_history_continuations_fence_changes_but_pages_remain_valid(
         Arc::from(&b"input"[..]),
     ))?;
     let record = |identity| {
-        run(engine.record_activity(
+        run(&engine.record_activity(
             run_id.clone(),
             identity,
             NonZeroU32::MIN,
@@ -229,40 +229,19 @@ fn prepared_workflow_history_continuations_fence_changes_but_pages_remain_valid(
     Ok(())
 }
 
-#[test]
-/// Verify refused prepared cluster claims leave the fenced attempt available for admission.
-fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<(), String> {
+/// Verify a refused claim leaves the request available for the next fenced attempt.
+fn verify_fenced_cluster_claim_recovery(
+    store: &effect::cluster::MemoryClusterMessageStore,
+    address: &effect::cluster::ClusterAddress,
+    request: effect::cluster::ClusterRequestId,
+) -> Result<(), String> {
     use effect::cluster::{
         AcceptancePolicy, ActivationId, ActivationOutcome, ClaimOptions, ClusterActivationStore,
-        ClusterAddress, ClusterEntityId, ClusterEntityType, ClusterRequestId, ClusterShardId,
         ClusterStoreError, MessageAcceptance, PayloadConflictPolicy, PreparedAcceptedRequest,
-        PreparedClusterActivationCapacity, PreparedClusterStoreCapacity, PreparedClusterStoreError,
-        ReplyKind, StoreCompletion,
+        PreparedClusterStoreError, ReplyKind, StoreCompletion,
     };
     use std::time::Duration;
 
-    let plan = checked(memory! {
-        total: 128 KiB, mode: prepared, metadata: work, partition work: 128 KiB,
-    })?;
-    let prepared = checked(plan.prepare())?;
-    let store = checked(effect::cluster! {
-        memory: &prepared, region: WORK,
-        store_capacity: PreparedClusterStoreCapacity {
-            activation: PreparedClusterActivationCapacity {
-                addresses: ONE, identity_bytes_per_address: Bytes::new(512),
-            },
-            records: ONE, chunks_per_record: ONE, observers_per_record: ONE,
-            identity_bytes_per_record: Bytes::new(512), identity_bytes_per_observer: Bytes::new(128),
-            payloads: TWO, bytes_per_payload: Bytes::new(32), snapshots: ONE, records_per_page: ONE,
-        },
-    })?;
-    let _sealed = prepared.seal();
-    let address = ClusterAddress {
-        entity_type: checked(ClusterEntityType::new("prepared"))?,
-        entity: ClusterEntityId::from_stable(key(0)?),
-        shard: ClusterShardId::from_stable(key(1)?),
-    };
-    let request = ClusterRequestId::from_stable(key(2)?);
     let reserve = |bytes: &[u8]| {
         let mut payload = checked(store.reserve_prepared_payload())?;
         checked(payload.extend_from_slice(bytes))?;
@@ -272,7 +251,7 @@ fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<
         checked(store.accept_prepared_now(
             PreparedAcceptedRequest {
                 address: address.clone(),
-                id: request.clone(),
+                id: request,
                 idempotency_key: None,
                 accepted_at: UtcMillis::new(1),
                 policy: AcceptancePolicy {
@@ -287,7 +266,7 @@ fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<
         MessageAcceptance::Accepted { .. }
     ));
     let activate = |identity, start, expires| -> Result<_, String> {
-        let outcome = run(store.activate(
+        let outcome = run(&store.activate(
             address.clone(),
             ActivationId::from_stable(key(identity)?),
             UtcMillis::new(start),
@@ -353,4 +332,37 @@ fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<
     );
     assert_eq!(claim.payload.as_ref(), b"request");
     Ok(())
+}
+
+#[test]
+/// Verify refused prepared cluster claims leave the fenced attempt available for admission.
+fn prepared_cluster_claim_refusal_does_not_consume_a_fenced_attempt() -> Result<(), String> {
+    use effect::cluster::{
+        ClusterAddress, ClusterEntityId, ClusterEntityType, ClusterRequestId, ClusterShardId,
+        PreparedClusterActivationCapacity, PreparedClusterStoreCapacity,
+    };
+
+    let plan = checked(memory! {
+        total: 128 KiB, mode: prepared, metadata: work, partition work: 128 KiB,
+    })?;
+    let prepared = checked(plan.prepare())?;
+    let store = checked(effect::cluster! {
+        memory: &prepared, region: WORK,
+        store_capacity: PreparedClusterStoreCapacity {
+            activation: PreparedClusterActivationCapacity {
+                addresses: ONE, identity_bytes_per_address: Bytes::new(512),
+            },
+            records: ONE, chunks_per_record: ONE, observers_per_record: ONE,
+            identity_bytes_per_record: Bytes::new(512), identity_bytes_per_observer: Bytes::new(128),
+            payloads: TWO, bytes_per_payload: Bytes::new(32), snapshots: ONE, records_per_page: ONE,
+        },
+    })?;
+    let _sealed = prepared.seal();
+    let address = ClusterAddress {
+        entity_type: checked(ClusterEntityType::new("prepared"))?,
+        entity: ClusterEntityId::from_stable(key(0)?),
+        shard: ClusterShardId::from_stable(key(1)?),
+    };
+    let request = ClusterRequestId::from_stable(key(2)?);
+    verify_fenced_cluster_claim_recovery(&store, &address, request)
 }

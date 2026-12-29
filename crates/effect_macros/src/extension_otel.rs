@@ -103,6 +103,29 @@ fn expand_signal(
         );
         return fields.finish(output);
     }
+    if mode == "log_with" {
+        let storage = fields.take("storage")?;
+        let level = fields.take("level")?;
+        let target = fields.take("target")?;
+        let event_name = fields.take("event_name")?;
+        let attributes = if fields.contains("attributes") {
+            fields.take("attributes")?
+        } else {
+            quote!([] as [#path::KeyValue; 0])
+        };
+        return fields.finish(
+            quote!(#path::Otel::log_with_in(#storage, #level, #target, #event_name, #attributes)),
+        );
+    }
+    if mode == "record_metric" {
+        let storage = take_storage(&mut fields)?;
+        let sample = fields.take("sample")?;
+        let output = storage.map_or_else(
+            || quote!(#path::Otel::record_metric(#sample)),
+            |storage| quote!(#path::Otel::record_metric_in(#storage, #sample)),
+        );
+        return fields.finish(output);
+    }
     let storage = take_storage(&mut fields)?;
     let name = fields.take("name")?;
     let output = match (storage, fields.contains("attributes")) {
@@ -141,6 +164,9 @@ pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
             "attribute",
             "event",
             "log",
+            "log_with",
+            "record_metric",
+            "child_span",
             "current_context",
             "envelope",
             "close",
@@ -160,9 +186,12 @@ pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     }
     if matches!(
         mode.as_str(),
-        "current_context" | "envelope" | "tag" | "attribute" | "log" | "event"
+        "current_context" | "envelope" | "tag" | "attribute" | "log" | "log_with" | "record_metric" | "event"
     ) {
         return expand_signal(&mode, fields, &path);
+    }
+    if mode == "child_span" {
+        return child_span(fields, &path);
     }
     let storage = if mode == "instrumented_span" {
         None
@@ -184,6 +213,44 @@ pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
         );
     }
     span(fields, storage.as_ref(), &name, &path)
+}
+
+/// Construct a child sub-span with explicit target, kind, attributes, and body/effect.
+fn child_span(
+    mut fields: crate::domain_expand::Fields,
+    path: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let storage = fields.take("storage")?;
+    let name = fields.take("name")?;
+    let target = fields.take("target")?;
+    let body = match (fields.contains("body"), fields.contains("effect")) {
+        (true, false) => fields.transform("body", |expr, _| {
+            let syn::Expr::Block(block) = expr else {
+                return Err(syn::Error::new_spanned(expr, "otel child_span body must be braced"));
+            };
+            crate::extension_support::effect_body(&block.block.stmts, path)
+        })?,
+        (false, true) => fields.take("effect")?,
+        _ => {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "otel child_span requires exactly one of body or effect",
+            ));
+        }
+    };
+    let kind = if fields.contains("kind") {
+        fields.take("kind")?
+    } else {
+        quote!(#path::SpanKind::Internal)
+    };
+    let attributes = if fields.contains("attributes") {
+        fields.take("attributes")?
+    } else {
+        quote!([] as [#path::KeyValue; 0])
+    };
+    fields.finish(
+        quote!(#path::Otel::child_span_in(#storage, #name, #target, #kind, #attributes, #body)),
+    )
 }
 
 /// Construct an instrumented span from the selected name, options and body callback.

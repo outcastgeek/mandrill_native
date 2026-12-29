@@ -394,7 +394,7 @@ impl<E: Send + 'static> Scope<E> {
         }
     }
     #[cfg(test)]
-    fn new_inner(finalizers: FinalizerBatch<E>) -> Inner<E> {
+    const fn new_inner(finalizers: FinalizerBatch<E>) -> Inner<E> {
         Inner {
             state: StateLock::System(Mutex::new(Self::new_state(finalizers))),
             changed: Event::new(),

@@ -14,7 +14,7 @@ use crate::abi::{
 };
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, RegionalHandleTable, RegionalMap, RegionalVec, map_memory_status};
-use crate::http_helpers::{encode_url_part, format_url, string_scalar};
+use crate::http_helpers::{encode_url_part, format_url, http_status_class, string_scalar};
 use crate::memory::REGION_SERVER;
 use crate::otel::OtelState;
 use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask, race_futures};
@@ -25,19 +25,27 @@ use effect::memory::{
 };
 use effect::{
     AsyncQueue, Cancellation, Deferred, Effect, EffectConstruction, EffectEnvironment, Exit,
-    Logger, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool, PreparedDeferred,
+    GaugeValue, LogLevel, Logger, MetricKind, MetricValue, PanicMessageOverflow,
+    PreparedAdmissionError, PreparedCleanupConfig, PreparedCleanupPool, PreparedDeferred,
     PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
-    PreparedScopedExecution, PreparedSemaphore, QueueCapacity, QueueError, QueueShutdown,
-    ResourceValue, SpanOutcome, Tracer, WebSocketConnection, WebSocketError, WebSocketLimits,
-    WebSocketMemory, WebSocketMemoryCapacity, WebSocketMessage, WebSocketMetadataCapacity,
-    WebSocketMetadataMemory, WebSocketReceive, effect, effect_future, effect_map,
-    effect_map_error, effect_recover, effect_scope, effect_sync, effect_try_blocking,
+    PreparedProviderAdmission, PreparedScopedExecution, PreparedSemaphore, QueueCapacity,
+    QueueError, QueueShutdown, ResourceValue, SpanOutcome, Tracer, WebSocketConnection,
+    WebSocketError, WebSocketLimits, WebSocketMemory, WebSocketMemoryCapacity, WebSocketMessage,
+    WebSocketMetadataCapacity, WebSocketMetadataMemory, WebSocketReceive, effect, effect_future,
+    effect_map, effect_map_error, effect_recover, effect_scope, effect_sync, effect_try_blocking,
     effect_try_future, effect_try_sync,
 };
-use effect_otel::server::{PreparedRequestSpan, RequestHooks, RequestObservation};
-use effect_otel::{KeyValue, Level, NativeError, Otel, OtelBackend, Propagation, otel};
+use effect_otel::server::{
+    PreparedRequestSpan, RequestObservation, RequestPhase, phase_attr, phase_span_in,
+    record_client_disconnect, record_encoded_body_size, record_http_route,
+    record_http_route_shared, record_response_status, record_ttfb,
+};
+use effect_otel::{KeyValue, NativeError, Otel, OtelBackend, Propagation, otel};
+use effect_tracing::SinkFieldValue;
+use effect_server_web::observability::Observability;
 use effect_server::native::axum::Router as AxumRouter;
 use effect_server::native::axum::body::{Body, to_bytes};
+use effect_server::native::axum::extract::MatchedPath;
 use effect_server::native::bytes::Bytes;
 use effect_server::native::headers::ETag;
 use effect_server::native::http::header::{
@@ -77,7 +85,7 @@ use std::pin::{Pin, pin};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default HTTP request body cap when `WebRequestHooks` has not been configured.
 const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -144,6 +152,11 @@ pub trait WebRequestHooks: Send + Sync + 'static {
     fn extra_routes_version(&self) -> u64 {
         0
     }
+    /// Optional `effect_server_web::observability::Observability` configuration
+    /// `(core_span_name, max_concurrent_spans)` from `ObservabilitySubsystem`.
+    fn observability_config(&self) -> Option<(String, u32)> {
+        None
+    }
 }
 
 /// Parameters for `ServerState::reverse_route_full`.
@@ -166,11 +179,53 @@ pub struct SyntheticHttpRequest<'a> {
     pub body: &'a [u8],
 }
 
+/// Fixed-capacity stack route template stored in [`OnExitRecord`] (zero per-request heap allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteTemplate {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl RouteTemplate {
+    fn from_str_trunc(s: &str) -> Self {
+        let mut fmt = StackFmt::<96>::new();
+        let _ = fmt.write_str(s);
+        let text = fmt.as_str().as_bytes();
+        let mut buf = [0_u8; 96];
+        if let Some(dst) = buf.get_mut(..text.len()) {
+            dst.copy_from_slice(text);
+        }
+        Self {
+            buf,
+            len: text.len(),
+        }
+    }
+
+    fn wildcard() -> Self {
+        Self::from_str_trunc("/*")
+    }
+
+    /// Borrow the normalized matched route template (or `"/*"` when unmatched).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or("/*")
+    }
+}
+
+impl std::fmt::Display for RouteTemplate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Audit entry captured by `ServerPolicy::on_exit` (and synthetic post-commit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnExitRecord {
-    pub method: String,
-    pub path: String,
+    pub method: &'static str,
+    pub path: RouteTemplate,
     pub outcome: &'static str,
     pub body_outcome: &'static str,
     pub committed: bool,
@@ -195,6 +250,7 @@ struct RequestMetaExt {
     trace_span_id: u64,
     server_port: u16,
     peer_addr: Option<SocketAddr>,
+    started_at: Option<Instant>,
 }
 
 /// Extension linking an authorized WebSocket request to its `conn_id` inside `session`.
@@ -761,6 +817,7 @@ struct RegisteredRoute {
     route_id: u32,
     flags: u32,
     name: String,
+    pattern: Arc<str>,
     method: String,
     capture_names: Vec<String>,
     segments: Vec<RouteSegment>,
@@ -800,6 +857,7 @@ impl RegisteredRoute {
             route_id,
             flags,
             name: name.to_owned(),
+            pattern: Arc::from(pattern),
             method: method.to_owned(),
             capture_names,
             segments,
@@ -984,7 +1042,7 @@ enum StreamItem {
 enum OutboundWsCmd {
     Text(String),
     Binary(Vec<u8>),
-    Close,
+    Close(u16, String),
 }
 
 enum ClResponse {
@@ -1117,8 +1175,19 @@ trait HttpServerEnv:
         _storage: &EffectConstruction<Self, HttpBridgeError>,
         srv: Server<HttpBridgeError, Self>,
         _propagation: Option<Propagation>,
+        _core: &Arc<SharedServerCore>,
+        _obs_cfg: Option<(String, u32)>,
     ) -> BridgeResult<Server<HttpBridgeError, Self>> {
         Ok(srv)
+    }
+
+    fn wrap_phase_span<A: Send + 'static>(
+        _storage: Option<&EffectConstruction<Self, HttpBridgeError>>,
+        _phase: RequestPhase,
+        _attrs: Arc<[KeyValue]>,
+        program: Effect<A, HttpBridgeError, Self>,
+    ) -> Effect<A, HttpBridgeError, Self> {
+        program
     }
 }
 
@@ -1167,11 +1236,25 @@ impl HttpServerEnv for OtelServerEnv {
         storage: &EffectConstruction<Self, HttpBridgeError>,
         srv: Server<HttpBridgeError, Self>,
         propagation: Option<Propagation>,
+        core: &Arc<SharedServerCore>,
+        obs_cfg: Option<(String, u32)>,
     ) -> BridgeResult<Server<HttpBridgeError, Self>> {
         if let Some(prop) = propagation {
-            install_otel_server_hooks(mem, storage, srv, prop)
+            install_otel_server_hooks(mem, storage, srv, prop, Arc::clone(core), obs_cfg)
         } else {
             Ok(srv)
+        }
+    }
+
+    fn wrap_phase_span<A: Send + 'static>(
+        storage: Option<&EffectConstruction<Self, HttpBridgeError>>,
+        phase: RequestPhase,
+        attrs: Arc<[KeyValue]>,
+        program: Effect<A, HttpBridgeError, Self>,
+    ) -> Effect<A, HttpBridgeError, Self> {
+        match storage {
+            Some(s) => phase_span_in(s, phase, "effect_server::pipeline", attrs, program),
+            None => program,
         }
     }
 }
@@ -1183,6 +1266,9 @@ struct LiveServer {
     extra_routes_version: u64,
     otel_active: bool,
     port: u16,
+    listen_addr: SocketAddr,
+    max_conns: u64,
+    is_live: bool,
     synth_dispatched: usize,
     synth_max_dispatches: usize,
     stop_signal: Cancellation,
@@ -1212,6 +1298,8 @@ struct SharedServerCore {
     synthetic_tasks: RegionalHandleTable<TrackedTask>,
     next_req_id: AtomicU64,
     bound_port: AtomicU64,
+    in_flight_requests: AtomicU64,
+    ws_active_conns: AtomicU64,
     shutting_down: AtomicBool,
 }
 
@@ -1260,6 +1348,7 @@ fn parse_unix_secs_time(secs: i64) -> SystemTime {
 }
 
 fn evaluate_validators_short_circuit(
+    core: &SharedServerCore,
     validators: &ResourceValidators,
     method: &Method,
     headers: &HeaderMap,
@@ -1267,6 +1356,12 @@ fn evaluate_validators_short_circuit(
     match validators.evaluate_headers(method, headers) {
         Ok(ConditionalOutcome::Proceed) => None,
         Ok(ConditionalOutcome::NotModified) => {
+            core.env.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect_server::validators",
+                "http.precondition.not_modified",
+                &[("status", SinkFieldValue::I64(304))],
+            );
             let mut resp = http::Response::new(Body::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             validators.write(resp.headers_mut());
@@ -1351,6 +1446,25 @@ impl SharedServerCore {
         })
     }
 
+    fn route_pattern_for(&self, route_id: u32) -> Option<Arc<str>> {
+        if route_id == 0 {
+            return None;
+        }
+        self.routes.with_slice(|list| {
+            list.iter()
+                .find(|r| r.route_id == route_id)
+                .map(|r| Arc::clone(&r.pattern))
+        })
+    }
+
+    fn record_matched_route_on_request(&self, req: &Request, route_id: u32) {
+        if let Some(pattern) = self.route_pattern_for(route_id) {
+            record_http_route_shared(req, pattern);
+        } else {
+            record_http_route(req, "/*");
+        }
+    }
+
     fn resolve_validators(&self, route_id: u32) -> Option<ResourceValidators> {
         if let Some(v) = self
             .route_validators
@@ -1432,8 +1546,8 @@ impl SharedServerCore {
 
     fn record_on_exit(
         &self,
-        method: String,
-        path: String,
+        method: &'static str,
+        path: RouteTemplate,
         outcome: &'static str,
         body_outcome: &'static str,
         committed: bool,
@@ -1514,11 +1628,20 @@ impl SharedServerCore {
         };
         let auth_core = Arc::clone(self);
         let route_id = reg.route_id;
+        let auth_storage = scope.storage.try_clone().ok();
         let policy = WebSocketPolicy::new(
             &resources,
             &ws.upgrades,
             ws_opts,
-            move |req: Request| authorize_ws_request::<R>(&auth_core, req, route_id),
+            move |req: Request| {
+                let st = auth_storage.as_ref().and_then(|s| s.try_clone().ok());
+                R::wrap_phase_span(
+                    st.as_ref(),
+                    RequestPhase::Auth,
+                    Arc::from([KeyValue::new("ws.upgrade", true)]),
+                    authorize_ws_request::<R>(&auth_core, req, route_id),
+                )
+            },
             HttpBridgeError::WebSocket,
             HttpBridgeError::Server,
         )
@@ -1539,24 +1662,31 @@ impl SharedServerCore {
         mut r: Router<HttpBridgeError, R>,
         routes: &[RegisteredRoute],
         reg: &RegisteredRoute,
+        phase_storage: Option<&EffectConstruction<R, HttpBridgeError>>,
     ) -> BridgeResult<Router<HttpBridgeError, R>> {
         let method_set = parse_method_set(&reg.method)?;
         let eff_route = RegisteredRoute::build_effect_route(&reg.segments)?;
         let core = Arc::clone(self);
         let route_id = reg.route_id;
         let cap_names = Arc::new(reg.capture_names.clone());
+        let st_main = phase_storage.and_then(|s| s.try_clone().ok());
         r = router! {
             source: r,
             methods(method_set.clone(), eff_route, move |vals: Vec<String>| {
                 let pairs: Vec<(String, String)> = cap_names.iter().cloned().zip(vals).collect();
-                make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+                make_cl_endpoint::<R>(
+                    Arc::clone(&core),
+                    route_id,
+                    pairs,
+                    st_main.as_ref().and_then(|s| s.try_clone().ok()),
+                )
             }),
         }
         .map_err(|err| map_server_config_error(&err))?;
         if (reg.flags & MANDRILL_ROUTE_FLAG_TRAVERSE) == 0 {
             return Ok(r);
         }
-        self.mount_traverse_variants(r, routes, reg, method_set)
+        self.mount_traverse_variants(r, routes, reg, method_set, phase_storage)
     }
 
     fn mount_traverse_variants<R: HttpServerEnv>(
@@ -1565,6 +1695,7 @@ impl SharedServerCore {
         routes: &[RegisteredRoute],
         reg: &RegisteredRoute,
         method_set: HttpMethodSet,
+        phase_storage: Option<&EffectConstruction<R, HttpBridgeError>>,
     ) -> BridgeResult<Router<HttpBridgeError, R>> {
         let route_id = reg.route_id;
         if let Some((RouteSegment::CatchAll(tail_name), prefix_segs)) = reg.segments.split_last() {
@@ -1579,13 +1710,19 @@ impl SharedServerCore {
                     let core = Arc::clone(self);
                     let cap_names = Arc::new(reg.capture_names.clone());
                     let tail = tail_name.clone();
+                    let st_var = phase_storage.and_then(|s| s.try_clone().ok());
                     r = router! {
                         source: r,
                         methods(method_set.clone(), variant, move |vals: Vec<String>| {
                             let mut pairs: Vec<(String, String)> =
                                 cap_names.iter().cloned().zip(vals).collect();
                             pairs.push((tail.clone(), String::new()));
-                            make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+                            make_cl_endpoint::<R>(
+                                Arc::clone(&core),
+                                route_id,
+                                pairs,
+                                st_var.as_ref().and_then(|s| s.try_clone().ok()),
+                            )
                         }),
                     }
                     .map_err(|err| map_server_config_error(&err))?;
@@ -1599,12 +1736,18 @@ impl SharedServerCore {
                 let mut names = reg.capture_names.clone();
                 names.push(String::from("subpath"));
                 let cap_names = Arc::new(names);
+                let st_trav = phase_storage.and_then(|s| s.try_clone().ok());
                 r = router! {
                     source: r,
                     methods(method_set, trav_route, move |vals: Vec<String>| {
                         let pairs: Vec<(String, String)> =
                             cap_names.iter().cloned().zip(vals).collect();
-                        make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+                        make_cl_endpoint::<R>(
+                            Arc::clone(&core),
+                            route_id,
+                            pairs,
+                            st_trav.as_ref().and_then(|s| s.try_clone().ok()),
+                        )
                     }),
                 }
                 .map_err(|err| map_server_config_error(&err))?;
@@ -1624,13 +1767,14 @@ impl SharedServerCore {
             if (reg.flags & MANDRILL_ROUTE_FLAG_WEBSOCKET) != 0 {
                 r = self.mount_ws_route(r, reg, scope)?;
             } else {
-                r = self.mount_http_route(r, &routes, reg)?;
+                r = self.mount_http_route(r, &routes, reg, Some(&scope.storage))?;
             }
         }
         let fallback_core = Arc::clone(self);
+        let fallback_st = scope.storage.try_clone().ok();
         router! {
             source: r,
-            fallback(make_cl_endpoint::<R>(fallback_core, 0, Vec::new())),
+            fallback(make_cl_endpoint::<R>(fallback_core, 0, Vec::new(), fallback_st)),
         }
         .map_err(|err| map_server_config_error(&err))
     }
@@ -1690,7 +1834,19 @@ impl SharedServerCore {
                     BodyLimit::new(NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN));
                 match req.read_bytes(limit).await {
                     Ok(b) => Ok(b.to_vec()),
-                    Err(ServerError::Limit(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(ServerError::Limit(_)) => {
+                        let limit_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+                        core.env.otel_emit_borrowed(
+                            LogLevel::Warn,
+                            "effect_server::input",
+                            "http.body.rejected",
+                            &[
+                                ("status", SinkFieldValue::I64(413)),
+                                ("limit_bytes", SinkFieldValue::I64(limit_i64)),
+                            ],
+                        );
+                        Err(StatusCode::PAYLOAD_TOO_LARGE)
+                    }
                     Err(_) => Ok(Vec::new()),
                 }
             },
@@ -1768,6 +1924,35 @@ impl SharedServerCore {
         Ok((req_id, event, responder, synth, live_guard))
     }
 
+    async fn await_synth_cl_response(
+        &self,
+        req: &Request,
+        req_id: u64,
+        synth: SynthRequestExt,
+        responder: Deferred<ClResponse, MandrillStatus>,
+        event: MandrillEvent,
+    ) -> Result<Exit<ClResponse, MandrillStatus>, StatusCode> {
+        let synth_op_id = crate::event_ring::HTTP_SYNTH_OP_BASE | req_id;
+        let _ = synth.ready_gate.publish_now(Exit::Success(()));
+        let c = self.reserve_request_cancel(req)?;
+        let res = match race_futures(
+            self.env.await_deferred(&responder, c),
+            self.env.event_ring.push_async(&self.env, event),
+        )
+        .await
+        {
+            Either::Left(exit) => exit,
+            Either::Right(Ok(())) => {
+                self.env.event_ring.mark_inflight_awaiting_cl(synth_op_id);
+                let c2 = self.reserve_request_cancel(req)?;
+                self.env.await_deferred(&responder, c2).await
+            }
+            Either::Right(Err(_)) => Exit::Fail(MandrillStatus::Closed),
+        };
+        self.env.event_ring.mark_inflight_running(synth_op_id);
+        Ok(res)
+    }
+
     fn dispatch_cl_request_effect<R: HttpServerEnv>(
         self: &Arc<Self>,
         req: Request,
@@ -1797,42 +1982,44 @@ impl SharedServerCore {
                     Err(st) => return fail_status_effect(st),
                 };
                 let (req_id, event, responder, synth, live_guard) = reg;
+                let live_op_id = live_guard
+                    .as_ref()
+                    .map(|_| crate::event_ring::HTTP_LIVE_OP_BASE | req_id);
                 let core = Arc::clone(&core);
                 effect_try_future! {
                     once;
                     body: move |_cancel| async move {
                         let _guard = live_guard;
+                        if let Some(op_id) = live_op_id {
+                            core.env.event_ring.mark_inflight_running(op_id);
+                        }
                         let outcome = if let Some(s) = synth {
-                            let _ = s.ready_gate.publish_now(Exit::Success(()));
-                            let c = core.reserve_request_cancel(&req)?;
-                            match race_futures(
-                                core.env.await_deferred(&responder, c),
-                                core.env.event_ring.push_async(event),
-                            )
-                            .await
-                            {
-                                Either::Left(exit) => exit,
-                                Either::Right(Ok(())) => {
-                                    let c2 = core.reserve_request_cancel(&req)?;
-                                    core.env.await_deferred(&responder, c2).await
-                                }
-                                Either::Right(Err(_)) => Exit::Fail(MandrillStatus::Closed),
-                            }
+                            core.await_synth_cl_response(&req, req_id, s, responder, event).await?
                         } else {
                             let pushed = match req.cancellation().try_cancelled() {
                                 Ok(cancelled) => matches!(
-                                    race_futures(core.env.event_ring.push_async(event), cancelled).await,
+                                    race_futures(
+                                        core.env.event_ring.push_async(&core.env, event),
+                                        cancelled,
+                                    )
+                                    .await,
                                     Either::Left(Ok(()))
                                 ),
-                                Err(_) => core.env.event_ring.push_async(event).await.is_ok(),
+                                Err(_) => core.env.event_ring.push_async(&core.env, event).await.is_ok(),
                             };
                             if !pushed {
                                 let _ = core.active_requests.remove(&req_id);
                                 return Err(StatusCode::SERVICE_UNAVAILABLE);
                             }
+                            if let Some(op_id) = live_op_id {
+                                core.env.event_ring.mark_inflight_awaiting_cl(op_id);
+                            }
                             let c = core.reserve_request_cancel(&req)?;
                             core.env.await_deferred(&responder, c).await
                         };
+                        if let Some(op_id) = live_op_id {
+                            core.env.event_ring.mark_inflight_running(op_id);
+                        }
                         let _ = core.active_requests.remove(&req_id);
                         match outcome {
                             Exit::Success(cl_resp) => Ok((req_id, cl_resp)),
@@ -1853,17 +2040,24 @@ impl SharedServerCore {
         req: Request,
         route_id: u32,
         captures: Vec<(String, String)>,
+        phase_storage: Option<EffectConstruction<R, HttpBridgeError>>,
     ) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
+        self.record_matched_route_on_request(&req, route_id);
         let is_synthetic = req.with_extensions(|ext| ext.get::<SynthRequestExt>().is_some());
         if let Some(validators) = self.resolve_validators(route_id)
             && let Some(short_resp) =
-                evaluate_validators_short_circuit(&validators, req.method(), req.headers())
+                evaluate_validators_short_circuit(&self, &validators, req.method(), req.headers())
         {
             return effect_sync! { once; body: move || reply! { native(short_resp) }, };
         }
         let hooks = self.web_hooks.with(|v| v.clone());
         let req_info = Arc::new(RequestReplyMeta::from_request(&req, is_synthetic));
-        let pre_check = precheck_web_hooks_effect::<R>(hooks.clone(), Arc::clone(&req_info));
+        let pre_check = R::wrap_phase_span(
+            phase_storage.as_ref(),
+            RequestPhase::Ingress,
+            Arc::from([]),
+            precheck_web_hooks_effect::<R>(hooks.clone(), Arc::clone(&req_info)),
+        );
         let core_dispatch = Arc::clone(&self);
         effect! {
             bind;
@@ -1875,7 +2069,8 @@ impl SharedServerCore {
                 let Ok(req_cloned) = req.try_clone() else {
                     return native_status_reply_effect(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                let dispatch = effect_map_error! {
+                let req_for_telemetry = req.try_clone().ok();
+                let raw_dispatch = effect_map_error! {
                     program: effect_recover! {
                         program: effect_map! {
                             program: core_dispatch.dispatch_cl_request_effect::<R>(
@@ -1892,17 +2087,31 @@ impl SharedServerCore {
                         HttpBridgeError::Server(ServerError::Invalid(st.as_str().to_owned()))
                     },
                 };
+                let dispatch = R::wrap_phase_span(
+                    phase_storage.as_ref(),
+                    RequestPhase::Handler,
+                    Arc::from([]),
+                    raw_dispatch,
+                );
                 let (core_reply, hooks, req_info) =
                     (Arc::clone(&core_dispatch), hooks.clone(), Arc::clone(&req_info));
+                let body_storage = phase_storage.as_ref().and_then(|s| s.try_clone().ok());
                 effect! {
                     bind;
                     program: dispatch,
                     body: move |settled| {
-                        settle_cl_reply_effect::<R>(
+                        let reply_eff = settle_cl_reply_effect::<R>(
                             Arc::clone(&core_reply),
                             hooks.clone(),
                             Arc::clone(&req_info),
+                            req_for_telemetry.as_ref().and_then(|r| r.try_clone().ok()),
                             settled,
+                        );
+                        R::wrap_phase_span(
+                            body_storage.as_ref(),
+                            RequestPhase::BodyStream,
+                            Arc::from([]),
+                            reply_eff,
                         )
                     },
                 }
@@ -1980,15 +2189,28 @@ fn precheck_web_hooks_effect<R: HttpServerEnv>(
     }
 }
 
+fn record_bytes_reply_telemetry(req: Option<&Request>, status: StatusCode, body_len: usize) {
+    if let Some(req) = req {
+        record_response_status(req, status.as_u16());
+        record_encoded_body_size(req, u64::try_from(body_len).unwrap_or(u64::MAX));
+    }
+}
+
 fn settle_cl_reply_effect<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     hooks: Option<Arc<dyn WebRequestHooks>>,
     info: Arc<RequestReplyMeta>,
+    req_telemetry: Option<Request>,
     settled: Result<(u64, ClResponse), StatusCode>,
 ) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
     let (req_id, cl_resp) = match settled {
         Ok(pair) => pair,
-        Err(status) => return native_status_reply_effect(status),
+        Err(status) => {
+            if let Some(ref req) = req_telemetry {
+                record_response_status(req, status.as_u16());
+            }
+            return native_status_reply_effect(status);
+        }
     };
     match cl_resp {
         ClResponse::Bytes { status, headers, content_type, body, trailers, cookies } => {
@@ -2013,6 +2235,7 @@ fn settle_cl_reply_effect<R: HttpServerEnv>(
                             &mut body,
                         )
                         .await;
+                        record_bytes_reply_telemetry(req_telemetry.as_ref(), status, body.len());
                         Ok(build_bytes_reply(status, headers, &content_type, body, trailers, cookies))
                     },
                     on_error: core::convert::identity,
@@ -2020,14 +2243,31 @@ fn settle_cl_reply_effect<R: HttpServerEnv>(
             } else {
                 effect_sync! {
                     once;
-                    body: move || build_bytes_reply(status, headers, &content_type, body, trailers, cookies),
+                    body: move || {
+                        record_bytes_reply_telemetry(req_telemetry.as_ref(), status, body.len());
+                        build_bytes_reply(status, headers, &content_type, body, trailers, cookies)
+                    },
                 }
             }
         }
         ClResponse::Stream { status, flags, headers, content_type, rx } => {
             effect_sync! {
                 once;
-                body: move || build_stream_reply(core, req_id, status, flags, headers, &content_type, rx),
+                body: move || {
+                    if let Some(ref req) = req_telemetry {
+                        record_response_status(req, status.as_u16());
+                    }
+                    build_stream_reply(StreamReplySpec {
+                        core,
+                        req_id,
+                        status,
+                        flags,
+                        headers,
+                        content_type,
+                        rx,
+                        req_telemetry,
+                    })
+                },
             }
         }
         ClResponse::File { path, opened_file, content_type, headers } => {
@@ -2268,9 +2508,10 @@ fn authorize_ws_request<R: HttpServerEnv>(
     req: Request,
     route_id: u32,
 ) -> Effect<(), HttpBridgeError, R> {
+    core.record_matched_route_on_request(&req, route_id);
     if let Some(validators) = core.resolve_validators(route_id)
         && let Some(short_resp) =
-            evaluate_validators_short_circuit(&validators, req.method(), req.headers())
+            evaluate_validators_short_circuit(core, &validators, req.method(), req.headers())
     {
         return effect_try_sync! {
             once;
@@ -2327,7 +2568,7 @@ fn ws_outbound_effect<R: HttpServerEnv>(
         OutboundWsCmd::Binary(bin) => socket
             .with(|c| c.send::<R>(WebSocketMessage::Binary(bin.into())))
             .ok(),
-        OutboundWsCmd::Close => socket.with(WebSocketConnection::close::<R>).ok(),
+        OutboundWsCmd::Close(_, _) => socket.with(WebSocketConnection::close::<R>).ok(),
     }
 }
 
@@ -2363,10 +2604,10 @@ fn ws_emit_payload_effect<R: HttpServerEnv>(
             };
             let pushed = match cancel.try_cancelled() {
                 Ok(cancelled) => matches!(
-                    race_futures(core.env.event_ring.push_async(ev), cancelled).await,
+                    race_futures(core.env.event_ring.push_async(&core.env, ev), cancelled).await,
                     Either::Left(Ok(()))
                 ),
-                Err(_) => core.env.event_ring.push_async(ev).await.is_ok(),
+                Err(_) => core.env.event_ring.push_async(&core.env, ev).await.is_ok(),
             };
             if !pushed && aux_id > 0 {
                 let _ = core.env.payloads.release(aux_id);
@@ -2385,7 +2626,42 @@ fn ws_register_outbound(core: &SharedServerCore, conn_id: u64) -> Option<AsyncQu
     core.active_ws
         .insert_in(alloc, core.env.handle_capacity(), conn_id, outbound.clone(), "active_ws")
         .ok()?;
+    let active = core.ws_active_conns.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    let active_f64 = f64::from(u32::try_from(active).unwrap_or(u32::MAX));
+    core.env.otel_record_metric_once(
+        "ws_active_connections",
+        MetricKind::Gauge,
+        &[],
+        MetricValue::Gauge(GaugeValue::Float(active_f64)),
+    );
     Some(outbound)
+}
+
+fn emit_ws_closed_telemetry(core: &SharedServerCore, conn_id: u64, close_code: u16, reason: &str) {
+    let prev = core.ws_active_conns.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
+    let remaining = prev.map_or(0, |n| n.saturating_sub(1));
+    let rem_f64 = f64::from(u32::try_from(remaining).unwrap_or(u32::MAX));
+    core.env.otel_record_metric_once(
+        "ws_active_connections",
+        MetricKind::Gauge,
+        &[],
+        MetricValue::Gauge(GaugeValue::Float(rem_f64)),
+    );
+    let is_abnormal = close_code != 1000 && close_code != 1001;
+    let level = if is_abnormal { LogLevel::Warn } else { LogLevel::Debug };
+    let conn_i64 = i64::try_from(conn_id).unwrap_or(i64::MAX);
+    core.env.otel_emit_borrowed(
+        level,
+        "effect_server::ws",
+        "ws.closed",
+        &[
+            ("conn", SinkFieldValue::I64(conn_i64)),
+            ("close_code", SinkFieldValue::I64(i64::from(close_code))),
+            ("reason", SinkFieldValue::Str(reason)),
+        ],
+    );
 }
 
 fn emit_disconnect_effect<E: Send + 'static, R: HttpServerEnv>(
@@ -2415,13 +2691,78 @@ fn emit_disconnect_effect<E: Send + 'static, R: HttpServerEnv>(
                     ..MandrillEvent::empty()
                 };
                 let _ = await_with_prepared_timeout(
-                    core.env.event_ring.push_async(ev),
+                    core.env.event_ring.push_async(&core.env, ev),
                     sleep,
                     timer_cancel,
                 )
                 .await;
             }
         },
+    }
+}
+
+async fn drive_ws_session_loop<R: HttpServerEnv>(
+    core: &Arc<SharedServerCore>,
+    socket: &ResourceValue<WebSocketConnection>,
+    outbound: &AsyncQueue<OutboundWsCmd>,
+    conn_id: u64,
+    env: &Arc<R>,
+    ctx: &effect::NativeContext,
+) -> (bool, u16, String) {
+    loop {
+        let Ok(recv_eff) = socket.with(WebSocketConnection::receive::<R>) else {
+            return (false, 1006, String::from("receive_unavailable"));
+        };
+        let mut recv_fut = pin!(effect! {
+            run_in_context; context: ctx, program: recv_eff, environment: Arc::clone(env),
+        });
+        loop {
+            let Ok(step_cancel) = core.reserve_request_cancel(env.request()) else {
+                return (false, 1006, String::from("cancel_unavailable"));
+            };
+            match race_futures(core.env.take_queue(outbound, step_cancel), &mut recv_fut).await {
+                Either::Left(Exit::Success(OutboundWsCmd::Close(ws_code, reason))) => {
+                    return (true, ws_code, reason);
+                }
+                Either::Left(Exit::Success(cmd)) => {
+                    let Some(send_eff) = ws_outbound_effect::<R>(socket, cmd) else {
+                        return (false, 1006, String::from("send_unavailable"));
+                    };
+                    let sent = effect! {
+                        run_in_context; context: ctx, program: send_eff, environment: Arc::clone(env),
+                    }
+                    .await;
+                    if !matches!(sent, Exit::Success(())) {
+                        return (false, 1006, String::from("send_failed"));
+                    }
+                }
+                Either::Right(Exit::Success(WebSocketReceive::Closed(info))) => {
+                    let reason = info
+                        .description
+                        .as_ref()
+                        .map_or_else(String::new, |d| String::from(d.as_ref()));
+                    return (false, info.status.unwrap_or(1000), reason);
+                }
+                Either::Right(Exit::Fail(WebSocketError::MessageTooLarge { .. })) => {
+                    return (false, 1009, String::from("message_too_big"));
+                }
+                Either::Left(_)
+                | Either::Right(
+                    Exit::Fail(_)
+                    | Exit::Die(_)
+                    | Exit::Interrupted
+                    | Exit::FinalizationFailed(_),
+                ) => return (false, 1006, String::from("abnormal_closure")),
+                Either::Right(Exit::Success(WebSocketReceive::Message(msg))) => {
+                    let emit_eff = ws_emit_payload_effect::<R>(Arc::clone(core), conn_id, msg);
+                    let _ = effect! {
+                        run_in_context; context: ctx, program: emit_eff, environment: Arc::clone(env),
+                    }
+                    .await;
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2439,60 +2780,18 @@ fn run_ws_session_body<R: HttpServerEnv>(
         let Some(outbound) = ws_register_outbound(&core, conn_id) else {
             return Exit::Success(());
         };
-        let mut pending_close = false;
-        'session: loop {
-            let Ok(recv_eff) = socket.with(WebSocketConnection::receive::<R>) else {
-                break;
-            };
-            let mut recv_fut = pin!(effect! {
-                run_in_context; context: ctx, program: recv_eff, environment: Arc::clone(&env),
-            });
-            loop {
-                let Ok(step_cancel) = core.reserve_request_cancel(env.request()) else {
-                    break 'session;
-                };
-                match race_futures(core.env.take_queue(&outbound, step_cancel), &mut recv_fut).await {
-                    Either::Left(Exit::Success(OutboundWsCmd::Close)) => {
-                        pending_close = true;
-                        break 'session;
-                    }
-                    Either::Left(Exit::Success(cmd)) => {
-                        let Some(send_eff) = ws_outbound_effect::<R>(&socket, cmd) else {
-                            break 'session;
-                        };
-                        let sent = effect! {
-                            run_in_context; context: ctx, program: send_eff, environment: Arc::clone(&env),
-                        }
-                        .await;
-                        if !matches!(sent, Exit::Success(())) {
-                            break 'session;
-                        }
-                    }
-                    Either::Left(_)
-                    | Either::Right(
-                        Exit::Success(WebSocketReceive::Closed(_))
-                        | Exit::Fail(_)
-                        | Exit::Die(_)
-                        | Exit::Interrupted
-                        | Exit::FinalizationFailed(_),
-                    ) => break 'session,
-                    Either::Right(Exit::Success(WebSocketReceive::Message(msg))) => {
-                        let emit_eff = ws_emit_payload_effect::<R>(Arc::clone(&core), conn_id, msg);
-                        let _ = effect! {
-                            run_in_context; context: ctx, program: emit_eff, environment: Arc::clone(&env),
-                        }
-                        .await;
-                        break;
-                    }
-                }
-            }
-        }
-        if pending_close && let Some(close_eff) = ws_outbound_effect::<R>(&socket, OutboundWsCmd::Close) {
+        let (pending_close, close_code, close_reason) =
+            drive_ws_session_loop(&core, &socket, &outbound, conn_id, &env, &ctx).await;
+        if pending_close
+            && let Some(close_eff) =
+                ws_outbound_effect::<R>(&socket, OutboundWsCmd::Close(close_code, String::new()))
+        {
             let _ = effect! {
                 run_in_context; context: ctx, program: close_eff, environment: Arc::clone(&env),
             }
             .await;
         }
+        emit_ws_closed_telemetry(&core, conn_id, close_code, &close_reason);
         let disc_eff = emit_disconnect_effect::<Infallible, R>(core, MandrillEventKind::WsDisconnect, conn_id, false);
         let _ = effect! { run_in_context; context: ctx, program: disc_eff, environment: env }.await;
         Exit::Success(())
@@ -2528,19 +2827,33 @@ fn drive_effect_ws_session<R: HttpServerEnv>(
     }
 }
 
-fn build_stream_reply<R: HttpServerEnv>(
+struct StreamReplySpec {
     core: Arc<SharedServerCore>,
     req_id: u64,
     status: StatusCode,
     flags: u16,
     headers: Vec<(String, String)>,
-    content_type: &str,
+    content_type: String,
     rx: AsyncQueue<StreamItem>,
-) -> Reply<HttpBridgeError, R> {
+    req_telemetry: Option<Request>,
+}
+
+fn build_stream_reply<R: HttpServerEnv>(spec: StreamReplySpec) -> Reply<HttpBridgeError, R> {
+    let StreamReplySpec {
+        core,
+        req_id,
+        status,
+        flags,
+        headers,
+        content_type,
+        rx,
+        req_telemetry,
+    } = spec;
     let rx = Arc::new(rx);
     let body_prog = stream! {
         body |writer| {
             let (core, rx) = (Arc::clone(&core), Arc::clone(&rx));
+            let req_disconnect = req_telemetry.as_ref().and_then(|r| r.try_clone().ok());
             loop {
                 let (core_wait, rx_wait) = (Arc::clone(&core), (*rx).clone());
                 let step = effect_try_future! {
@@ -2564,6 +2877,9 @@ fn build_stream_reply<R: HttpServerEnv>(
                         break;
                     }
                     StreamStep::Disconnected => {
+                        if let Some(ref req) = req_disconnect {
+                            record_client_disconnect(req);
+                        }
                         emit_disconnect_effect::<HttpBridgeError, R>(
                             Arc::clone(&core),
                             MandrillEventKind::HttpClientDisconnect,
@@ -2580,7 +2896,7 @@ fn build_stream_reply<R: HttpServerEnv>(
     };
     let is_sse = (flags & MANDRILL_RESPONSE_FLAG_SSE) != 0;
     let default_media = if is_sse { "text/event-stream; charset=utf-8" } else { "application/octet-stream" };
-    let media = resolve_media_header(content_type, default_media);
+    let media = resolve_media_header(&content_type, default_media);
     let body_reply = if is_sse { reply! { sse(body_prog) } } else { reply! { stream(body_prog, media) } };
     let final_reply = match BodyStatus::new(status) {
         Ok(bs) => reply! { status(bs); source(body_reply); },
@@ -2593,13 +2909,16 @@ fn make_cl_endpoint<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     route_id: u32,
     captures: Vec<(String, String)>,
+    phase_storage: Option<EffectConstruction<R, HttpBridgeError>>,
 ) -> effect_server::Endpoint<HttpBridgeError, R> {
     let captures = Arc::new(captures);
+    let phase_storage = Arc::new(phase_storage);
     endpoint! {
         let core = Arc::clone(&core);
         let captures = Arc::clone(&captures);
+        let st = phase_storage.as_ref().as_ref().and_then(|s| s.try_clone().ok());
         let req = server! { request; }?;
-        core.handle_request_effect::<R>(req, route_id, (*captures).clone())?
+        core.handle_request_effect::<R>(req, route_id, (*captures).clone(), st)?
     }
 }
 
@@ -2712,6 +3031,8 @@ impl ServerState {
                 synthetic_tasks: RegionalHandleTable::new(),
                 next_req_id: AtomicU64::new(1),
                 bound_port: AtomicU64::new(0),
+                in_flight_requests: AtomicU64::new(0),
+                ws_active_conns: AtomicU64::new(0),
                 shutting_down: AtomicBool::new(false),
             }),
             live: MetadataLock::new(None),
@@ -2726,8 +3047,10 @@ impl ServerState {
         });
     }
 
-    fn stop_server_instance(&self, mut server: LiveServer, emit_log: bool) {
-        let port = server.port;
+    fn stop_server_instance(&self, mut server: LiveServer) {
+        let is_live = server.is_live;
+        let addr = server.listen_addr;
+        let max_conns = server.max_conns;
         let _ = server.stop_signal.request();
         server.host.stop();
         let join_handle = server.join_handle.take();
@@ -2735,18 +3058,26 @@ impl ServerState {
         if let Some(join) = join_handle {
             self.core.env.join_task_sync(&join, Duration::from_secs(10));
         }
-        if emit_log {
-            let mut msg = StackFmt::<128>::new();
-            let _ = write!(msg, "listener stopped port={port}");
-            self.core
-                .env
-                .emit_subsystem_log(Level::DEBUG, "effect_server::host", msg.as_str());
+        if is_live {
+            let max_i64 = i64::try_from(max_conns).unwrap_or(i64::MAX);
+            let mut addr_buf = StackFmt::<64>::new();
+            let _ = write!(addr_buf, "{addr}");
+            self.core.env.otel_emit_borrowed(
+                LogLevel::Info,
+                "effect_server::host",
+                "http.listener.stopped",
+                &[
+                    ("addr", SinkFieldValue::Str(addr_buf.as_str())),
+                    ("tls", SinkFieldValue::Bool(false)),
+                    ("max_conns", SinkFieldValue::I64(max_i64)),
+                ],
+            );
         }
     }
 
     fn stop_synth_host(&self) {
         if let Some(synth) = self.synth_host.with(Option::take) {
-            self.stop_server_instance(synth, false);
+            self.stop_server_instance(synth);
         }
     }
 
@@ -2942,7 +3273,18 @@ impl ServerState {
             ctx,
             router_slot,
         )?;
-        let eff_server = R::install_otel_hooks(&rt.memory, &scope.storage, inert, propagation)?;
+        let obs_cfg = self
+            .core
+            .web_hooks
+            .with(|slot| slot.as_ref().and_then(|h| h.observability_config()));
+        let eff_server = R::install_otel_hooks(
+            &rt.memory,
+            &scope.storage,
+            inert,
+            propagation,
+            &self.core,
+            obs_cfg,
+        )?;
         let cleanup = scope
             .cleanup
             .try_clone()
@@ -2974,7 +3316,7 @@ impl ServerState {
     ) -> TrackedTask {
         let env_err = Arc::clone(&rt.env);
         let inflight = is_live_listener.then(|| {
-            let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+            let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
             crate::event_ring::InFlightGuard::begin_actor(
                 Arc::clone(&rt.env),
                 crate::event_ring::InFlightMeta {
@@ -3065,6 +3407,8 @@ impl ServerState {
             }
         };
         let port = bound_host.address.port();
+        let listen_addr = bound_host.address;
+        let max_conns = u64::try_from(scope.capacity.connections).unwrap_or(u64::MAX);
         Ok(LiveServer {
             host: bound_host,
             mounted_router,
@@ -3072,6 +3416,9 @@ impl ServerState {
             extra_routes_version: spec.extra_routes_version,
             otel_active,
             port,
+            listen_addr,
+            max_conns,
+            is_live: spec.is_live_listener,
             synth_dispatched: 0,
             synth_max_dispatches: scope.synth_max_dispatches,
             stop_signal,
@@ -3104,10 +3451,9 @@ impl ServerState {
             is_live_listener,
             observers: 1,
         };
-        if let Some((backend, propagation)) = self.core.otel.active_backend_and_propagation() {
-            let tracer = backend
-                .tracer()
-                .map_err(|e| (map_memory_status(e), "OTel server tracer control frame refused"))?;
+        if let Some((backend, tracer, propagation)) =
+            self.core.otel.active_backend_tracer_and_propagation()
+        {
             spec.observers = 2;
             self.start_host_typed::<OtelServerEnv>(rt, &spec, &Arc::new((backend, tracer)), Some(propagation))
         } else {
@@ -3155,12 +3501,23 @@ impl ServerState {
         self.stop_synth_host();
         let started = self.start_host_inner(rt, listen, true)?;
         let port = started.port;
+        let bound_addr = started.listen_addr;
+        let max_conns = i64::try_from(started.max_conns).unwrap_or(i64::MAX);
         if let Some(old) = self.live.with(|slot| slot.replace(started)) {
-            self.stop_server_instance(old, true);
+            self.stop_server_instance(old);
         }
-        let mut msg = StackFmt::<128>::new();
-        let _ = write!(msg, "listener started port={port}");
-        self.core.env.emit_subsystem_log(Level::DEBUG, "effect_server::host", msg.as_str());
+        let mut addr_buf = StackFmt::<64>::new();
+        let _ = write!(addr_buf, "{bound_addr}");
+        self.core.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_server::host",
+            "http.listener.started",
+            &[
+                ("addr", SinkFieldValue::Str(addr_buf.as_str())),
+                ("tls", SinkFieldValue::Bool(false)),
+                ("max_conns", SinkFieldValue::I64(max_conns)),
+            ],
+        );
         Ok(port)
     }
 
@@ -3204,6 +3561,7 @@ impl ServerState {
             trace_span_id,
             server_port: 0,
             peer_addr: None,
+            started_at: Some(Instant::now()),
         });
         exts.insert(ResponseHeaders::default());
         exts.insert(SynthRequestExt(Arc::new(SynthRequestExtInner {
@@ -3225,10 +3583,11 @@ impl ServerState {
             on_exit_gate,
             entered_boundary,
         });
+        let synth_op_id = crate::event_ring::HTTP_SYNTH_OP_BASE | req_id;
         let guard = crate::event_ring::InFlightGuard::begin(
             Arc::clone(&rt.env),
             crate::event_ring::InFlightMeta {
-                op_id: crate::event_ring::HTTP_SYNTH_OP_BASE | req_id,
+                op_id: synth_op_id,
                 subsystem: "http",
                 label: "synthetic_request",
                 resource_id: req_id,
@@ -3240,6 +3599,7 @@ impl ServerState {
         let env_run = Arc::clone(&rt.env);
         let task = rt.env.spawn_tracked_handle(async move {
             let _guard = guard;
+            env_run.event_ring.mark_inflight_running(synth_op_id);
             let _ = env_run.run_framed(synth_eff).await;
         });
         if let Err((st, msg, rejected_task)) =
@@ -3612,7 +3972,7 @@ impl ServerState {
     }
 
     fn ws_send_cmd(&self, conn_id: u64, cmd: OutboundWsCmd) -> BridgeResult<()> {
-        let is_close = matches!(cmd, OutboundWsCmd::Close);
+        let is_close = matches!(cmd, OutboundWsCmd::Close(_, _));
         let queue = self
             .core
             .active_ws
@@ -3659,8 +4019,9 @@ impl ServerState {
         ))
     }
 
-    pub fn ws_close(&self, conn_id: u64, _code: u16, _reason: &str) -> BridgeResult<()> {
-        self.ws_send_cmd(conn_id, OutboundWsCmd::Close)
+    pub fn ws_close(&self, conn_id: u64, code: u16, reason: &str) -> BridgeResult<()> {
+        let effective_code = if code == 0 { 1000 } else { code };
+        self.ws_send_cmd(conn_id, OutboundWsCmd::Close(effective_code, reason.to_owned()))
     }
 
     /// Gracefully stop any running `effect_server::PreparedServer` and drain/release all 10
@@ -3688,7 +4049,7 @@ impl ServerState {
             self.core.env.join_task_sync(&task, Duration::from_secs(5));
         });
         if let Some(live) = self.live.with(Option::take) {
-            self.stop_server_instance(live, true);
+            self.stop_server_instance(live);
         }
         self.stop_synth_host();
         self.core.active_ws.clear_and_release();
@@ -3728,14 +4089,13 @@ fn build_synthetic_request_effect(spec: SynthTaskSpec) -> Effect<(), Infallible,
                 ready_gate, done_gate, on_exit_gate, entered_boundary,
             } = spec;
             let req_method = http_req.method().clone();
-            let (method_str, path_str) = (req_method.as_str().to_owned(), http_req.uri().path().to_owned());
-            let query_str = http_req.uri().query().map(str::to_owned);
+            let req_uri = http_req.uri().clone();
             let req_headers = http_req.headers().clone();
             let peer_addr = http_req.extensions().get::<SocketAddr>().copied();
             let mut resp = match mounted_router.call(http_req).await { Ok(r) => r, Err(never) => match never {} };
             let ctx = WebResponseContext {
-                nonce: &csp_nonce, method: &req_method, path: &path_str,
-                query: query_str.as_deref(), req_headers: &req_headers, peer_addr,
+                nonce: &csp_nonce, method: &req_method, path: req_uri.path(),
+                query: req_uri.query(), req_headers: &req_headers, peer_addr,
             };
             core.apply_after_stages(&ctx, &mut resp);
             let status = resp.status().as_u16();
@@ -3756,7 +4116,13 @@ fn build_synthetic_request_effect(spec: SynthTaskSpec) -> Effect<(), Infallible,
                     let _ = await_with_prepared_timeout(wait, sleep, tc).await;
                 }
             } else {
-                core.record_on_exit(method_str, path_str, "success", "completed", true);
+                core.record_on_exit(
+                    static_http_method(&req_method),
+                    RouteTemplate::wildcard(),
+                    "success",
+                    "completed",
+                    true,
+                );
             }
             let _ = ready_gate.publish_now(Exit::Success(()));
             let _ = done_gate.publish_now(Exit::Success(()));
@@ -3780,78 +4146,287 @@ fn map_otel_native_error(err: NativeError) -> HttpBridgeError {
     }
 }
 
+/// Map an HTTP `Method` to a static `&'static str` (zero per-request heap allocation).
+const fn static_http_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
+        _ => "OTHER",
+    }
+}
+
+fn matched_route_template(req: &Request) -> RouteTemplate {
+    let mut route_buf = StackFmt::<96>::new();
+    let has_matched = req.with_extensions(|ext| {
+        ext.get::<MatchedPath>().is_some_and(|matched| {
+            let _ = route_buf.write_str(matched.as_str());
+            true
+        })
+    });
+    if has_matched && !route_buf.as_str().is_empty() {
+        RouteTemplate::from_str_trunc(route_buf.as_str())
+    } else {
+        RouteTemplate::wildcard()
+    }
+}
+
+struct HttpObsSummary<'a> {
+    method: &'static str,
+    route: &'a str,
+    status: u16,
+    bytes: u64,
+    ttfb_ms: f64,
+    dur_ms: f64,
+}
+
+impl<'a> HttpObsSummary<'a> {
+    fn from_observation(env: &OtelServerEnv, obs: &'a RequestObservation) -> Self {
+        Self {
+            method: static_http_method(env.request().method()),
+            route: obs.http_route().unwrap_or("/*"),
+            status: obs.status_code.unwrap_or(0),
+            bytes: obs.encoded_body_bytes.unwrap_or(0),
+            ttfb_ms: obs.ttfb_ms().unwrap_or(0.0),
+            dur_ms: obs.elapsed.map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+        }
+    }
+}
+
+fn build_http_completed_span_event(
+    storage: &EffectConstruction<OtelServerEnv, HttpBridgeError>,
+    obs: &RequestObservation,
+) -> Effect<(), HttpBridgeError, OtelServerEnv> {
+    let outcome = match obs.primary {
+        SpanOutcome::Succeeded => "succeeded",
+        SpanOutcome::Failed => "failed",
+        SpanOutcome::Defected => "defected",
+        SpanOutcome::Interrupted => "interrupted",
+        SpanOutcome::Abandoned => "abandoned",
+    };
+    let status = obs.status_code.unwrap_or(0);
+    let bytes = obs.encoded_body_bytes.unwrap_or(0);
+    let ttfb_ms = obs.ttfb_ms().unwrap_or(0.0);
+    // `http.route` is already recorded on the server span by `flush_request_telemetry_to_span`
+    // and emitted zero-alloc on structured logs/metrics below.
+    otel! {
+        event;
+        storage: storage,
+        name: "http.request.completed",
+        attributes: Vec::from([
+            KeyValue::new("http.outcome", outcome),
+            KeyValue::new(phase_attr::HTTP_BODY_OUTCOME, obs.body_outcome_str()),
+            KeyValue::new("http.committed", obs.committed),
+            KeyValue::new("http.cleanup_failed", obs.cleanup_failed),
+            KeyValue::new(phase_attr::HTTP_CLIENT_DISCONNECTED, obs.client_disconnected),
+            KeyValue::new(phase_attr::HTTP_RESPONSE_STATUS_CODE, i64::from(status)),
+            KeyValue::new(
+                phase_attr::HTTP_RESPONSE_BODY_SIZE,
+                i64::try_from(bytes).unwrap_or(i64::MAX),
+            ),
+            KeyValue::new(phase_attr::HTTP_RESPONSE_TTFB_MS, ttfb_ms),
+        ]),
+    }
+}
+
+fn emit_http_observation_logs(
+    core: &SharedServerCore,
+    obs: &RequestObservation,
+    summary: &HttpObsSummary<'_>,
+) {
+    core.env.otel_emit_borrowed(
+        LogLevel::Info,
+        "effect_server::http",
+        "http.request.completed",
+        &[
+            ("method", SinkFieldValue::Str(summary.method)),
+            ("route", SinkFieldValue::Str(summary.route)),
+            ("status", SinkFieldValue::I64(i64::from(summary.status))),
+            (
+                "bytes",
+                SinkFieldValue::I64(i64::try_from(summary.bytes).unwrap_or(i64::MAX)),
+            ),
+            ("ttfb_ms", SinkFieldValue::F64(summary.ttfb_ms)),
+            ("dur_ms", SinkFieldValue::F64(summary.dur_ms)),
+        ],
+    );
+    if matches!(summary.status, 405 | 413 | 429 | 503) {
+        core.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_server::http",
+            "http.request.rejected",
+            &[
+                ("method", SinkFieldValue::Str(summary.method)),
+                ("route", SinkFieldValue::Str(summary.route)),
+                ("status", SinkFieldValue::I64(i64::from(summary.status))),
+            ],
+        );
+    }
+    let is_failed = summary.status >= 500
+        || matches!(obs.primary, SpanOutcome::Failed | SpanOutcome::Defected);
+    if is_failed {
+        let phase = if obs.committed { "body_stream" } else { "handler" };
+        core.env.otel_emit_borrowed(
+            LogLevel::Error,
+            "effect_server::http",
+            "http.request.failed",
+            &[
+                ("method", SinkFieldValue::Str(summary.method)),
+                ("route", SinkFieldValue::Str(summary.route)),
+                ("status", SinkFieldValue::I64(i64::from(summary.status))),
+                ("phase", SinkFieldValue::Str(phase)),
+                ("committed", SinkFieldValue::Bool(obs.committed)),
+            ],
+        );
+    }
+}
+
+fn emit_http_observation_metrics(
+    core: &SharedServerCore,
+    obs: &RequestObservation,
+    summary: &HttpObsSummary<'_>,
+) {
+    let status_class = http_status_class(summary.status);
+    core.env.otel_record_metric_once(
+        "http_requests_total",
+        MetricKind::Counter,
+        &[
+            ("method", summary.method),
+            ("route", summary.route),
+            ("status_class", status_class),
+        ],
+        MetricValue::Counter(1),
+    );
+    if let Some(elapsed) = obs.elapsed {
+        core.env.otel_record_metric_once(
+            "http_request_duration_ms",
+            MetricKind::Latency,
+            &[("method", summary.method), ("route", summary.route)],
+            MetricValue::Latency(elapsed),
+        );
+    }
+    if let Some(ttfb) = obs.ttfb {
+        core.env.otel_record_metric_once(
+            "http_ttfb_ms",
+            MetricKind::Latency,
+            &[("method", summary.method), ("route", summary.route)],
+            MetricValue::Latency(ttfb),
+        );
+    }
+    let in_flight = core.in_flight_requests.load(Ordering::Acquire);
+    let in_flight_f64 = f64::from(u32::try_from(in_flight).unwrap_or(u32::MAX));
+    core.env.otel_record_metric_once(
+        "http_in_flight_requests",
+        MetricKind::Gauge,
+        &[],
+        MetricValue::Gauge(GaugeValue::Float(in_flight_f64)),
+    );
+}
+
 fn install_otel_server_hooks(
     mem: &PreparedMemory<'static>,
     storage: &EffectConstruction<OtelServerEnv, HttpBridgeError>,
     srv: Server<HttpBridgeError, OtelServerEnv>,
     propagation: Propagation,
+    core: Arc<SharedServerCore>,
+    obs_cfg: Option<(String, u32)>,
 ) -> BridgeResult<Server<HttpBridgeError, OtelServerEnv>> {
     let hooks_storage = storage
         .try_clone()
-        .map_err(|e| (map_memory_status(e), "OTel RequestHooks storage clone refused"))?;
+        .map_err(|e| (map_memory_status(e), "OTel Observability storage clone refused"))?;
     let metadata = |req: &Request, emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
+        let method = static_http_method(req.method());
+        let route = matched_route_template(req);
         let mut name = StackFmt::<128>::new();
-        let _ = write!(name, "{} {}", req.method().as_str(), req.uri().path());
-        let attrs = [
-            KeyValue::new("http.request.method", req.method().as_str().to_owned()),
-            KeyValue::new("url.path", req.uri().path().to_owned()),
-        ];
+        let _ = write!(name, "{method} {}", route.as_str());
+        let attrs = [KeyValue::new("http.request.method", method)];
         emit(PreparedRequestSpan {
             name: name.as_str(),
             attributes: &attrs,
         });
     };
     let observe = move |obs: RequestObservation| {
-        let outcome = match obs.primary {
-            SpanOutcome::Succeeded => "succeeded",
-            SpanOutcome::Failed => "failed",
-            SpanOutcome::Defected => "defected",
-            SpanOutcome::Interrupted => "interrupted",
-            SpanOutcome::Abandoned => "abandoned",
+        let step_storage = match hooks_storage.try_clone() {
+            Ok(s) => s,
+            Err(e) => return Effect::construction_refused(&hooks_storage, e),
         };
-        let body_state = match obs.body {
-            BodyOutcome::Open => "open",
-            BodyOutcome::Completed => "completed",
-            BodyOutcome::Disconnected => "disconnected",
-            BodyOutcome::Failed => "failed",
-        };
+        let core_obs = Arc::clone(&core);
         effect_future! {
             exit_with_context;
             storage: &hooks_storage,
             body: move |env: Arc<OtelServerEnv>, native| {
-                let attrs = [
-                    KeyValue::new("http.outcome", outcome),
-                    KeyValue::new("http.body_outcome", body_state),
-                    KeyValue::new("http.committed", obs.committed),
-                    KeyValue::new("http.cleanup_failed", obs.cleanup_failed),
-                ];
-                if let Ok(trace) = native.trace()
-                    && let Some(span_id) = trace.span.as_ref()
-                {
-                    let _ = env
-                        .otel
-                        .add_span_event(span_id, "http.request.completed", &attrs);
+                let span_event = build_http_completed_span_event(&step_storage, &obs);
+                let core_inner = Arc::clone(&core_obs);
+                let obs_owned = obs.clone();
+                async move {
+                    let _ = native.run(span_event, Arc::clone(&env)).await;
+                    let summary = HttpObsSummary::from_observation(&env, &obs_owned);
+                    emit_http_observation_logs(&core_inner, &obs_owned, &summary);
+                    emit_http_observation_metrics(&core_inner, &obs_owned, &summary);
+                    Exit::Success(())
                 }
-                core::future::ready(Exit::Success(()))
             },
         }
     };
+    let (core_span_name, max_spans) = match obs_cfg {
+        Some((name, max)) => {
+            let span_name = if name.trim().is_empty() {
+                Arc::<str>::from("http.server.request")
+            } else {
+                Arc::<str>::from(name)
+            };
+            (span_name, Some(max))
+        }
+        None => (Arc::<str>::from("http.server.request"), None),
+    };
     let hooks_layout =
-        RequestHooks::<HttpBridgeError, OtelServerEnv>::control_frame_layout(&metadata, &observe);
+        Observability::<HttpBridgeError, OtelServerEnv>::control_frame_layout(&metadata, &observe);
     let hooks_frames = mem
         .frames(REGION_SERVER, 1, hooks_layout)
-        .map_err(|e| (map_memory_status(e), "OTel RequestHooks frame pool refused"))?;
-    let hooks = RequestHooks::new_prepared(
+        .map_err(|e| (map_memory_status(e), "Observability frame pool refused"))?;
+    let mut observability = Observability::new_prepared(
         &hooks_frames,
         storage,
-        Arc::from("http.server.request"),
+        propagation,
+        core_span_name,
         metadata,
         observe,
         map_otel_native_error,
     )
-    .map_err(|e| (map_memory_status(e), "OTel RequestHooks construction refused"))?;
-    otel! { install_request_hooks; hooks: hooks, server: srv, propagation: propagation, }
-        .map_err(|e| (map_memory_status(e), "OTel server request hooks install refused"))
+    .map_err(|e| (map_memory_status(e), "Observability::new_prepared construction refused"))?;
+    if let Some(max) = max_spans
+        && max > 0
+    {
+        let max_nz = usize::try_from(max)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "Observability max_concurrent_spans out of range",
+            ))?;
+        let adm = PreparedProviderAdmission::prepare(mem, REGION_SERVER, max_nz, 0)
+            .map_err(|e| (map_memory_status(e), "Observability span admission refused"))?;
+        observability = observability.with_prepared_admission(adm, |err| match err {
+            PreparedAdmissionError::Memory(mem) => HttpBridgeError::Server(ServerError::Memory(mem)),
+            PreparedAdmissionError::Admission(_) => HttpBridgeError::Server(ServerError::Invalid(
+                String::from("observability span admission refused"),
+            )),
+        });
+    }
+    observability
+        .install_prepared(srv)
+        .map_err(|err| match err {
+            HttpBridgeError::Server(e) => map_server_config_error(&e),
+            HttpBridgeError::WsRejected(_) | HttpBridgeError::WebSocket(_) => {
+                (MandrillStatus::InternalDefect, "Observability install_prepared failed")
+            }
+        })
 }
 
 fn build_root_server_env<R: HttpServerEnv>(
@@ -3916,8 +4491,8 @@ fn build_server_policy<R: HttpServerEnv>(
         source: base,
         on_exit: move |_env: &R, req: &Request, completion: &RequestCompletion<HttpBridgeError>| {
             let core = Arc::clone(&core_exit);
-            let method = req.method().as_str().to_owned();
-            let path = req.uri().path().to_owned();
+            let method = static_http_method(req.method());
+            let route = matched_route_template(req);
             let on_exit_gate = req.with_extensions(|ext| {
                 ext.get::<SynthRequestExt>()
                     .and_then(|s| s.on_exit_gate.try_clone().ok())
@@ -3939,7 +4514,12 @@ fn build_server_policy<R: HttpServerEnv>(
             effect_sync! {
                 once;
                 body: move || {
-                    core.record_on_exit(method, path, outcome, body_outcome, committed);
+                    let _ = core.in_flight_requests.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |n| Some(n.saturating_sub(1)),
+                    );
+                    core.record_on_exit(method, route, outcome, body_outcome, committed);
                     if let Some(gate) = on_exit_gate {
                         let _ = gate.publish_now(Exit::Success(()));
                     }
@@ -4189,6 +4769,7 @@ fn install_prepared_body_pools<R: HttpServerEnv>(
 }
 
 fn apply_before_routing(core: &SharedServerCore, mut routing: RoutingRequest) -> RoutingRequest {
+    let _ = core.in_flight_requests.fetch_add(1, Ordering::AcqRel);
     let (csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id) =
         core.apply_before_stages(&mut routing.parts_mut().headers);
     let peer_addr = routing.parts().extensions.get::<SocketAddr>().copied();
@@ -4202,6 +4783,7 @@ fn apply_before_routing(core: &SharedServerCore, mut routing: RoutingRequest) ->
             trace_span_id,
             server_port: port,
             peer_addr,
+            started_at: Some(Instant::now()),
         });
     }
     routing
@@ -4212,14 +4794,15 @@ fn apply_after_response(
     req: &Request,
     mut resp: http::Response<Body>,
 ) -> http::Response<Body> {
-    let (nonce, peer_addr) = req.with_extensions(|e| {
+    let (nonce, peer_addr, started_at) = req.with_extensions(|e| {
         let meta = e.get::<RequestMetaExt>();
         let n = meta.map_or_default(|m| m.csp_nonce.clone());
         let p = e
             .get::<SocketAddr>()
             .copied()
             .or_else(|| meta.and_then(|m| m.peer_addr));
-        (n, p)
+        let s = meta.and_then(|m| m.started_at);
+        (n, p, s)
     });
     let ctx = WebResponseContext {
         nonce: &nonce,
@@ -4230,6 +4813,18 @@ fn apply_after_response(
         peer_addr,
     };
     core.apply_after_stages(&ctx, &mut resp);
+    record_response_status(req, resp.status().as_u16());
+    if let Some(cl_len) = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        record_encoded_body_size(req, cl_len);
+    }
+    if let Some(started) = started_at {
+        record_ttfb(req, started.elapsed());
+    }
     resp
 }
 
@@ -4514,9 +5109,9 @@ fn estimate_plan_bytes<R: HttpServerEnv>(
     )?)?
     .checked_add(prepared_panic_pool_demand(plan.panic_cfg)?)?;
     if observers > 1 {
-        let hook_layout =
-            Layout::from_size_align(256, 64).map_err(|_| MemoryError::InvalidLayout)?;
+        let hook_layout = otel_hooks_control_frame_layout_estimate();
         d = d.checked_add(frame_pool_demand(1, hook_layout)?)?;
+        d = d.checked_add(observability_admission_demand()?)?;
     }
     if !is_live_listener {
         d = d.checked_add(
@@ -4581,6 +5176,58 @@ fn compute_plan_layouts<R: HttpServerEnv>(
     Ok((work_layout, cleanup_layout, recipe_layout))
 }
 
+/// `RequestHooks::install` (`around_selection`) per-request recipe frames:
+/// `select_request_span` (1) + `bind` (1) + `capture_active_request_in` (1) +
+/// `Otel::span_staged_in` (`parent_span` 1 + `bind` 1 + `with_span_in` 2) = 7.
+const OTEL_AROUND_SELECTION_RECIPES: usize = 7;
+/// Optional `Observability::with_prepared_admission` (`prepared_independent`) per-request recipes:
+/// `acquire` (1) + `bind` (1) + `release` (1) = 3.
+const OTEL_ADMISSION_RECIPES: usize = 3;
+/// One active sequential `phase_span_in` (`Otel::child_span_in`) recipe frames:
+/// `parent_span` (1) + `bind` (1) + `observed` (1) + `with_span_in` (2) = 5.
+const OTEL_PHASE_SPAN_RECIPES: usize = 5;
+/// Peak simultaneous `EffectConstruction` recipe frames per concurrent request added by
+/// `effect_otel::server` hooks beyond `PreparedServer::host_execution_demand` (which only
+/// accounts for `observers` in cleanup-failure buffer entries).
+const OTEL_RECIPE_FRAMES_PER_REQUEST: usize =
+    OTEL_AROUND_SELECTION_RECIPES + OTEL_ADMISSION_RECIPES + OTEL_PHASE_SPAN_RECIPES;
+/// Host-level `EffectConstruction` recipe headroom for `observe_completion_with_hooks`
+/// (`summary` 1 + `bind` 1 + `Otel::envelope_in` 4 + `observe` 1 + `otel! { event; ... }` 1 = 8)
+/// overlapping with request teardown.
+const OTEL_HOST_RECIPE_HEADROOM: usize = 8;
+/// Additional `RunFrames` per concurrent request for `capture_active_request_in` /
+/// `phase_span_in` `exit_with_context` + `native.run` nesting beyond `host_execution_demand`.
+/// Structured logs and metrics run zero-frame via `otel_emit_borrowed` / `otel_record_metric_once`.
+const OTEL_RUN_FRAMES_PER_REQUEST: usize = 10;
+/// Host-level `RunFrames` headroom for post-response `observe_completion_with_hooks` `otel! { event; ... }`.
+const OTEL_HOST_RUN_FRAME_HEADROOM: usize = 8;
+
+/// Compiler-derived `Observability::control_frame_layout` upper bound matching
+/// `install_otel_server_hooks` (`metadata` captures `()`, `observe` captures
+/// `(EffectConstruction<OtelServerEnv, HttpBridgeError>, Arc<SharedServerCore>)`).
+fn otel_hooks_control_frame_layout_estimate() -> Layout {
+    let sample_meta = |_req: &Request, _emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {};
+    let sample_cap: Option<(
+        EffectConstruction<OtelServerEnv, HttpBridgeError>,
+        Arc<SharedServerCore>,
+    )> = None;
+    let sample_obs =
+        move |_obs: RequestObservation| -> Effect<(), HttpBridgeError, OtelServerEnv> {
+            let _ = sample_cap.is_some();
+            effect_sync! { once; body: || (), }
+        };
+    Observability::<HttpBridgeError, OtelServerEnv>::control_frame_layout(
+        &sample_meta,
+        &sample_obs,
+    )
+}
+
+/// Partition demand for `PreparedProviderAdmission::prepare(mem, REGION_SERVER, max_nz, 0)`
+/// when `Observability` span admission is configured.
+fn observability_admission_demand() -> Result<PartitionDemand, MemoryError> {
+    effect_server::partition_demand::provider_admission_demand(0)
+}
+
 fn build_host_plan_for_capacity<R: HttpServerEnv>(
     cap: PreparedHostCapacity,
     ws_routes: usize,
@@ -4595,8 +5242,20 @@ fn build_host_plan_for_capacity<R: HttpServerEnv>(
     let mut exec =
         PreparedServer::<HttpBridgeError, R>::host_execution_demand::<()>(cap, controls, observers)?;
     let ws_conns = if ws_routes > 0 { cap.connections } else { 0 };
-    let otel_recipes = if observers > 1 { requests.saturating_mul(10).saturating_add(7) } else { 0 };
-    let otel_frames = if observers > 1 { requests.saturating_mul(6).saturating_add(4) } else { 0 };
+    let otel_recipes = if observers > 1 {
+        requests
+            .saturating_mul(OTEL_RECIPE_FRAMES_PER_REQUEST)
+            .saturating_add(OTEL_HOST_RECIPE_HEADROOM)
+    } else {
+        0
+    };
+    let otel_frames = if observers > 1 {
+        requests
+            .saturating_mul(OTEL_RUN_FRAMES_PER_REQUEST)
+            .saturating_add(OTEL_HOST_RUN_FRAME_HEADROOM)
+    } else {
+        0
+    };
     let ws_extra_recipes = ws_routes.saturating_mul(6).saturating_add(ws_conns.saturating_mul(6));
     exec.recipe_frames = exec.recipe_frames.saturating_add(requests * 2 + 4 + ws_extra_recipes + otel_recipes);
     if is_live_listener {

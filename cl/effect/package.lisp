@@ -142,7 +142,6 @@
    #:scheduler-root-cancel
    #:scheduler-register-unsolicited-handler
    #:scheduler-register-otlp-handler
-   #:scheduler-set-trace-fibers
    #:scheduler-inflight-fibers
    #:scheduler-next-op-id
    #:scheduler-submit-ping
@@ -845,7 +844,6 @@
    #:scheduler-submit-ping
    #:scheduler-register-unsolicited-handler
    #:scheduler-register-otlp-handler
-   #:scheduler-set-trace-fibers
    #:scheduler-inflight-fibers
    #:InFlightFiber
    #:inflight-fiber-id

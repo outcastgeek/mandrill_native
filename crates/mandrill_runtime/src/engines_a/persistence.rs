@@ -10,7 +10,7 @@ use crate::engines_a_abi::{
 };
 use crate::ffi::{BridgeResult, RegionalMap, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, u64_to_i64_sat};
 use effect::encoding::{BinaryIdentity, BinaryLimits};
 use effect::memory::{Bytes, Memory, RegionId};
 use effect::persistence::{
@@ -24,9 +24,10 @@ use effect::persistence::{
     RateLimitPolicy, RateLimitStoreCapacity, RateLimiter, StoreRevision,
 };
 use effect::{
-    Exit, KeyDomain, KeyNamespace, KeySegment, StableKey, UtcMillis, effect_provide_some,
+    Exit, KeyDomain, KeyNamespace, KeySegment, LogLevel, StableKey, UtcMillis, effect_provide_some,
     json_bytes, persisted_queue,
 };
+use effect_tracing::SinkFieldValue;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,7 +204,21 @@ impl KvHandle {
         match outcome {
             CompareExchange::Written(rev) => Ok((rev.value(), true)),
             CompareExchange::Conflict { actual } => {
-                Ok((actual.map_or(0, StoreRevision::value), false))
+                let actual_rev = actual.map_or(0, StoreRevision::value);
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::persistence",
+                    "persistence.cas_conflict",
+                    &[
+                        ("kind", SinkFieldValue::Str("kv_cas")),
+                        (
+                            "expected_rev",
+                            SinkFieldValue::I64(u64_to_i64_sat(expected_rev)),
+                        ),
+                        ("actual_rev", SinkFieldValue::I64(u64_to_i64_sat(actual_rev))),
+                    ],
+                );
+                Ok((actual_rev, false))
             }
         }
     }
@@ -500,10 +515,22 @@ impl PersistQueueHandle {
                 }
                 Ok(())
             }
-            QueueSettlement::StaleClaim => Err((
-                MandrillStatus::Conflict,
-                "stale queue claim generation rejected",
-            )),
+            QueueSettlement::StaleClaim => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::persistence",
+                    "persistence.cas_conflict",
+                    &[
+                        ("kind", SinkFieldValue::Str("queue_stale_claim")),
+                        ("claim_id", SinkFieldValue::I64(u64_to_i64_sat(claim_id))),
+                        ("claim_gen", SinkFieldValue::I64(u64_to_i64_sat(claim_gen))),
+                    ],
+                );
+                Err((
+                    MandrillStatus::Conflict,
+                    "stale queue claim generation rejected",
+                ))
+            }
             QueueSettlement::Missing => {
                 Err((MandrillStatus::NotFound, "queue message not found"))
             }

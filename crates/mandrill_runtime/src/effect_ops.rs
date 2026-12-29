@@ -16,7 +16,10 @@ use crate::ffi::{
     BridgeResult, RegionalHandleTable, RegionalMap, map_defect_status, map_memory_status,
 };
 use crate::memory::BASE_ALIGNMENT;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
+use crate::runtime::{
+    MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask, status_name, u64_to_i64_sat,
+    usize_to_i64_sat,
+};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use data::{
     ConfigStoreTable, MetricRecorderTable, demand_from_storage_bytes, json_writer_pool_demand,
@@ -30,16 +33,17 @@ use effect::{
     Cache, CacheAdmission, CacheCapacity, CacheConfig, CacheKey, CacheObservation, CacheOptions,
     CachePartition, CacheTtl, Cancellation, Config, ConfigError, ConfigPath, ConfigSource,
     Deferred, DependencyCacheError, Effect, Exit, GaugeValue, JsonValue, JsonWriter,
-    JsonWriterPolicy, MetricDescriptor, MetricDomain, MetricError, MetricKind, MetricLabels,
-    MetricName, MetricSample, MetricValue, PanicMessageOverflow, PreparedCacheCapacity,
-    PreparedCacheStorage, PreparedCleanupConfig, PreparedCleanupPool, PreparedDependencyCache,
-    PreparedDependencyPolicy, PreparedDependencyPool, PreparedDependencyStorage,
-    PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
-    PreparedScopeLimits, PreparedWeakCacheCapacity, PreparedWeakCacheStorage, SchemaIssue,
-    SharedValue, WeakCache, WeakCacheValue, cache, dependency_cache, effect, effect_fail,
-    effect_future, effect_resource, effect_scope, effect_sync, effect_try_future, effect_try_sync,
-    json_string, memory_write, weak_cache,
+    JsonWriterPolicy, LogLevel, MetricDescriptor, MetricDomain, MetricError, MetricKind,
+    MetricLabels, MetricName, MetricSample, MetricValue, PanicMessageOverflow,
+    PreparedCacheCapacity, PreparedCacheStorage, PreparedCleanupConfig, PreparedCleanupPool,
+    PreparedDependencyCache, PreparedDependencyPolicy, PreparedDependencyPool,
+    PreparedDependencyStorage, PreparedJsonWriterCapacity, PreparedJsonWriterPool,
+    PreparedPanicConfig, PreparedPanicPool, PreparedScopeLimits, PreparedWeakCacheCapacity,
+    PreparedWeakCacheStorage, SchemaIssue, SharedValue, WeakCache, WeakCacheValue, cache,
+    dependency_cache, effect, effect_fail, effect_future, effect_resource, effect_scope,
+    effect_sync, effect_try_future, effect_try_sync, json_string, memory_write, weak_cache,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::{
     PartitionDemand, fixed_vector_demand, frame_pool_demand, layout_envelope,
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
@@ -351,8 +355,8 @@ fn spawn_scoped_actor<H: Send + 'static, E: Send + 'static>(
     let ready_for_err = ready.clone();
     let env_clone = Arc::clone(env);
     let seq = CACHE_ACTOR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
-    let inflight = crate::event_ring::InFlightGuard::begin(
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(env),
         crate::event_ring::InFlightMeta {
             op_id: crate::event_ring::CACHE_ACTOR_OP_BASE | seq,
@@ -1411,7 +1415,11 @@ pub struct EffectOpsState {
 }
 
 impl EffectOpsState {
-    pub fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> BridgeResult<Self> {
+    pub fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: RegionAllocator<'static>,
+        handle_capacity: usize,
+    ) -> BridgeResult<Self> {
         let cfg_alloc = crate::memory::clone_region_alloc(
             &alloc,
             "config store table allocator clone refused",
@@ -1421,7 +1429,7 @@ impl EffectOpsState {
             "metric recorder table allocator clone refused",
         )?;
         Ok(Self {
-            config_stores: ConfigStoreTable::new(cfg_alloc, handle_capacity),
+            config_stores: ConfigStoreTable::new(env, cfg_alloc, handle_capacity),
             metric_recorders: MetricRecorderTable::new(met_alloc, handle_capacity),
             alloc,
             cache: MetadataLock::new(None),
@@ -1520,11 +1528,21 @@ impl EffectOpsState {
             return Ok(());
         }
         let entries = usize::try_from(rt.config.event_ring_capacity)
-            .unwrap_or(64)
-            .max(1);
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "cache default max_entries must be > 0",
+            ))?
+            .get();
         let max_bytes = usize::try_from(rt.config.event_ring_bytes)
-            .unwrap_or(65_536)
-            .max(1024);
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "cache default max_total_bytes must be > 0",
+            ))?
+            .get();
         self.cache_configure(rt, entries, max_bytes)
     }
 
@@ -1559,6 +1577,18 @@ impl EffectOpsState {
                 .map_err(|st| (st, "cache clone refused"))?;
             Ok((c, f, evicted, exp))
         })?;
+        if !evicted.is_empty() {
+            let evicted_count = evicted.len();
+            rt.env.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect::cache",
+                "cache.evicted",
+                &[(
+                    "evicted_count",
+                    SinkFieldValue::I64(usize_to_i64_sat(evicted_count)),
+                )],
+            );
+        }
         invalidate_keys_in_cache(&rt.env, &cache_handle, &frames, &evicted);
         let entry = CachedEntry {
             bytes: Arc::from(val),
@@ -1769,7 +1799,7 @@ impl EffectOpsState {
         }
         let env_bg = Arc::clone(&rt.env);
         let key_bg = Arc::clone(key_arc);
-        let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let inflight = crate::event_ring::InFlightGuard::begin_actor(
             Arc::clone(&rt.env),
             crate::event_ring::InFlightMeta {
@@ -1865,6 +1895,18 @@ impl EffectOpsState {
         })?;
         let (mut flight, handle_opt, evicted, exp_opt) = found;
         if let Some((c, f)) = handle_opt {
+            if !evicted.is_empty() {
+                let evicted_count = evicted.len();
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Debug,
+                    "effect::cache",
+                    "cache.evicted",
+                    &[(
+                        "evicted_count",
+                        SinkFieldValue::I64(usize_to_i64_sat(evicted_count)),
+                    )],
+                );
+            }
             invalidate_keys_in_cache(&rt.env, &c, &f, &evicted);
             let entry = CachedEntry {
                 bytes: Arc::from(val),
@@ -2243,7 +2285,18 @@ impl EffectOpsState {
         let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.invalidate::<MandrillRuntimeEnv>(key.to_vec());
         match rt.env.block_on_with_frames(&eff, frames) {
-            Exit::Success(()) => Ok(()),
+            Exit::Success(()) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Debug,
+                    "effect::cache",
+                    "cache.dep_invalidated",
+                    &[
+                        ("cache_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                        ("kind", SinkFieldValue::Str("key")),
+                    ],
+                );
+                Ok(())
+            }
             Exit::Fail(e) => Err(map_dep_err(&e)),
             Exit::Interrupted => {
                 Err((MandrillStatus::Cancelled, "dep_cache invalidate interrupted"))
@@ -2265,7 +2318,18 @@ impl EffectOpsState {
         let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.invalidate_dependency::<MandrillRuntimeEnv>(dep.to_vec());
         match rt.env.block_on_with_frames(&eff, frames) {
-            Exit::Success(()) => Ok(()),
+            Exit::Success(()) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Debug,
+                    "effect::cache",
+                    "cache.dep_invalidated",
+                    &[
+                        ("cache_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                        ("kind", SinkFieldValue::Str("dep")),
+                    ],
+                );
+                Ok(())
+            }
             Exit::Fail(e) => Err(map_dep_err(&e)),
             Exit::Interrupted => Err((
                 MandrillStatus::Cancelled,
@@ -2376,8 +2440,21 @@ impl EffectOpsState {
 
     /// Read an environment variable via `effect::Config` + `EnvConfigSource`.
     pub fn config_env_get(rt: &MandrillRuntimeInner, key: &str) -> BridgeResult<String> {
-        let path = ConfigPath::new([Arc::<str>::from(key)])
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid config key"))?;
+        let Ok(path) = ConfigPath::new([Arc::<str>::from(key)]) else {
+            rt.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect::config",
+                "config.lookup.invalid",
+                &[
+                    ("source", SinkFieldValue::Str("env")),
+                    (
+                        "status",
+                        SinkFieldValue::Str(status_name(MandrillStatus::InvalidArg)),
+                    ),
+                ],
+            );
+            return Err((MandrillStatus::InvalidArg, "invalid config key"));
+        };
         let eff = Config::new(path, json_string()).load::<MandrillRuntimeEnv>();
         match rt.env.block_on_framed(&eff) {
             Ok(Exit::Success(val)) => Ok(val),
@@ -2385,9 +2462,30 @@ impl EffectOpsState {
                 Err((MandrillStatus::NotFound, "environment variable not set"))
             }
             Ok(Exit::Fail(ConfigError::Source { error, .. })) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::config",
+                    "config.lookup.invalid",
+                    &[
+                        ("source", SinkFieldValue::Str("env")),
+                        ("status", SinkFieldValue::Str(status_name(error))),
+                    ],
+                );
                 Err((error, "config source error"))
             }
-            Ok(Exit::Fail(ConfigError::Invalid { issue, .. })) => Err(map_schema_issue(&issue)),
+            Ok(Exit::Fail(ConfigError::Invalid { issue, .. })) => {
+                let err = map_schema_issue(&issue);
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::config",
+                    "config.lookup.invalid",
+                    &[
+                        ("source", SinkFieldValue::Str("env")),
+                        ("status", SinkFieldValue::Str(status_name(err.0))),
+                    ],
+                );
+                Err(err)
+            }
             Ok(Exit::Interrupted) => Err((MandrillStatus::Cancelled, "config load interrupted")),
             Ok(Exit::Die(d)) => Err((map_defect_status(&d), "config load defect")),
             Ok(Exit::FinalizationFailed(_)) => {

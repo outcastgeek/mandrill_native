@@ -24,6 +24,7 @@ use effect::{
 use menu::{Drink, MenuBoard, MenuProblem};
 use std::{
     collections::BTreeMap,
+    io::Write,
     sync::{Arc, atomic::AtomicI64},
 };
 
@@ -31,12 +32,12 @@ use std::{
 fn browse_menu(
     storage: PreparedCacheStorage<Drink, i64, MenuProblem>,
     refusals: PreparedCacheRefusals<MenuProblem>,
-    control: Arc<program_memory::ScopedExecution<CoffeeShop, SharedValue<MenuProblem>>>,
+    control: &Arc<program_memory::ScopedExecution<CoffeeShop, SharedValue<MenuProblem>>>,
     collect: Arc<program_memory::ScopedExecution<CoffeeShop, MenuProblem>>,
     drinks: Arc<effect::PreparedChunkPool<Drink>>,
 ) -> Effect<(), SharedValue<MenuProblem>, CoffeeShop> {
     let storage = effect_sync! { once; body: move || storage, };
-    let body_control = Arc::clone(&control);
+    let body_control = Arc::clone(control);
     effect_scope! {
         storage: &control.storage, execution: &control.execution,
         body: move |scope: Scope<SharedValue<MenuProblem>>| {
@@ -45,14 +46,23 @@ fn browse_menu(
             let collect = Arc::clone(&collect);
             let drinks = Arc::clone(&drinks);
             let body_control = Arc::clone(&body_control);
+            let shared_scope = Arc::new(scope);
             effect! {
                 storage: &body_control.storage;
                 scopes: &body_control.scopes;
-                let scope = scope.clone();
+                let shared_scope = Arc::clone(&shared_scope);
                 let collect = Arc::clone(&collect);
                 let drinks = Arc::clone(&drinks);
                 let storage = storage.clone();
                 let refusals = refusals.clone();
+                let scope = match shared_scope.try_clone() {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        effect_die! {
+                            defect: effect::Defect::new(format!("clone menu scope: {error:?}")),
+                        }?
+                    }
+                };
                 let storage = storage?;
                 let prices = cache! {
                     scope: scope, config: CacheConfig {
@@ -68,26 +78,34 @@ fn browse_menu(
                     program: menu_choices().run_collect(&collect.storage, &collect.execution, &drinks, Some(3)),
                     map: SharedValue::new,
                 }?;
-                let browse_prices = prices.clone();
-                { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Maya reads today's menu:"); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+                let prices = Arc::new(prices);
+                let written = writeln!(std::io::stdout().lock(), "Maya reads today's menu:");
+                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
                 for drink in drinks {
-                    let prices = browse_prices.clone();
-                    let label = drink.label(); let contains_dairy = drink == Drink::Cappuccino;
+                    let loop_prices = Arc::clone(&prices);
+                    let label = drink.label();
+                    let contains_dairy = drink == Drink::Cappuccino;
                     let cents = span! {
                         name: "read-menu-price", annotations: BTreeMap::from([(Arc::from("customer"), Arc::from("Maya"))]),
-                        body { let drink = drink.clone(); span! { name: "menu-board", effect: prices.get(drink) }? }
+                        body { let drink = drink.clone(); span! { name: "menu-board", effect: loop_prices.get(drink) }? }
                     }?;
                     let cents = match cents.with(|cents| *cents) { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("visit-owned price: {error:?}")), }?, };
-                    { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "  {label}: ${}.{:02}", cents / 100, cents % 100); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
-                    if contains_dairy { { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "    Maya skips dairy today."); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } }; }
+                    let written = writeln!(std::io::stdout().lock(), "  {label}: ${}.{:02}", cents / 100, cents % 100);
+                    match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
+                    if contains_dairy {
+                        let written = writeln!(std::io::stdout().lock(), "    Maya skips dairy today.");
+                        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
+                    }
                 }
                 let retained = prices.try_get(Drink::OatLatte)?;
-                let selected = match retained {
-                    Some(value) => value,
-                    None => prices.get(Drink::OatLatte)?,
+                let selected = if let Some(value) = retained {
+                    value
+                } else {
+                    prices.get(Drink::OatLatte)?
                 };
                 let selected_cents = match selected.with(|cents| *cents) { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("retained menu price: {error:?}")), }?, };
-                { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Maya confirms her oat-latte choice at {} cents from the same visit menu.", selected_cents); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+                let written = writeln!(std::io::stdout().lock(), "Maya confirms her oat-latte choice at {selected_cents} cents from the same visit menu.");
+                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
                 prices.invalidate(Drink::OatLatte)?;
             }
         },
@@ -95,7 +113,7 @@ fn browse_menu(
 }
 /// Type alias makes the application-defined menu service explicit in R.
 type CoffeeShop = Cafe<MenuBoard>;
-/// Extracted business helper selects this café's MenuBoard at execution time.
+/// Extracted business helper selects this café's `MenuBoard` at execution time.
 fn menu_price(drink: Drink) -> Effect<i64, MenuProblem, CoffeeShop> {
     let price = service! { env: move |cafe: &CoffeeShop| cafe.services.price(&drink), };
     effect! {
@@ -141,9 +159,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .prepare_in(backing)?;
     let cache = PreparedCacheStorage::prepare(&memory, RegionId::named("prices"), capacity)?;
     let busy = SharedValue::prepare_region(&memory, RegionId::named("prices"), MenuProblem::Busy)?;
-    let active_busy = busy.clone();
-    let refusals =
-        PreparedCacheRefusals::new(move |_reason| busy.clone(), move || active_busy.clone());
+    let active_busy = busy.try_clone()?;
+    let refusals = PreparedCacheRefusals::new(
+        move |_reason| {
+            busy.try_clone()
+                .unwrap_or_else(|_| SharedValue::new(MenuProblem::Busy))
+        },
+        move || {
+            active_busy
+                .try_clone()
+                .unwrap_or_else(|_| SharedValue::new(MenuProblem::Busy))
+        },
+    );
     let activation = std::sync::Arc::new(effect::cluster! {
         memory: &memory,
         region: RegionId::named("prices"),
@@ -171,7 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let control = Arc::new(program_memory::scoped(backing, "browse-menu", |_| {
         SharedValue::new(MenuProblem::Busy)
     })?);
-    let program = browse_menu(cache, refusals, Arc::clone(&control), collect, drinks);
+    let program = browse_menu(cache, refusals, &control, collect, drinks);
     let result = futures_executor::block_on(
         program.run_with_frames(cafe.clone(), control.frames.try_clone()?),
     );

@@ -134,10 +134,7 @@ fn transaction_cell_lives_with_its_last_reference_owner() -> Result<(), String> 
                         "temporary cell: {:?}",
                         temporary.as_ref().err()
                     );
-                    match temporary {
-                        Ok(reference) => reference.read(),
-                        Err(_) => Transaction::fail_with(|| ()),
-                    }
+                    temporary.map_or_else(|_| Transaction::fail_with(|| ()), |reference| reference.read())
                 }?
         }
     };
@@ -459,7 +456,7 @@ fn memory_journal_fences_stale_writes_and_deduplicates_stable_event_ids() -> Res
         execute(event.clone(), JournalCursor::new(0)),
         Exit::Success(AppendReceipt::Decided(AppendDecision::Duplicate(_)))
     ));
-    let mut different = event.clone();
+    let mut different = event;
     different.id = EventId::from_stable(key("other")?);
     assert!(
         matches!(execute(different, JournalCursor::new(0)), Exit::Success(AppendReceipt::Decided(AppendDecision::StaleCursor { actual })) if actual.value() == 1)
@@ -467,70 +464,32 @@ fn memory_journal_fences_stale_writes_and_deduplicates_stable_event_ids() -> Res
     Ok(())
 }
 
-#[path = "support/drive.rs"]
-mod correction_drive;
-#[test]
-/// Checks that cancellation during permit or lock admission preserves interruption and leaves ownership consistent.
-fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_ownership()
--> Result<(), String> {
-    use effect::transactional::{TxExecutionId, TxReentrantLock, TxSemaphore};
-    use effect::{Cancellation, HasCancellation};
-    struct CancelEnv {
-        domain: Arc<TransactionDomain>,
-        cancel: Cancellation,
+struct CancelEnv {
+    domain: Arc<TransactionDomain>,
+    cancel: effect::Cancellation,
+}
+impl HasTransactionDomain for CancelEnv {
+    fn transaction_domain(&self) -> Arc<TransactionDomain> {
+        Arc::clone(&self.domain)
     }
-    impl HasTransactionDomain for CancelEnv {
-        fn transaction_domain(&self) -> Arc<TransactionDomain> {
-            Arc::clone(&self.domain)
-        }
+}
+impl effect::HasCancellation for CancelEnv {
+    fn cancellation(&self) -> &effect::Cancellation {
+        &self.cancel
     }
-    impl HasCancellation for CancelEnv {
-        fn cancellation(&self) -> &Cancellation {
-            &self.cancel
-        }
-    }
-    struct LockDomain;
-    impl KeyDomain for LockDomain {
-        const TAG: &'static str = "cancelled-lock-test";
-    }
-    let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN.saturating_add(3)));
-    let policy = TransactionPolicy {
-        max_conflicts: NonZeroUsize::MIN,
-    };
-    let semaphore =
-        TxSemaphore::new(&domain, 0).map_err(|error| format!("semaphore: {error:?}"))?;
-    let env = Arc::new(CancelEnv {
-        domain: Arc::clone(&domain),
-        cancel: Cancellation::try_new().map_err(|error| error.to_string())?,
-    });
-    let entered = Arc::new(AtomicBool::new(false));
-    let marker = Arc::clone(&entered);
-    let acquire = semaphore.acquire::<()>(NonZeroUsize::MIN);
-    let waiting = {
-        let __dsl_transaction =
-            Transaction::succeed_with(move || marker.store(true, Ordering::SeqCst));
-        transaction! {
-        __dsl_transaction.clone()?; acquire.clone()?
-        }
-    }
-    .atomically(policy);
-    let mut future = Box::pin(waiting.run_cancellable(Arc::clone(&env)));
-    correction_drive::until(future.as_mut(), || entered.load(Ordering::SeqCst));
-    assert!(env.cancel.request());
-    assert!(matches!(block_on(future), Exit::Interrupted));
-    assert!(matches!(
-        block_on(
-            semaphore
-                .release(NonZeroUsize::MIN)
-                .atomically(policy)
-                .run(Arc::clone(&env))
-        ),
-        Exit::Success(())
-    ));
-    assert!(matches!(
-        block_on(semaphore.available::<()>().atomically(policy).run(env)),
-        Exit::Success(1)
-    ));
+}
+struct LockDomain;
+impl KeyDomain for LockDomain {
+    const TAG: &'static str = "cancelled-lock-test";
+}
+
+/// Checks that cancelling a waiting lock acquisition preserves interruption and lock ownership.
+fn verify_cancelled_lock_wait(
+    domain: Arc<TransactionDomain>,
+    policy: TransactionPolicy,
+) -> Result<(), String> {
+    use effect::Cancellation;
+    use effect::transactional::{TxExecutionId, TxReentrantLock};
     let lock =
         TxReentrantLock::new(&domain).map_err(|error| format!("reentrant lock: {error:?}"))?;
     let namespace = KeyNamespace::<LockDomain>::new("owners")
@@ -578,4 +537,53 @@ fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_owner
         Exit::Success(())
     ));
     Ok(())
+}
+
+#[path = "support/drive.rs"]
+mod correction_drive;
+#[test]
+/// Checks that cancellation during permit or lock admission preserves interruption and leaves ownership consistent.
+fn cancelled_transactional_permit_and_lock_waits_preserve_interruption_and_ownership()
+-> Result<(), String> {
+    use effect::Cancellation;
+    use effect::transactional::TxSemaphore;
+    let domain = Arc::new(TransactionDomain::new(NonZeroUsize::MIN.saturating_add(3)));
+    let policy = TransactionPolicy {
+        max_conflicts: NonZeroUsize::MIN,
+    };
+    let semaphore =
+        TxSemaphore::new(&domain, 0).map_err(|error| format!("semaphore: {error:?}"))?;
+    let env = Arc::new(CancelEnv {
+        domain: Arc::clone(&domain),
+        cancel: Cancellation::try_new().map_err(|error| error.to_string())?,
+    });
+    let entered = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&entered);
+    let acquire = semaphore.acquire::<()>(NonZeroUsize::MIN);
+    let waiting = {
+        let __dsl_transaction =
+            Transaction::succeed_with(move || marker.store(true, Ordering::SeqCst));
+        transaction! {
+        __dsl_transaction.clone()?; acquire.clone()?
+        }
+    }
+    .atomically(policy);
+    let mut future = Box::pin(waiting.run_cancellable(Arc::clone(&env)));
+    correction_drive::until(future.as_mut(), || entered.load(Ordering::SeqCst));
+    assert!(env.cancel.request());
+    assert!(matches!(block_on(future), Exit::Interrupted));
+    assert!(matches!(
+        block_on(
+            semaphore
+                .release(NonZeroUsize::MIN)
+                .atomically(policy)
+                .run(Arc::clone(&env))
+        ),
+        Exit::Success(())
+    ));
+    assert!(matches!(
+        block_on(semaphore.available::<()>().atomically(policy).run(env)),
+        Exit::Success(1)
+    ));
+    verify_cancelled_lock_wait(domain, policy)
 }

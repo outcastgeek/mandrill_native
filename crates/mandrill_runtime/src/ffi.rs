@@ -580,7 +580,7 @@ pub unsafe fn run_ffi_rt(
                 Ok(with_tracing_default(&dispatch, || match body(rt) {
                     Ok(()) => MandrillStatus::Ok.as_i32(),
                     Err((status, msg)) => {
-                        let (hi, lo, sid) = rt.env.current_trace_ids();
+                        let (hi, lo, sid) = crate::otel::call_trace_triplet();
                         rt.record_error(subsystem, status, hi, lo, sid, msg);
                         status.as_i32()
                     }

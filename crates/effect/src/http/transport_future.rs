@@ -286,7 +286,7 @@ mod tests {
         let address = Arc::new(AtomicUsize::new(0));
         let factory_calls = calls.clone();
         let native_drops = drops.clone();
-        let native_address = address.clone();
+        let native_address = address;
         let _sealed = prepared.seal();
         let (result, allocations) = counted_test_allocations(|| {
             let reservation = PreparedTransportFuture::reserve(&frames, move |()| {

@@ -45,7 +45,7 @@ impl HasAtomicProjectionStore<usize> for Environment {
 }
 
 /// Advances the seeded xorshift generator for event-log workload choices.
-fn next(state: &mut u64) -> u64 {
+const fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -77,7 +77,7 @@ struct Model {
 }
 
 impl Model {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             cursor: 0,
             first_available: 1,
@@ -174,15 +174,257 @@ impl Model {
     }
 }
 
-#[test]
-/// Verify configured journal histories agree with an independent state model.
-fn configured_journal_histories_match_independent_model() -> Result<(), Box<dyn std::error::Error>>
-{
-    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json")
-        });
+/// Tracks operation and outcome counts for the event-log campaign.
+#[derive(Default)]
+struct CampaignCounters {
+    operations: [u64; 6],
+    decisions: [u64; 5],
+    inspections: [u64; 3],
+    reads: [u64; 3],
+    compactions: [u64; 2],
+    projections: [u64; 3],
+}
+
+impl CampaignCounters {
+    fn assert_nonzero(&self) {
+        assert!(self.operations.iter().all(|count| *count > 0));
+        assert!(self.decisions.iter().all(|count| *count > 0));
+        assert!(self.inspections.iter().all(|count| *count > 0));
+        assert!(self.reads.iter().all(|count| *count > 0));
+        assert!(self.compactions.iter().all(|count| *count > 0));
+        assert!(self.projections.iter().all(|count| *count > 0));
+    }
+}
+
+/// Shared references passed to each step of the event-log campaign model check.
+struct EventlogStep<'a> {
+    seed: u64,
+    identities: u64,
+    page_limit: NonZeroUsize,
+    key: &'a dyn Fn(u64) -> Result<StableKey<Domain>, String>,
+    stream: &'a JournalStream,
+    group: &'a EventGroupId,
+    tag: &'a EventTag,
+    version: EventVersion,
+    journal: &'a MemoryEventJournal,
+    retention: &'a MemoryRetentionAuthority,
+    projection_store: &'a MemoryProjectionStore<usize>,
+    environment: &'a Arc<Environment>,
+    projection: &'a effect::eventlog::Projection<usize, ()>,
+}
+
+/// Applies one generated append step and checks the model decision.
+fn step_append(
+    ctx: &EventlogStep<'_>,
+    model: &mut Model,
+    generator: &mut u64,
+    counters: &mut CampaignCounters,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = EventId::from_stable((ctx.key)(next(generator) % ctx.identities)?);
+    let event = if let Some(Location::Retained(entry)) = model.by_id.get(&id) {
+        if next(generator) & 1 == 0 {
+            entry.event.clone()
+        } else {
+            let mut changed = entry.event.clone();
+            changed.payload = Arc::from(next(generator).to_be_bytes());
+            changed
+        }
+    } else {
+        EventEnvelope {
+            journal: ctx.stream.journal.clone(),
+            aggregate: ctx.stream.aggregate.clone(),
+            id,
+            group: ctx.group.clone(),
+            tag: ctx.tag.clone(),
+            version: ctx.version,
+            payload: Arc::from(next(generator).to_be_bytes()),
+            outcome: None,
+            occurred_at: UtcMillis::new(0),
+        }
+    };
+    let expected = JournalCursor::new(if next(generator) & 1 == 0 {
+        model.cursor
+    } else {
+        model.cursor.saturating_sub(1)
+    });
+    let predicted = model.append(event.clone(), expected)?;
+    if let AppendReceipt::Decided(decision) = &predicted {
+        let index = match decision {
+            AppendDecision::Committed(_) => 0,
+            AppendDecision::Duplicate(_) => 1,
+            AppendDecision::ConflictingEventId => 2,
+            AppendDecision::CompactedEventId => 3,
+            AppendDecision::StaleCursor { .. } => 4,
+        };
+        *counters.decisions.get_mut(index).ok_or("invalid decision index")? += 1;
+    }
+    assert_eq!(
+        block_on(ctx.journal.append(event, expected).run(Arc::new(()))),
+        Exit::Success(predicted),
+        "seed {}: append disagrees with independent model",
+        ctx.seed
+    );
+    Ok(())
+}
+
+/// Advances the projection and asserts agreement with the journal model.
+fn step_projection(
+    ctx: &EventlogStep<'_>,
+    model: &Model,
+    projected: &mut Option<(JournalCursor, usize)>,
+    counters: &mut CampaignCounters,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let after = projected.map_or(JournalCursor::new(0), |(cursor, _)| cursor);
+    let current_count = projected.map_or(0, |(_, count)| count);
+    let predicted = model.read(after, ctx.page_limit);
+    let actual = block_on(
+        ctx.projection
+            .advance(ctx.page_limit)
+            .run(Arc::clone(ctx.environment)),
+    );
+    match predicted {
+        JournalReadOutcome::HistoryTruncated { first_available } => {
+            counters.projections[2] += 1;
+            assert!(
+                matches!(actual, Exit::Fail(
+                    ProjectionAdvanceError::HistoryTruncated { first_available: found }
+                ) if found == first_available),
+                "seed {}: projection did not reject truncated history",
+                ctx.seed
+            );
+        }
+        JournalReadOutcome::Complete(page) if page.entries.is_empty() => {
+            counters.projections[0] += 1;
+            assert!(
+                matches!(actual, Exit::Success(ProjectionAdvance::Current(snapshot))
+                    if snapshot.checkpoint == after && *snapshot.state == current_count),
+                "seed {}: current projection disagrees with model",
+                ctx.seed
+            );
+        }
+        JournalReadOutcome::Complete(page) => {
+            counters.projections[1] += 1;
+            let next_count = current_count + page.entries.len();
+            assert!(
+                matches!(actual, Exit::Success(ProjectionAdvance::Advanced { snapshot, has_more })
+                    if snapshot.checkpoint == page.next && *snapshot.state == next_count && has_more == page.has_more),
+                "seed {}: advanced projection disagrees with model",
+                ctx.seed
+            );
+            *projected = Some((page.next, next_count));
+        }
+        JournalReadOutcome::CursorAhead { .. } => {
+            return Err("a projection checkpoint cannot exceed this model journal".into());
+        }
+    }
+    let saved = block_on(
+        ctx.projection_store
+            .load(ctx.projection.key.clone())
+            .run(Arc::new(())),
+    );
+    match *projected {
+        Some((checkpoint, count)) => assert!(matches!(saved,
+            Exit::Success(Some(snapshot))
+            if snapshot.checkpoint == checkpoint && *snapshot.state == count)),
+        None => assert!(matches!(saved, Exit::Success(None))),
+    }
+    Ok(())
+}
+
+/// Applies one generated append, inspect, read, compact, or projection step.
+fn step_eventlog(
+    choice: usize,
+    ctx: &EventlogStep<'_>,
+    model: &mut Model,
+    projected: &mut Option<(JournalCursor, usize)>,
+    generator: &mut u64,
+    counters: &mut CampaignCounters,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match choice {
+        0 => step_append(ctx, model, generator, counters)?,
+        1 => {
+            let id = EventId::from_stable((ctx.key)(next(generator) % ctx.identities)?);
+            let predicted = model.inspect(&id);
+            let index = match &predicted {
+                EventInspection::Present(_) => 0,
+                EventInspection::Compacted => 1,
+                EventInspection::Missing => 2,
+            };
+            *counters
+                .inspections
+                .get_mut(index)
+                .ok_or("invalid inspection index")? += 1;
+            assert_eq!(
+                block_on(ctx.journal.inspect(ctx.stream.clone(), id).run(Arc::new(()))),
+                Exit::Success(predicted),
+                "seed {}: inspection disagrees with independent model",
+                ctx.seed
+            );
+        }
+        2 => {
+            let after = JournalCursor::new(next(generator) % (model.cursor + 2));
+            let predicted = model.read(after, ctx.page_limit);
+            let index = match &predicted {
+                JournalReadOutcome::Complete(_) => 0,
+                JournalReadOutcome::HistoryTruncated { .. } => 1,
+                JournalReadOutcome::CursorAhead { .. } => 2,
+            };
+            *counters.reads.get_mut(index).ok_or("invalid read index")? += 1;
+            assert_eq!(
+                block_on(
+                    ctx.journal
+                        .read(ctx.stream.clone(), after, ctx.page_limit)
+                        .run(Arc::new(()))
+                ),
+                Exit::Success(predicted),
+                "seed {}: page disagrees with independent model",
+                ctx.seed
+            );
+        }
+        3 => {
+            let through = JournalCursor::new(next(generator) % (model.cursor + 1));
+            let predicted = model.compact(through);
+            *counters
+                .compactions
+                .get_mut(usize::from(matches!(
+                    predicted,
+                    CompactionOutcome::Compacted { .. }
+                )))
+                .ok_or("invalid compaction index")? += 1;
+            assert_eq!(
+                block_on(
+                    ctx.journal
+                        .compact(ctx.retention.permit(ctx.stream.clone(), through))
+                        .run(Arc::new(()))
+                ),
+                Exit::Success(predicted),
+                "seed {}: compaction disagrees with independent model",
+                ctx.seed
+            );
+        }
+        4 => step_projection(ctx, model, projected, counters)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validated configuration parameters for the event-log model check campaign.
+struct EventlogConfig {
+    seeds: u64,
+    transitions: u64,
+    identities: u64,
+    page_limit: NonZeroUsize,
+    capacity: NonZeroUsize,
+    budget: Duration,
+    base_seed: u64,
+}
+
+/// Loads and validates event-log campaign configuration from disk.
+fn load_eventlog_config() -> Result<EventlogConfig, Box<dyn std::error::Error>> {
+    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json"),
+        std::path::PathBuf::from,
+    );
     let config: JsonValue = std::fs::read_to_string(configured)?.parse()?;
     let seeds = number(&config, &["campaigns", "eventlog", "seeds"])?;
     let transitions = number(&config, &["campaigns", "eventlog", "transitions"])?;
@@ -194,7 +436,116 @@ fn configured_journal_histories_match_independent_model() -> Result<(), Box<dyn 
     .ok_or("zero page limit")?;
     let capacity = NonZeroUsize::new(usize::try_from(transitions)?).ok_or("zero workload")?;
     let budget = Duration::from_secs(number(&config, &["budgets", "seconds"])?);
+    let base_seed = number(&config, &["seed"])?;
     assert!(seeds >= 1_000 && transitions >= 100 && identities > 0);
+    Ok(EventlogConfig {
+        seeds,
+        transitions,
+        identities,
+        page_limit,
+        capacity,
+        budget,
+        base_seed,
+    })
+}
+
+/// Shared stream and event-type metadata passed into each seeded event-log run.
+struct EventlogSeedTarget<'a> {
+    stream: &'a JournalStream,
+    group: &'a EventGroupId,
+    tag: &'a EventTag,
+    version: EventVersion,
+}
+
+/// Runs one seeded event-log history against the independent model.
+fn run_eventlog_seed(
+    cfg: &EventlogConfig,
+    seed: u64,
+    key: &dyn Fn(u64) -> Result<StableKey<Domain>, String>,
+    target: &EventlogSeedTarget<'_>,
+    counters: &mut CampaignCounters,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let EventlogSeedTarget {
+        stream,
+        group,
+        tag,
+        version,
+    } = *target;
+    let journal = Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
+        streams: NonZeroUsize::MIN,
+        entries_per_stream: cfg.capacity,
+        tombstones_per_stream: cfg.capacity,
+    }));
+    let projection_store = Arc::new(MemoryProjectionStore::new(NonZeroUsize::MIN));
+    let environment = Arc::new(Environment {
+        journal: Arc::clone(&journal),
+        projections: Arc::clone(&projection_store),
+    });
+    let projection = projection! { key: ProjectionKey {
+        id: ProjectionId::from_stable(key(2)?),
+        stream: stream.clone(),
+    }, version: ProjectionVersion::new(NonZeroU32::MIN), accepted: BTreeMap::from([((group.clone(), tag.clone()), version)]), initial: || 0usize, fold: |count, _| Ok::<usize, ()>(count + 1),  };
+    let retention = journal.retention_authority();
+    if seed == 0 {
+        let unrelated = MemoryRetentionAuthority::new();
+        assert_eq!(
+            block_on(
+                journal
+                    .compact(unrelated.permit(stream.clone(), JournalCursor::new(0)))
+                    .run(Arc::new(()))
+            ),
+            Exit::Fail(MemoryJournalError::WrongRetentionAuthority)
+        );
+    }
+    retention
+        .replay_policy(stream.clone(), ReplayRetention::DiscardHistory)
+        .map_err(|error| format!("discard policy: {error:?}"))?;
+    let mut model = Model::new();
+    let mut projected: Option<(JournalCursor, usize)> = None;
+    let mut generator = cfg.base_seed.wrapping_add(seed).max(1);
+    let step_ctx = EventlogStep {
+        seed,
+        identities: cfg.identities,
+        page_limit: cfg.page_limit,
+        key,
+        stream,
+        group,
+        tag,
+        version,
+        journal: &journal,
+        retention: &retention,
+        projection_store: &projection_store,
+        environment: &environment,
+        projection: &projection,
+    };
+    for _ in 0..cfg.transitions {
+        let choice = usize::try_from(next(&mut generator) % counters.operations.len() as u64)?;
+        *counters
+            .operations
+            .get_mut(choice)
+            .ok_or("invalid operation index")? += 1;
+        step_eventlog(
+            choice,
+            &step_ctx,
+            &mut model,
+            &mut projected,
+            &mut generator,
+            counters,
+        )?;
+        assert_eq!(
+            block_on(journal.cursor(stream.clone()).run(Arc::new(()))),
+            Exit::Success(JournalCursor::new(model.cursor)),
+            "seed {seed}: cursor disagrees with independent model"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+/// Verify configured journal histories agree with an independent state model.
+fn configured_journal_histories_match_independent_model() -> Result<(), Box<dyn std::error::Error>>
+{
+    let cfg = load_eventlog_config()?;
     let namespace =
         KeyNamespace::<Domain>::new("journal").map_err(|error| format!("namespace: {error:?}"))?;
     let key = |slot| {
@@ -209,239 +560,41 @@ fn configured_journal_histories_match_independent_model() -> Result<(), Box<dyn 
     let tag = EventTag::new("recorded").map_err(|error| format!("tag: {error:?}"))?;
     let version = EventVersion::new(NonZeroU32::MIN);
     let started = Instant::now();
-    let mut operations = [0_u64; 6];
-    let mut decisions = [0_u64; 5];
-    let mut inspections = [0_u64; 3];
-    let mut reads = [0_u64; 3];
-    let mut compactions = [0_u64; 2];
-    let mut projections = [0_u64; 3];
-    for seed in 0..seeds {
-        let journal = Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
-            streams: NonZeroUsize::MIN,
-            entries_per_stream: capacity,
-            tombstones_per_stream: capacity,
-        }));
-        let projection_store = Arc::new(MemoryProjectionStore::new(NonZeroUsize::MIN));
-        let environment = Arc::new(Environment {
-            journal: Arc::clone(&journal),
-            projections: Arc::clone(&projection_store),
-        });
-        let projection = projection! { key: ProjectionKey {
-            id: ProjectionId::from_stable(key(2)?),
-            stream: stream.clone(),
-        }, version: ProjectionVersion::new(NonZeroU32::MIN), accepted: BTreeMap::from([((group.clone(), tag.clone()), version)]), initial: || 0usize, fold: |count, _| Ok::<usize, ()>(count + 1),  };
-        let retention = journal.retention_authority();
-        if seed == 0 {
-            let unrelated = MemoryRetentionAuthority::new();
-            assert_eq!(
-                block_on(
-                    journal
-                        .compact(unrelated.permit(stream.clone(), JournalCursor::new(0)))
-                        .run(Arc::new(()))
-                ),
-                Exit::Fail(MemoryJournalError::WrongRetentionAuthority)
-            );
-        }
-        retention
-            .replay_policy(stream.clone(), ReplayRetention::DiscardHistory)
-            .map_err(|error| format!("discard policy: {error:?}"))?;
-        let mut model = Model::new();
-        let mut projected: Option<(JournalCursor, usize)> = None;
-        let mut generator = number(&config, &["seed"])?.wrapping_add(seed).max(1);
-        for _ in 0..transitions {
-            let choice = usize::try_from(next(&mut generator) % operations.len() as u64)?;
-            *operations
-                .get_mut(choice)
-                .ok_or("invalid operation index")? += 1;
-            match choice {
-                0 => {
-                    let slot = next(&mut generator) % identities;
-                    let id = EventId::from_stable(key(slot)?);
-                    let event = if let Some(Location::Retained(entry)) = model.by_id.get(&id) {
-                        if next(&mut generator) & 1 == 0 {
-                            entry.event.clone()
-                        } else {
-                            let mut changed = entry.event.clone();
-                            changed.payload = Arc::from(next(&mut generator).to_be_bytes());
-                            changed
-                        }
-                    } else {
-                        EventEnvelope {
-                            journal: stream.journal.clone(),
-                            aggregate: stream.aggregate.clone(),
-                            id,
-                            group: group.clone(),
-                            tag: tag.clone(),
-                            version,
-                            payload: Arc::from(next(&mut generator).to_be_bytes()),
-                            outcome: None,
-                            occurred_at: UtcMillis::new(0),
-                        }
-                    };
-                    let expected = JournalCursor::new(if next(&mut generator) & 1 == 0 {
-                        model.cursor
-                    } else {
-                        model.cursor.saturating_sub(1)
-                    });
-                    let predicted = model.append(event.clone(), expected)?;
-                    if let AppendReceipt::Decided(decision) = &predicted {
-                        let index = match decision {
-                            AppendDecision::Committed(_) => 0,
-                            AppendDecision::Duplicate(_) => 1,
-                            AppendDecision::ConflictingEventId => 2,
-                            AppendDecision::CompactedEventId => 3,
-                            AppendDecision::StaleCursor { .. } => 4,
-                        };
-                        *decisions.get_mut(index).ok_or("invalid decision index")? += 1;
-                    }
-                    assert_eq!(
-                        block_on(journal.append(event, expected).run(Arc::new(()))),
-                        Exit::Success(predicted),
-                        "seed {seed}: append disagrees with independent model"
-                    );
-                }
-                1 => {
-                    let id = EventId::from_stable(key(next(&mut generator) % identities)?);
-                    let predicted = model.inspect(&id);
-                    let index = match &predicted {
-                        EventInspection::Present(_) => 0,
-                        EventInspection::Compacted => 1,
-                        EventInspection::Missing => 2,
-                    };
-                    *inspections
-                        .get_mut(index)
-                        .ok_or("invalid inspection index")? += 1;
-                    assert_eq!(
-                        block_on(
-                            journal
-                                .inspect(stream.clone(), id.clone())
-                                .run(Arc::new(()))
-                        ),
-                        Exit::Success(predicted),
-                        "seed {seed}: inspection disagrees with independent model"
-                    );
-                }
-                2 => {
-                    let after = JournalCursor::new(next(&mut generator) % (model.cursor + 2));
-                    let predicted = model.read(after, page_limit);
-                    let index = match &predicted {
-                        JournalReadOutcome::Complete(_) => 0,
-                        JournalReadOutcome::HistoryTruncated { .. } => 1,
-                        JournalReadOutcome::CursorAhead { .. } => 2,
-                    };
-                    *reads.get_mut(index).ok_or("invalid read index")? += 1;
-                    assert_eq!(
-                        block_on(
-                            journal
-                                .read(stream.clone(), after, page_limit)
-                                .run(Arc::new(()))
-                        ),
-                        Exit::Success(predicted),
-                        "seed {seed}: page disagrees with independent model"
-                    );
-                }
-                3 => {
-                    let through = JournalCursor::new(next(&mut generator) % (model.cursor + 1));
-                    let predicted = model.compact(through);
-                    *compactions
-                        .get_mut(usize::from(matches!(
-                            predicted,
-                            CompactionOutcome::Compacted { .. }
-                        )))
-                        .ok_or("invalid compaction index")? += 1;
-                    assert_eq!(
-                        block_on(
-                            journal
-                                .compact(retention.permit(stream.clone(), through))
-                                .run(Arc::new(()))
-                        ),
-                        Exit::Success(predicted),
-                        "seed {seed}: compaction disagrees with independent model"
-                    );
-                }
-                4 => {
-                    let after = projected.map_or(JournalCursor::new(0), |(cursor, _)| cursor);
-                    let current_count = projected.map_or(0, |(_, count)| count);
-                    let predicted = model.read(after, page_limit);
-                    let actual =
-                        block_on(projection.advance(page_limit).run(Arc::clone(&environment)));
-                    match predicted {
-                        JournalReadOutcome::HistoryTruncated { first_available } => {
-                            projections[2] += 1;
-                            assert!(
-                                matches!(actual, Exit::Fail(
-                                ProjectionAdvanceError::HistoryTruncated { first_available: found }
-                            ) if found == first_available),
-                                "seed {seed}: projection did not reject truncated history"
-                            );
-                        }
-                        JournalReadOutcome::Complete(page) if page.entries.is_empty() => {
-                            projections[0] += 1;
-                            assert!(
-                                matches!(actual, Exit::Success(ProjectionAdvance::Current(snapshot))
-                                if snapshot.checkpoint == after && *snapshot.state == current_count),
-                                "seed {seed}: current projection disagrees with model"
-                            );
-                        }
-                        JournalReadOutcome::Complete(page) => {
-                            projections[1] += 1;
-                            let next_count = current_count + page.entries.len();
-                            assert!(
-                                matches!(actual, Exit::Success(ProjectionAdvance::Advanced { snapshot, has_more })
-                                if snapshot.checkpoint == page.next && *snapshot.state == next_count && has_more == page.has_more),
-                                "seed {seed}: advanced projection disagrees with model"
-                            );
-                            projected = Some((page.next, next_count));
-                        }
-                        JournalReadOutcome::CursorAhead { .. } => {
-                            return Err(
-                                "a projection checkpoint cannot exceed this model journal".into()
-                            );
-                        }
-                    }
-                    let saved = block_on(
-                        projection_store
-                            .load(projection.key.clone())
-                            .run(Arc::new(())),
-                    );
-                    match projected {
-                        Some((checkpoint, count)) => assert!(matches!(saved,
-                            Exit::Success(Some(snapshot))
-                            if snapshot.checkpoint == checkpoint && *snapshot.state == count)),
-                        None => assert!(matches!(saved, Exit::Success(None))),
-                    }
-                }
-                _ => {}
-            }
-            assert_eq!(
-                block_on(journal.cursor(stream.clone()).run(Arc::new(()))),
-                Exit::Success(JournalCursor::new(model.cursor)),
-                "seed {seed}: cursor disagrees with independent model"
-            );
-        }
+    let mut counters = CampaignCounters::default();
+    let target = EventlogSeedTarget {
+        stream: &stream,
+        group: &group,
+        tag: &tag,
+        version,
+    };
+    for seed in 0..cfg.seeds {
+        run_eventlog_seed(&cfg, seed, &key, &target, &mut counters)?;
     }
-    assert!(operations.iter().all(|count| *count > 0));
-    assert!(decisions.iter().all(|count| *count > 0));
-    assert!(inspections.iter().all(|count| *count > 0));
-    assert!(reads.iter().all(|count| *count > 0));
-    assert!(compactions.iter().all(|count| *count > 0));
-    assert!(projections.iter().all(|count| *count > 0));
+    counters.assert_nonzero();
     assert!(
-        started.elapsed() <= budget,
+        started.elapsed() <= cfg.budget,
         "event journal campaign exceeded its time budget"
     );
     campaign_report::completed(
         "eventlog",
-        json!({
-            "seeds": seeds, "transitions": transitions,
-            "operations": operations, "append_decisions": decisions,
-            "inspections": inspections, "reads": reads,
-            "compactions": compactions, "projections": projections,
+        &json!({
+            "seeds": cfg.seeds, "transitions": cfg.transitions,
+            "operations": counters.operations, "append_decisions": counters.decisions,
+            "inspections": counters.inspections, "reads": counters.reads,
+            "compactions": counters.compactions, "projections": counters.projections,
         }),
     )?;
     writeln!(
         std::io::stderr().lock(),
-        "event journal/projection model completed {seeds} seeds x {transitions} transitions; operations {operations:?}; append decisions {decisions:?}; inspections {inspections:?}; reads {reads:?}; compactions {compactions:?}; projections {projections:?}"
+        "event journal/projection model completed {} seeds x {} transitions; operations {:?}; append decisions {:?}; inspections {:?}; reads {:?}; compactions {:?}; projections {:?}",
+        cfg.seeds,
+        cfg.transitions,
+        counters.operations,
+        counters.decisions,
+        counters.inspections,
+        counters.reads,
+        counters.compactions,
+        counters.projections
     )?;
     Ok(())
 }

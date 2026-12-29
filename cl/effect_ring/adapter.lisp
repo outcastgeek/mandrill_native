@@ -160,6 +160,25 @@
 
   ;; Monomorphic `RingEnv` Dispatch + Commit + WebSocket Trampolines for CL ---
 
+  (declare %response-committed-status ((RingResponse :r) -> U16))
+  (define (%response-committed-status resp)
+    (match (response-body resp)
+      ((BodyFile file-resp) (web:static-file-status file-resp))
+      ((BodyWebSocket _)    101)
+      (_                    (response-status resp))))
+
+  (declare %dispatch-and-commit-ring-env-status
+           ((RingRequest -> (eff:Effect RingEnv RingError (RingResponse RingEnv))) * U64 * RingRequest
+            -> (eff:Effect RingEnv srv:ServerError
+                           (Tuple U16 (Optional (Tuple (WsListener RingEnv) (Optional String)))))))
+  (define (%dispatch-and-commit-ring-env-status handler req-id req)
+    (do
+      (resp <- (eff:eff-catch-all (handler req)
+                                  (fn (err) (eff:eff-succeed (ring-error->response err)))))
+      (let status-code = (%response-committed-status resp))
+      (ws-opt <- (commit-ring-response req-id resp))
+      (eff:eff-succeed (Tuple status-code ws-opt))))
+
   (declare %dispatch-and-commit-ring-env
            ((RingRequest -> (eff:Effect RingEnv RingError (RingResponse RingEnv))) * U64 * RingRequest
             -> (eff:Effect RingEnv srv:ServerError (Optional (Tuple (WsListener RingEnv) (Optional String))))))
@@ -461,9 +480,36 @@
                                 effect-ring::%ws-run-on-error listener sock payload)))
                   (%fork-ws-listener-effect sched env conn-id listener sock "on-error" err-opt)))
                (t
-                (format *error-output* "~&[effect-ring] ws ~A conn ~D failed (~A): ~S~%"
-                        phase conn-id tag payload)
-                (finish-output *error-output*))))))))))
+                (multiple-value-bind (hi lo sid parent-sid)
+                    (effect-internal::%fiber-active-trace-quad fiber)
+                  (mandrill-ffi:otel-log-structured
+                   (effect-internal:scheduler-runtime-handle sched)
+                   mandrill-ffi:+mandrill-otel-log-error+
+                   "effect_ring::ws"
+                   "ring.ws.failed"
+                   (format nil "phase=~A conn_id=~D tag=~A" phase conn-id tag)
+                   :trace-id-hi hi
+                   :trace-id-lo lo
+                   :span-id sid
+                   :parent-span-id parent-sid)))))))))))
+
+(defun %log-ring-error (rt-raw target event-name message &optional fiber)
+  "Emit a structured ERROR diagnostic without throwing into teardown or settlement paths."
+  (when rt-raw
+    (multiple-value-bind (hi lo sid parent-sid)
+        (if fiber
+            (effect-internal::%fiber-active-trace-quad fiber)
+            (values 0 0 0 0))
+      (mandrill-ffi:otel-log-structured
+       rt-raw
+       mandrill-ffi:+mandrill-otel-log-error+
+       target
+       event-name
+       message
+       :trace-id-hi hi
+       :trace-id-lo lo
+       :span-id sid
+       :parent-span-id parent-sid))))
 
 (defun %read-and-release-event-octets (rt-raw ev)
   (let ((payload-id  (effect-internal:runtime-event-aux-id ev))
@@ -474,7 +520,10 @@
              (effect-internal:read-foreign-octets payload-ptr payload-len)
              (effect-internal:make-empty-octets))
       (when (plusp payload-id)
-        (ignore-errors (effect-internal:event-release-payload rt-raw payload-id))))))
+        (handler-case (effect-internal:event-release-payload rt-raw payload-id)
+          (error (c)
+            (%log-ring-error rt-raw "effect_ring::event" "ring.event.release_failed"
+                             (format nil "kind=octets payload_id=~D err=~A" payload-id c))))))))
 
 (defun %read-and-release-event-utf8 (rt-raw ev)
   (let ((payload-id  (effect-internal:runtime-event-aux-id ev))
@@ -485,7 +534,10 @@
              (effect-internal:read-foreign-utf8-string payload-ptr payload-len)
              "")
       (when (plusp payload-id)
-        (ignore-errors (effect-internal:event-release-payload rt-raw payload-id))))))
+        (handler-case (effect-internal:event-release-payload rt-raw payload-id)
+          (error (c)
+            (%log-ring-error rt-raw "effect_ring::event" "ring.event.release_failed"
+                             (format nil "kind=utf8 payload_id=~D err=~A" payload-id c))))))))
 
 (defun %exit-tag->kernel-channel (tag)
   (case tag
@@ -495,6 +547,43 @@
     (:interrupted         :interrupted)
     (:finalization-failed :fin-failed)
     (otherwise            :defected)))
+
+(defun %normalized-route-label (ring-req)
+  "Return resolved route name if present, else request path without any query string."
+  (multiple-value-bind (has-rname rname)
+      (%unwrap-coalton-opt
+       (coalton:call-coalton-function
+        effect-ring:req-ext-get
+        (coalton:coalton effect-ring:+key-route-name+)
+        ring-req))
+    (if (and has-rname (stringp rname) (plusp (length rname)))
+        rname
+        (let* ((uri (coalton:call-coalton-function effect-ring:req-uri ring-req))
+               (qpos (and (stringp uri) (position #\? uri))))
+          (cond
+            ((not (stringp uri)) "/")
+            (qpos (subseq uri 0 qpos))
+            (t uri))))))
+
+(defun %emit-ring-access-log (rt-raw fiber method-str route-label status-code started-at)
+  "Emit structured `ring.access` INFO log ONLY when Rust's live filter admits `effect_ring::access`."
+  (when (mandrill-ffi:otel-filter-allows
+         rt-raw "effect_ring::access" mandrill-ffi:+mandrill-otel-log-info+)
+    (multiple-value-bind (hi lo sid parent-sid)
+        (effect-internal::%fiber-active-trace-quad fiber)
+      (let ((dur-ms (max 0 (floor (* 1000 (- (get-internal-real-time) started-at))
+                                  internal-time-units-per-second))))
+        (mandrill-ffi:otel-log-structured
+         rt-raw
+         mandrill-ffi:+mandrill-otel-log-info+
+         "effect_ring::access"
+         "ring.access"
+         (format nil "method=~A route=~A status=~D dur_ms=~D"
+                 method-str route-label status-code dur-ms)
+         :trace-id-hi hi
+         :trace-id-lo lo
+         :span-id sid
+         :parent-span-id parent-sid)))))
 
 (defun make-ring-event-handler (rt-raw sched handler env
                                 &key route-id->name
@@ -508,11 +597,12 @@
    State transitions are driven directly by the ACL2 guard-verified
    `mandrill-formal-kernels:lifecycle-step` reducer."
   (let* ((resolved-handler (resolve-coalton-fn handler))
+         (custom-commit-p (not (null dispatch-commit-fn)))
          (commit-runner
            (or dispatch-commit-fn
                (lambda (req-id ring-req)
                  (coalton:call-coalton-function
-                  effect-ring::%dispatch-and-commit-ring-env
+                  effect-ring::%dispatch-and-commit-ring-env-status
                   resolved-handler req-id ring-req))))
          (in-flight-fibers (make-hash-table :test 'eql))
          (req-lifecycles   (make-hash-table :test 'eql))
@@ -551,7 +641,11 @@
                (let ((f (bt:with-lock-held (in-flight-lock)
                           (prog1 (gethash req-id in-flight-fibers)
                             (remhash req-id in-flight-fibers)))))
-                 (when f (ignore-errors (effect-internal:fiber-interrupt f)))))
+                 (when f
+                   (handler-case (effect-internal:fiber-interrupt f)
+                     (error (c)
+                       (%log-ring-error rt-raw "effect_ring::dispatch" "ring.fiber.interrupt_failed"
+                                        (format nil "req_id=~D err=~A" req-id c) f))))))
              (notify-server-shutdown! ()
                (let ((ids nil))
                  (bt:with-lock-held (in-flight-lock)
@@ -570,82 +664,137 @@
                    (remhash conn-id ws-sessions))))
              (dispatch-http-or-ws-request (req-id is-ws-event-p)
                (advance-lifecycle! req-id (if is-ws-event-p '(:admit-ws) '(:admit-http)))
-               (handler-case
-                   (multiple-value-bind (snap-st snap)
-                       (effect-server-internal:http-request-snapshot rt-raw req-id)
-                     (if (= snap-st effect-internal:+mandrill-status-ok+)
-                         (let* ((base-req (snapshot->ring-request req-id snap :route-id->name route-id->name))
-                                (ring-req (if request-transform-fn
-                                              (funcall request-transform-fn base-req)
-                                              base-req))
-                                (eff      (funcall commit-runner req-id ring-req))
-                                (fiber    (effect-internal:scheduler-fork-effect sched eff env)))
-                           (track-fiber req-id fiber)
-                           (effect-internal:fiber-register-waiter
-                            fiber
-                            (lambda (ex)
-                              (untrack-fiber req-id)
-                              (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
-                                (let ((ch (%exit-tag->kernel-channel tag)))
-                                  (cond
-                                    ((eq tag :succeeded)
-                                     (multiple-value-bind (ws-p pair) (%unwrap-coalton-opt payload)
-                                       (if ws-p
-                                           (progn
-                                             (advance-lifecycle! req-id '(:ws-upgrade))
-                                             (advance-lifecycle! req-id '(:fiber-exit :succeeded))
-                                             (let* ((listener (coalton:coalton
-                                                               (coalton:match (coalton:lisp (coalton:-> (coalton-prelude:Tuple effect:RawVal effect:RawVal)) () pair)
-                                                                 ((coalton-prelude:Tuple l coalton:_) l))))
-                                                    (proto    (coalton:coalton
-                                                               (coalton:match (coalton:lisp (coalton:-> (coalton-prelude:Tuple effect:RawVal effect:RawVal)) () pair)
-                                                                 ((coalton-prelude:Tuple coalton:_ p) p))))
-                                                    (sock     (coalton:call-coalton-function
-                                                               effect-ring::%make-ws-socket-sync req-id proto)))
-                                               (put-ws req-id (cons listener sock))
-                                               (%fork-ws-listener-effect
-                                                sched env req-id listener sock "on-open"
-                                                (coalton:call-coalton-function
-                                                 effect-ring::%ws-run-on-open listener sock))))
-                                           (progn
-                                             (advance-lifecycle! req-id '(:respond-finite 200))
-                                             (advance-lifecycle! req-id '(:fiber-exit :succeeded))))))
-                                    (t
-                                     ;; Governed strictly by ACL2 guard-verified `lifecycle-step`:
-                                     ;; `:interrupted` NEVER emits `:log-error` or `:write-500-fallback`;
-                                     ;; already-settled/abandoned requests NEVER double-emit `:write-500-fallback`.
-                                     (multiple-value-bind (_next actions)
-                                         (advance-lifecycle! req-id (list :fiber-exit ch))
-                                       (declare (ignore _next))
-                                       (when (member :log-error actions :test #'eq)
-                                         (format *error-output* "~&[effect-ring] ~A ~D failed (~A): ~S~%"
-                                                 (if is-ws-event-p "ws-connect" "request") req-id tag payload)
-                                         (finish-output *error-output*))
-                                       (when (member :write-500-fallback actions :test #'eq)
-                                         (ignore-errors
-                                           (effect-server-internal:http-respond-bytes
-                                            rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
-                                            :content-type "text/plain; charset=utf-8")))))))))))
-                         (multiple-value-bind (_next actions)
-                             (advance-lifecycle! req-id '(:fiber-exit :defected))
-                           (declare (ignore _next))
-                           (when (member :write-500-fallback actions :test #'eq)
-                             (ignore-errors
-                               (effect-server-internal:http-respond-bytes
-                                rt-raw req-id 500 (effect-internal:string->octets "Request Snapshot Error")
-                                :content-type "text/plain; charset=utf-8"))))))
-                 (error (c)
-                   (multiple-value-bind (_next actions)
-                       (advance-lifecycle! req-id '(:fiber-exit :defected))
-                     (declare (ignore _next))
-                     (when (member :log-error actions :test #'eq)
-                       (format *error-output* "~&[effect-ring] dispatch error for request ~D: ~A~%" req-id c)
-                       (finish-output *error-output*))
-                     (when (member :write-500-fallback actions :test #'eq)
-                       (ignore-errors
-                         (effect-server-internal:http-respond-bytes
-                          rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
-                          :content-type "text/plain; charset=utf-8"))))))))
+               (let ((active-fiber nil)
+                     (started-at (get-internal-real-time)))
+                 (handler-case
+                     (multiple-value-bind (snap-st snap)
+                         (effect-server-internal:http-request-snapshot rt-raw req-id)
+                       (if (= snap-st effect-internal:+mandrill-status-ok+)
+                           (let* ((method-str (effect-server-internal:http-request-snapshot-info-method snap))
+                                  (base-req (snapshot->ring-request req-id snap :route-id->name route-id->name))
+                                  (ring-req (if request-transform-fn
+                                                (funcall request-transform-fn base-req)
+                                                base-req))
+                                  (route-label (%normalized-route-label base-req))
+                                  (eff      (funcall commit-runner req-id ring-req))
+                                  (fiber    (effect-internal:scheduler-fork-effect sched eff env)))
+                             (setf active-fiber fiber)
+                             (track-fiber req-id fiber)
+                             (effect-internal:fiber-register-waiter
+                              fiber
+                              (lambda (ex)
+                                (untrack-fiber req-id)
+                                (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
+                                  (let ((ch (%exit-tag->kernel-channel tag)))
+                                    (cond
+                                      ((eq tag :succeeded)
+                                       (let ((status-code 200)
+                                             (ws-opt payload))
+                                         (unless custom-commit-p
+                                           (setf status-code
+                                                 (coalton:coalton
+                                                  (coalton:match
+                                                      (coalton:lisp
+                                                          (coalton:-> (coalton-prelude:Tuple coalton:U16 effect:RawVal))
+                                                          () payload)
+                                                    ((coalton-prelude:Tuple st coalton:_) st)))
+                                                 ws-opt
+                                                 (coalton:coalton
+                                                  (coalton:match
+                                                      (coalton:lisp
+                                                          (coalton:-> (coalton-prelude:Tuple coalton:U16 effect:RawVal))
+                                                          () payload)
+                                                    ((coalton-prelude:Tuple coalton:_ w) w)))))
+                                         (multiple-value-bind (ws-p pair) (%unwrap-coalton-opt ws-opt)
+                                           (if ws-p
+                                               (progn
+                                                 (advance-lifecycle! req-id '(:ws-upgrade))
+                                                 (advance-lifecycle! req-id '(:fiber-exit :succeeded))
+                                                 (%emit-ring-access-log rt-raw fiber method-str route-label 101 started-at)
+                                                 (let* ((listener (coalton:coalton
+                                                                   (coalton:match (coalton:lisp (coalton:-> (coalton-prelude:Tuple effect:RawVal effect:RawVal)) () pair)
+                                                                     ((coalton-prelude:Tuple l coalton:_) l))))
+                                                        (proto    (coalton:coalton
+                                                                   (coalton:match (coalton:lisp (coalton:-> (coalton-prelude:Tuple effect:RawVal effect:RawVal)) () pair)
+                                                                     ((coalton-prelude:Tuple coalton:_ p) p))))
+                                                        (sock     (coalton:call-coalton-function
+                                                                   effect-ring::%make-ws-socket-sync req-id proto)))
+                                                   (put-ws req-id (cons listener sock))
+                                                   (%fork-ws-listener-effect
+                                                    sched env req-id listener sock "on-open"
+                                                    (coalton:call-coalton-function
+                                                     effect-ring::%ws-run-on-open listener sock))))
+                                               (progn
+                                                 (advance-lifecycle! req-id (list :respond-finite status-code))
+                                                 (advance-lifecycle! req-id '(:fiber-exit :succeeded))
+                                                 (%emit-ring-access-log rt-raw fiber method-str route-label status-code started-at))))))
+                                      (t
+                                       ;; Governed strictly by ACL2 guard-verified `lifecycle-step`:
+                                       ;; `:interrupted` NEVER emits `:log-error` or `:write-500-fallback`;
+                                       ;; already-settled/abandoned requests NEVER double-emit `:write-500-fallback`.
+                                       (multiple-value-bind (_next actions)
+                                           (advance-lifecycle! req-id (list :fiber-exit ch))
+                                         (declare (ignore _next))
+                                         (unless (eq tag :interrupted)
+                                           (%emit-ring-access-log rt-raw fiber method-str route-label 500 started-at))
+                                         (when (member :log-error actions :test #'eq)
+                                           (multiple-value-bind (hi lo sid parent-sid)
+                                               (effect-internal::%fiber-active-trace-quad fiber)
+                                             (mandrill-ffi:otel-log-structured
+                                              rt-raw
+                                              mandrill-ffi:+mandrill-otel-log-error+
+                                              "effect_ring::dispatch"
+                                              "ring.dispatch.failed"
+                                              (format nil "kind=~A req_id=~D tag=~A"
+                                                      (if is-ws-event-p "ws-connect" "request") req-id tag)
+                                              :trace-id-hi hi
+                                              :trace-id-lo lo
+                                              :span-id sid
+                                              :parent-span-id parent-sid)))
+                                         (when (member :write-500-fallback actions :test #'eq)
+                                           (handler-case
+                                               (effect-server-internal:http-respond-bytes
+                                                rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
+                                                :content-type "text/plain; charset=utf-8")
+                                             (error (c)
+                                               (%log-ring-error rt-raw "effect_ring::dispatch" "ring.dispatch.fallback_500_failed"
+                                                                (format nil "req_id=~D phase=exit err=~A" req-id c) fiber))))))))))))
+                           (multiple-value-bind (_next actions)
+                               (advance-lifecycle! req-id '(:fiber-exit :defected))
+                             (declare (ignore _next))
+                             (when (member :write-500-fallback actions :test #'eq)
+                               (handler-case
+                                   (effect-server-internal:http-respond-bytes
+                                    rt-raw req-id 500 (effect-internal:string->octets "Request Snapshot Error")
+                                    :content-type "text/plain; charset=utf-8")
+                                 (error (c)
+                                   (%log-ring-error rt-raw "effect_ring::dispatch" "ring.dispatch.fallback_500_failed"
+                                                    (format nil "req_id=~D phase=snapshot err=~A" req-id c))))))))
+                   (error (c)
+                     (multiple-value-bind (_next actions)
+                         (advance-lifecycle! req-id '(:fiber-exit :defected))
+                       (declare (ignore _next))
+                       (when (member :log-error actions :test #'eq)
+                         (multiple-value-bind (hi lo sid parent-sid)
+                             (effect-internal::%fiber-active-trace-quad active-fiber)
+                           (mandrill-ffi:otel-log-structured
+                            rt-raw
+                            mandrill-ffi:+mandrill-otel-log-error+
+                            "effect_ring::dispatch"
+                            "ring.dispatch.error"
+                            (format nil "req_id=~D err=~A" req-id c)
+                            :trace-id-hi hi
+                            :trace-id-lo lo
+                            :span-id sid
+                            :parent-span-id parent-sid)))
+                       (when (member :write-500-fallback actions :test #'eq)
+                         (handler-case
+                             (effect-server-internal:http-respond-bytes
+                              rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
+                              :content-type "text/plain; charset=utf-8")
+                           (error (fallback-err)
+                             (%log-ring-error rt-raw "effect_ring::dispatch" "ring.dispatch.fallback_500_failed"
+                                              (format nil "req_id=~D phase=error err=~A" req-id fallback-err) active-fiber))))))))))
       (when (consp shutdown-hook-out)
         (setf (car shutdown-hook-out) #'notify-server-shutdown!))
       (lambda (ev)
@@ -723,9 +872,22 @@
           (rt-h  (ring-server-runtime-handle srv))
           (stop  (ring-server-on-stop srv))
           (sd-fn (ring-server-shutdown-lifecycle-fn srv)))
-      (when sd-fn (ignore-errors (funcall sd-fn)))
-      (when sched (ignore-errors (effect-internal:scheduler-stop sched t)))
-      (when stop  (ignore-errors (funcall stop)))
+      (let ((rt-raw (and rt-h (coalton:call-coalton-function effect:runtime-handle-raw rt-h))))
+        (when sd-fn
+          (handler-case (funcall sd-fn)
+            (error (c)
+              (%log-ring-error rt-raw "effect_ring::server" "ring.close.shutdown_hook_failed"
+                               (format nil "err=~A" c)))))
+        (when sched
+          (handler-case (effect-internal:scheduler-stop sched t)
+            (error (c)
+              (%log-ring-error rt-raw "effect_ring::server" "ring.close.scheduler_stop_failed"
+                               (format nil "err=~A" c)))))
+        (when stop
+          (handler-case (funcall stop)
+            (error (c)
+              (%log-ring-error rt-raw "effect_ring::server" "ring.close.on_stop_failed"
+                               (format nil "err=~A" c))))))
       (let ((report (unwrap-coalton-result
                      (coalton:call-coalton-function effect:runtime-destroy rt-h)
                      "ring:close!: runtime-destroy")))
@@ -771,17 +933,26 @@
         ((error (lambda (c)
                   (declare (ignore c))
                   (unless server-handle
-                    (when started (ignore-errors (effect-internal:scheduler-stop sched t)))
-                    (when on-stop (ignore-errors (funcall on-stop)))
-                    (ignore-errors (coalton:call-coalton-function effect:runtime-destroy rt-handle))))))
+                    (when started
+                      (handler-case (effect-internal:scheduler-stop sched t)
+                        (error (stop-err)
+                          (%log-ring-error rt-raw "effect_ring::server" "ring.serve.rollback_scheduler_stop_failed"
+                                           (format nil "err=~A" stop-err)))))
+                    (when on-stop
+                      (handler-case (funcall on-stop)
+                        (error (stop-err)
+                          (%log-ring-error rt-raw "effect_ring::server" "ring.serve.rollback_on_stop_failed"
+                                           (format nil "err=~A" stop-err)))))
+                    (handler-case (coalton:call-coalton-function effect:runtime-destroy rt-handle)
+                      (error (destroy-err)
+                        (%log-ring-error rt-raw "effect_ring::server" "ring.serve.rollback_destroy_failed"
+                                         (format nil "err=~A" destroy-err))))))))
       (when routes
         (register-ring-routes! rt-raw routes route-id->name))
       (when web-config
         (bootstrap-ring-web-runtime! rt-raw web-config))
       (when telemetry
         (bootstrap-ring-telemetry-runtime! rt-raw telemetry)
-        (when (getf telemetry :trace-event-ring)
-          (effect-internal:scheduler-set-trace-fibers sched t))
         (let ((otlp-fn (getf telemetry :otlp-handler)))
           (when otlp-fn
             (effect-internal:scheduler-register-otlp-handler

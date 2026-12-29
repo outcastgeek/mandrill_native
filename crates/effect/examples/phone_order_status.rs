@@ -13,6 +13,7 @@ use effect::{effect_die, effect_from_result};
 pub mod cafe_support;
 use cafe_support::Cafe;
 use cafe_support::transport::{PhoneSocket, PhoneTransport};
+use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId, RunFrames};
 use effect::websocket::{
     WebSocketConnectOptions, WebSocketConnection, WebSocketError, WebSocketLimits,
     WebSocketMessage, WebSocketReceive,
@@ -20,6 +21,7 @@ use effect::websocket::{
 use effect::{
     Effect, Exit, ResourceValue, Stream, effect, effect_socket, effect_stream_for_each, stream,
 };
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::{sync::Arc, time::Duration};
 
@@ -28,25 +30,24 @@ type PhoneStorage = effect::EffectConstruction<Phone, WebSocketError>;
 /// Await the customer's feed, then finish its close handshake before releasing ownership.
 fn read_phone(
     connection: ResourceValue<WebSocketConnection>,
-    storage: Arc<PhoneStorage>,
+    storage: &Arc<PhoneStorage>,
     owner: Arc<Phone>,
 ) -> Effect<(), WebSocketError, Phone> {
-    let run_storage = Arc::clone(&storage);
+    let run_storage = Arc::clone(storage);
     effect! {
-        storage: &storage;
+        storage: storage.as_ref();
         let storage = Arc::clone(&run_storage);
-        let owner=owner.clone();
-        let connection=connection.try_clone();
-        let connection=effect_from_result! {once;result: connection.map_err(WebSocketError::Memory),}?;
-        let feed=effect_from_result! {once;result: connection.try_clone().map_err(WebSocketError::Memory),}?;
+        let owner = Arc::clone(&owner);
+        let connection = connection.try_clone();
+        let connection = effect_from_result! { once; result: connection.map_err(WebSocketError::Memory), }?;
+        let feed = effect_from_result! { once; result: connection.try_clone().map_err(WebSocketError::Memory), }?;
         effect_stream_for_each! {
             storage: &storage,
             execution: &owner.execution,
-            stream: messages(feed, storage.clone(), owner.clone()),
+            stream: messages(feed, &storage, &owner),
             body: |message: effect::WebSocketText| {
                 let write = effect::effect_sync! {
                     once; body: move || {
-                        use std::io::Write;
                         writeln!(std::io::stdout().lock(), "Ticket 104: {message}.")
                     },
                 };
@@ -59,9 +60,9 @@ fn read_phone(
                 }
             },
         }?;
-        let close=match connection.with(|socket|socket.close::<Phone>()) {
-            Ok(close)=>close,
-            Err(defect)=>effect_die! {defect: defect,}?,
+        let close = match connection.with(WebSocketConnection::close::<Phone>) {
+            Ok(close) => close,
+            Err(defect) => effect_die! { defect: defect, }?,
         };
         close?;
     }
@@ -69,19 +70,19 @@ fn read_phone(
 /// Read complete text messages until the native peer closes its finite feed.
 fn messages(
     connection: ResourceValue<WebSocketConnection>,
-    storage: Arc<PhoneStorage>,
-    owner: Arc<Phone>,
+    storage: &Arc<PhoneStorage>,
+    owner: &Arc<Phone>,
 ) -> Stream<effect::WebSocketText, WebSocketError, Phone> {
-    let body_storage = storage.clone();
+    let body_storage = Arc::clone(storage);
     stream! {
-        body;storage: &*storage,memory: &owner.stream_memory,body: {
-        let storage=body_storage.clone();
-        let connection=connection.try_clone();
-        let connection=effect_from_result! {once;storage: &*storage,result: connection.map_err(WebSocketError::Memory),}?;
+        body; storage: storage.as_ref(), memory: &owner.stream_memory, body: {
+        let storage = Arc::clone(&body_storage);
+        let connection = connection.try_clone();
+        let connection = effect_from_result! { once; storage: &*storage, result: connection.map_err(WebSocketError::Memory), }?;
         loop {
-            let receive=match connection.with(|socket|socket.receive::<Phone>()) {
-                Ok(receive)=>receive,
-                Err(defect)=>effect_die! {defect: defect,}?,
+            let receive = match connection.with(WebSocketConnection::receive::<Phone>) {
+                Ok(receive) => receive,
+                Err(defect) => effect_die! { defect: defect, }?,
             };
             match receive? {
                 WebSocketReceive::Message(WebSocketMessage::Text(message)) => yield message,
@@ -124,9 +125,8 @@ impl Phone {
     fn open(
         cafe: Arc<Cafe<PhoneTransport>>,
         memory: effect::memory::PreparedMemory<'static>,
-        region: effect::memory::RegionId,
-    ) -> Result<Arc<Self>, effect::memory::MemoryError> {
-        use effect::memory::{MemoryError, RunFrames};
+        region: RegionId,
+    ) -> Result<Arc<Self>, MemoryError> {
         let layout = std::alloc::Layout::from_size_align(8192, 64)
             .map_err(|_| MemoryError::InvalidLayout)?;
         let frames = RunFrames::new(
@@ -217,7 +217,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::from("preparing"),
         Arc::from("ready"),
     ];
-    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
     let region = RegionId::named("phone-status-storage");
     let capacity = Bytes::new(8 * 1024 * 1024);
     let memory = MemoryPlan::new(
@@ -257,17 +256,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scope_owner = Arc::clone(&env);
     let program = if accepted_mode {
         effect_socket! {
-            socket;storage: &*storage,cleanup: &env.cleanup,memory:&env.memory,execution:&env.execution, limits: bounds,
-            acquire:effect_from_result! {once;storage:&*storage,result:PhoneSocket::owned(accepted.clone(),&env.recipes).map_err(WebSocketError::Memory),},
-            body: move |connection|read_phone(connection,body_storage.clone(),scope_owner.clone()),
+            socket; storage: &*storage, cleanup: &env.cleanup, memory: &env.memory, execution: &env.execution, limits: bounds,
+            acquire: effect_from_result! { once; storage: &*storage, result: PhoneSocket::owned(accepted, &env.recipes).map_err(WebSocketError::Memory), },
+            body: move |connection| read_phone(connection, &body_storage, Arc::clone(&scope_owner)),
         }
     } else {
         effect_socket! {
-            connection;storage: &*storage,cleanup: &env.cleanup,memory:&env.memory,execution:&env.execution, options: WebSocketConnectOptions {
-                uri: env.metadata.uri("ws://cafe.local/orders/104")?, headers: Default::default(),
+            connection; storage: &*storage, cleanup: &env.cleanup, memory: &env.memory, execution: &env.execution, options: WebSocketConnectOptions {
+                uri: env.metadata.uri("ws://cafe.local/orders/104")?, headers: effect::HttpHeaders::default(),
                 subprotocols: env.metadata.protocols(["cafe.status"])?, limits: bounds,
             },
-            body: move |connection|read_phone(connection,body_storage.clone(),scope_owner.clone()),
+            body: move |connection| read_phone(connection, &body_storage, Arc::clone(&scope_owner)),
         }
     };
     let result =
@@ -289,12 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .all_released()
             .map_err(|error| error.message().to_owned())?
     });
-    {
-        use std::io::Write;
-        writeln!(
-            std::io::stdout().lock(),
-            "Customer feed closed and released."
-        )?;
-    };
+    writeln!(
+        std::io::stdout().lock(),
+        "Customer feed closed and released."
+    )?;
     Ok(())
 }

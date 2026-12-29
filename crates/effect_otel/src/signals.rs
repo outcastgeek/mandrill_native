@@ -9,32 +9,42 @@ use prepared::SharedSignalRecord;
 pub use prepared::{PreparedAttributeWriter, PreparedOtelRedaction, PreparedOtelSignalCapacity};
 use prepared::{PreparedSignals, SignalRecord};
 
+use crate::context::{attached_parent_span_id, with_attached_parent_span_id};
 use crate::demand::layout_union;
 use crate::{BorrowedProviders, OtelContext, OtelMetricRecorder, effect_future, otel};
 #[cfg(feature = "server")]
 use effect::memory::MetadataLock;
 use effect::memory::{MemoryError, PreparedMemory, RegionId, SharedFrameValue};
 use effect::{
-    Annotations, Defect, Diagnostics, Effect, EffectConstruction, Exit, HasClock, HasTracer,
-    LogEvent, LogLevel, Logger, PollInstrumentation, PollScope, PreparedDiagnostics,
+    Annotations, Defect, DefectKind, Diagnostics, Effect, EffectConstruction, Exit, HasClock,
+    HasTracer, LogEvent, LogLevel, Logger, PollInstrumentation, PollScope, PreparedDiagnostics,
     PreparedLogEvent, PreparedPollHook, PreparedTraceAnnotations, PreparedTraceContext,
-    PreparedTracePool, SpanFinish, SpanId, SpanOutcome, SpanStart, TraceContext, Tracer, effect,
-    service,
+    PreparedTracePool, PrimaryOutcome, SpanFinish, SpanId, SpanOutcome, SpanStart, TraceContext,
+    Tracer, effect, service,
 };
 use effect_tracing::{
-    NativePollScope, PreparedSpanAnnotations, PreparedSpanStart, SpanAdmission, TracingBackend,
+    FilterLogSink, NativePollScope, PreparedSpanAnnotations, PreparedSpanStart, SinkEventRecord,
+    SinkFieldValue, SinkSpanRecord, SinkTraceContext, SpanAdmission, TracingBackend,
     TracingStorage,
 };
 use opentelemetry::baggage::BaggageExt;
+use opentelemetry::logs::{
+    AnyValue, LogRecord as OtelLogRecord, Logger as OtelSdkLogger,
+    LoggerProvider as OtelSdkLoggerProvider, Severity,
+};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{KeyValue, Value};
 use std::alloc::Layout;
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tracing::event;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 
 /// Checked failures retain provider diagnostics without exposing application data.
 #[derive(Clone, Debug)]
@@ -178,12 +188,35 @@ impl PreparedPendingSpan {
     }
 }
 
+/// Child span pending metadata carrying explicit target, kind, and shared immutable attributes.
+struct ChildPendingSpan {
+    /// Explicit target override for `FilterSinkLayer` and `effect.target` attribute.
+    target: &'static str,
+    /// SDK span kind for the child span.
+    kind: opentelemetry::trace::SpanKind,
+    /// Shared immutable initial attributes redacted before export.
+    attributes: Arc<[KeyValue]>,
+}
+
+impl ChildPendingSpan {
+    /// Retain another lightweight view of this child span's metadata.
+    fn clone_shared(&self) -> Self {
+        Self {
+            target: self.target,
+            kind: self.kind.clone(),
+            attributes: Arc::clone(&self.attributes),
+        }
+    }
+}
+
 /// Ordinary or regional pending span-start metadata attached for one synchronous span start.
 enum PendingOptions {
     /// Ordinary shared `SpanOptions` (carrying owned `Vec<KeyValue>` / `Vec<Link>`).
     Ordinary(Arc<SpanOptions>),
     /// Zero-heap regional span options with optional pre-staged `SharedSignalRecord`.
     Prepared(PreparedPendingSpan),
+    /// Child span options carrying explicit target, kind, and immutable shared attributes.
+    Child(ChildPendingSpan),
 }
 
 impl PendingOptions {
@@ -192,6 +225,7 @@ impl PendingOptions {
         match self {
             Self::Ordinary(options) => Ok(Self::Ordinary(Arc::clone(options))),
             Self::Prepared(prepared) => Ok(Self::Prepared(prepared.try_clone()?)),
+            Self::Child(child) => Ok(Self::Child(child.clone_shared())),
         }
     }
 }
@@ -274,6 +308,8 @@ pub struct OtelBackend {
     prepared: Option<SharedFrameValue<PreparedSignals>>,
     /// Preadmitted diagnostic storage used by the prepared tracing route.
     prepared_diagnostics: Option<PreparedDiagnostics>,
+    /// Optional lock-free target filter and structured log/span waterfall sink.
+    filter_sink: Option<Arc<FilterLogSink>>,
 }
 
 /// Borrowed tracing and callback storage for an OpenTelemetry backend.
@@ -282,6 +318,59 @@ pub struct OtelBackendStorage<'a> {
     pub tracing: &'a effect_tracing::TracingStorage,
     /// Storage for backend control callbacks.
     pub controls: &'a effect::memory::FramePool<'static>,
+}
+
+/// Configuration for ordinary [`OtelBackend::new`] construction over a supplied dispatch.
+pub struct OtelBackendConfig<'a> {
+    /// Per-backend tracing dispatch carrying official OpenTelemetry and optional filter layers.
+    pub dispatch: tracing::Dispatch,
+    /// Borrowed tracing span-map and callback control storage.
+    pub storage: &'a OtelBackendStorage<'a>,
+    /// Diagnostic sink retaining telemetry failures without altering business exits.
+    pub diagnostics: Diagnostics,
+    /// Caller-owned borrowed SDK providers.
+    pub providers: BorrowedProviders,
+    /// Explicit detached base OpenTelemetry context and baggage.
+    pub context: OtelContext,
+    /// Redaction callbacks applied prior to export and core annotation emission.
+    pub redaction: Redaction,
+    /// Configured native OpenTelemetry metric recorder.
+    pub metrics: OtelMetricRecorder,
+    /// Explicit `tracing::Level` used when creating spans through this backend.
+    pub span_level: tracing::Level,
+}
+
+/// Configuration for direct prepared [`OtelBackend::new_prepared`] construction without an
+/// intermediate ordinary [`TracingStorage`] or discarded [`TracingBackend::new`].
+pub struct PreparedOtelBackendConfig<'a> {
+    /// Per-backend tracing dispatch carrying official OpenTelemetry and optional filter layers.
+    pub dispatch: tracing::Dispatch,
+    /// Caller-owned regional memory backing prepared tracing and signal records.
+    pub memory: &'a PreparedMemory<'static>,
+    /// Target region inside `memory` funding signal and prepared tracing storage.
+    pub region: RegionId,
+    /// Control frame pool retaining prepared signals, tracing controls, and callback closures.
+    pub controls: &'a effect::memory::FramePool<'static>,
+    /// Physical bounds for prepared tracing spans, signal staging records, attributes, and links.
+    pub capacity: PreparedOtelSignalCapacity,
+    /// Regional zero-heap span annotation and attribute redaction closures.
+    pub prepared_redaction: PreparedOtelRedaction,
+    /// Ordinary redaction callbacks retained for message redaction and ordinary compatibility paths.
+    pub redaction: Redaction,
+    /// Fallback core diagnostic sink retained alongside `prepared_diagnostics`.
+    pub diagnostics: Diagnostics,
+    /// Pre-admitted regional diagnostics sink attached to tracing and signal operations.
+    pub prepared_diagnostics: PreparedDiagnostics,
+    /// Caller-owned borrowed SDK providers.
+    pub providers: BorrowedProviders,
+    /// Explicit detached base OpenTelemetry context and baggage.
+    pub context: OtelContext,
+    /// Configured native OpenTelemetry metric recorder.
+    pub metrics: OtelMetricRecorder,
+    /// Explicit `tracing::Level` used when creating spans through this backend.
+    pub span_level: tracing::Level,
+    /// Optional lock-free target filter and structured log/span waterfall sink.
+    pub filter_sink: Option<Arc<FilterLogSink>>,
 }
 
 impl OtelBackend {
@@ -302,11 +391,12 @@ impl OtelBackend {
         let redact = make_ordinary_otel_annotate(None);
         let admit = make_ordinary_otel_admit(None);
         let start = make_ordinary_otel_start(None);
+        let finish = make_finish_otel_span();
         TracingBackend::tracer_with_retained_hooks_control_frame_layout(
             &redact,
             &admit,
             &start,
-            &finish_otel_span,
+            &finish,
         )
     }
 
@@ -319,11 +409,12 @@ impl OtelBackend {
         let redact = make_prepared_otel_annotate(None);
         let before = make_prepared_otel_before_start(None);
         let start = make_prepared_otel_start(None);
+        let finish = make_finish_otel_span();
         TracingBackend::tracer_with_prepared_retained_hooks_control_frame_layout(
             &redact,
             &before,
             &start,
-            &finish_otel_span,
+            &finish,
         )
     }
 
@@ -382,23 +473,23 @@ impl OtelBackend {
     }
 
     /// Build over a supplied dispatch with the appropriate official native layers.
-    /// `storage` bounds tracing and control records; metric bounds live in `metrics`.
-    /// `span_level` explicitly selects the native `tracing` level used for created spans.
+    /// `config.storage` bounds tracing and control records; metric bounds live in `config.metrics`.
+    /// `config.span_level` explicitly selects the native `tracing` level used for created spans.
     /// The providers are retained but never implicitly shut down by this backend.
     ///
     /// # Errors
     /// Returns the actual memory refusal while retaining tracing or control storage.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        dispatch: tracing::Dispatch,
-        storage: &OtelBackendStorage<'_>,
-        diagnostics: Diagnostics,
-        providers: BorrowedProviders,
-        context: OtelContext,
-        redaction: Redaction,
-        metrics: OtelMetricRecorder,
-        span_level: tracing::Level,
-    ) -> Result<Self, MemoryError> {
+    pub fn new(config: OtelBackendConfig<'_>) -> Result<Self, MemoryError> {
+        let OtelBackendConfig {
+            dispatch,
+            storage,
+            diagnostics,
+            providers,
+            context,
+            redaction,
+            metrics,
+            span_level,
+        } = config;
         let &OtelBackendStorage {
             tracing: storage,
             controls,
@@ -413,7 +504,108 @@ impl OtelBackend {
             diagnostics,
             prepared: None,
             prepared_diagnostics: None,
+            filter_sink: None,
         })
+    }
+
+    /// Build a prepared [`OtelBackend`] directly against `config.memory` and `config.region`,
+    /// provisioning [`TracingBackend::prepare`] and `PreparedSignals` in one pass with zero
+    /// discarded intermediate [`TracingBackend::new`].
+    ///
+    /// # Errors
+    /// Returns the actual layout, regional allocation, control-frame, or ownership refusal while
+    /// preparing tracing, signal, and diagnostic backing.
+    pub fn new_prepared(config: PreparedOtelBackendConfig<'_>) -> Result<Self, MemoryError> {
+        let PreparedOtelBackendConfig {
+            dispatch,
+            memory,
+            region,
+            controls,
+            capacity,
+            prepared_redaction,
+            redaction,
+            diagnostics,
+            prepared_diagnostics,
+            providers,
+            context,
+            metrics,
+            span_level,
+            filter_sink,
+        } = config;
+        let controls = controls.try_clone()?;
+        let frame = controls.reserve::<PreparedSignals>()?;
+        let signals = PreparedSignals::prepare(memory, region, capacity, prepared_redaction)?;
+        let tracing = TracingBackend::prepare(
+            dispatch,
+            &controls,
+            memory,
+            region,
+            capacity.tracing,
+            diagnostics.clone(),
+            span_level,
+        )?
+        .with_prepared_diagnostics(prepared_diagnostics.try_clone()?);
+        Ok(Self {
+            tracing,
+            controls,
+            providers,
+            context,
+            redaction,
+            metrics,
+            diagnostics,
+            prepared: Some(frame.initialize_shared(signals)),
+            prepared_diagnostics: Some(prepared_diagnostics),
+            filter_sink,
+        })
+    }
+
+    /// Attach a shared [`FilterLogSink`] for lock-free target filtering and direct
+    /// structured log/span emission (retained across [`Self::try_clone`]).
+    #[must_use]
+    pub fn with_filter_sink(mut self, sink: Arc<FilterLogSink>) -> Self {
+        self.filter_sink = Some(sink);
+        self
+    }
+
+    /// Borrow the directly attached [`FilterLogSink`], if configured.
+    #[must_use]
+    pub const fn filter_sink(&self) -> Option<&Arc<FilterLogSink>> {
+        self.filter_sink.as_ref()
+    }
+
+    /// Borrow the directly attached [`FilterLogSink`], if configured.
+    fn active_filter_sink(&self) -> Option<&FilterLogSink> {
+        self.filter_sink.as_deref()
+    }
+
+    /// Fast-check whether `target` at `level` is currently permitted by the attached
+    /// [`FilterLogSink`] or the underlying tracing dispatch.
+    #[must_use]
+    pub fn allows(&self, target: &str, level: tracing::Level) -> bool {
+        if let Some(sink) = self.active_filter_sink() {
+            return sink.allows(target, level);
+        }
+        self.tracing_level_enabled(level)
+    }
+
+    /// Return `(trace_id_hi, trace_id_lo, span_id, parent_span_id, trace_flags)` from `ctx`
+    /// when valid, otherwise from the active native OpenTelemetry context or this backend's
+    /// explicit base context.
+    #[must_use]
+    pub fn active_trace_ids(
+        &self,
+        ctx: Option<&OtelContext>,
+    ) -> Option<(u64, u64, u64, u64, u8)> {
+        if let Some(explicit) = ctx
+            && let Some(ids) = explicit.trace_ids_with_parent()
+        {
+            return Some(ids);
+        }
+        let current = opentelemetry::Context::current();
+        if current.span().span_context().is_valid() {
+            return OtelContext::from_native(&current).trace_ids_with_parent();
+        }
+        self.context.trace_ids_with_parent()
     }
 
     /// Read the explicit native `tracing` level configured for spans created by this backend.
@@ -453,6 +645,7 @@ impl OtelBackend {
                 .as_ref()
                 .map(PreparedDiagnostics::try_clone)
                 .transpose()?,
+            filter_sink: self.filter_sink.as_ref().map(Arc::clone),
         })
     }
 
@@ -578,7 +771,7 @@ impl OtelBackend {
                 make_prepared_otel_annotate(Some(redact)),
                 make_prepared_otel_before_start(Some((prepare, records))),
                 make_prepared_otel_start(Some(start)),
-                finish_otel_span,
+                make_finish_otel_span(),
             );
         }
         let redaction = self.redaction.clone();
@@ -587,7 +780,7 @@ impl OtelBackend {
             make_ordinary_otel_annotate(Some(redaction)),
             make_ordinary_otel_admit(Some(admit)),
             make_ordinary_otel_start(Some(start)),
-            finish_otel_span,
+            make_finish_otel_span(),
         )
     }
 
@@ -600,7 +793,7 @@ impl OtelBackend {
         explicit_parent: Option<&OtelContext>,
         parent: Option<&SpanId>,
     ) -> Result<(), Defect> {
-        let parent = if let Some(explicit) = explicit_parent {
+        let raw_parent = if let Some(explicit) = explicit_parent {
             explicit.native().clone()
         } else if is_bridge_attached() {
             OtelContext::from_native(&opentelemetry::Context::current()).into_native()
@@ -612,6 +805,14 @@ impl OtelBackend {
             )
             .into_native()
         };
+        let parent_span_ref = raw_parent.span();
+        let parent_sc = parent_span_ref.span_context();
+        let parent_sid = if parent_sc.is_valid() {
+            u64::from_be_bytes(parent_sc.span_id().to_bytes())
+        } else {
+            0
+        };
+        let parent = with_attached_parent_span_id(&raw_parent, parent_sid);
         span.set_parent(parent)
             .map_err(|error| Defect::new(error.to_string()))?;
         span.record("otel.name", name);
@@ -640,6 +841,13 @@ impl OtelBackend {
         self.tracing
             .dispatch()
             .enabled(otel_log_event_metadata(level))
+    }
+
+    /// Check whether the selected tracing dispatch can accept events at a `tracing::Level`.
+    fn tracing_level_enabled(&self, level: tracing::Level) -> bool {
+        self.tracing
+            .dispatch()
+            .enabled(otel_log_event_metadata_for_level(level))
     }
 
     /// Emit one redacted log directly without cloning the backend, trace context, or building a temporary `Logger`.
@@ -997,7 +1205,13 @@ impl OtelBackend {
                 },
                 |span, start_info| {
                     self.attach_span_fields(span, &start_info.name, kind, parent, None)?;
-                    *captured.borrow_mut() = Some(OtelContext::from_native(&span.context()));
+                    let otel_ctx = OtelContext::from_native(&span.context());
+                    if otel_ctx.span_context().is_valid()
+                        && let Some(sink) = self.active_filter_sink()
+                    {
+                        activate_span_sink_meta(span, &otel_ctx, sink);
+                    }
+                    *captured.borrow_mut() = Some(otel_ctx);
                     Ok(())
                 },
             )
@@ -1085,12 +1299,147 @@ impl OtelBackend {
             time: std::time::Duration::ZERO,
         };
         self.tracing
-            .finish_retained_span(&info, finish_otel_span)
+            .finish_retained_span(&info, make_finish_otel_span())
             .map_err(defect_to_native_error)
     }
 
+    /// Emit one structured, trace-correlated log event directly from borrowed fields without
+    /// allocating intermediate `Vec`, `Arc`, or `String` buffers on the hot path.
+    ///
+    /// Executes the lock-free [`Self::allows`] fast-path first (~1 ns, zero allocations when
+    /// disabled), resolves trace/span identifiers on the stack, writes directly into the active
+    /// [`FilterLogSink`], and only constructs an OpenTelemetry SDK `LogRecord` when provider
+    /// admission succeeds and `logger.event_enabled(...)` is true.
+    pub fn emit_structured_log_borrowed(
+        &self,
+        level: tracing::Level,
+        target: &str,
+        event: &str,
+        fields: &[(&str, SinkFieldValue<'_>)],
+        ctx: Option<&OtelContext>,
+    ) {
+        if !self.allows(target, level) {
+            return;
+        }
+        let ids = self.active_trace_ids(ctx);
+        let hex = StackHexIds::from_ids(ids);
+        let sink = self.active_filter_sink();
+        if let Some(sink) = sink {
+            let rec = SinkEventRecord {
+                level,
+                target,
+                event,
+                message: "",
+                ctx: hex.as_sink_context("", ""),
+                fields,
+            };
+            sink.record_structured_event(&rec);
+        }
+        let Ok(_permit) = self.providers.admit() else {
+            return;
+        };
+        let log_meta = StructuredLogMeta {
+            level,
+            target,
+            event_name: event,
+            message: "",
+        };
+        if let Some(sink) = sink {
+            self.emit_sdk_log_record_with_fields(&log_meta, ids, hex.parent_span_id_str(), |emit| {
+                for &(key, val) in fields {
+                    if !key.is_empty() && !sink.is_redacted(key) {
+                        emit(key, val);
+                    }
+                }
+            });
+            return;
+        }
+        // Fail-closed redaction when no `FilterLogSink` is attached: route through
+        // `self.prepared` / `self.redaction` so public callers never leak raw sensitive fields.
+        let mut raw_kvs = Vec::with_capacity(fields.len());
+        for &(key, val) in fields {
+            if !key.is_empty() {
+                raw_kvs.push(KeyValue::new(
+                    key.to_owned(),
+                    match val {
+                        SinkFieldValue::Str(s) => opentelemetry::Value::String(s.to_owned().into()),
+                        SinkFieldValue::I64(v) => opentelemetry::Value::I64(v),
+                        SinkFieldValue::U64(v) => {
+                            opentelemetry::Value::I64(i64::try_from(v).unwrap_or(i64::MAX))
+                        }
+                        SinkFieldValue::F64(v) => opentelemetry::Value::F64(v),
+                        SinkFieldValue::Bool(v) => opentelemetry::Value::Bool(v),
+                    },
+                ));
+            }
+        }
+        let mut redacted = StoredAttrs::<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>::new();
+        if self
+            .redact_attrs_into_stack(event, &raw_kvs, &mut redacted)
+            .is_err()
+        {
+            return;
+        }
+        let mut buf = [("", SinkFieldValue::Bool(false)); MAX_SINK_ATTRS];
+        let count = redacted.collect(&mut buf);
+        let safe_fields = buf.get(..count).unwrap_or(&[]);
+        self.emit_sdk_log_record_with_fields(&log_meta, ids, hex.parent_span_id_str(), |emit| {
+            for &(key, val) in safe_fields {
+                emit(key, val);
+            }
+        });
+    }
+
+    /// Emit one structured, redacted, trace-correlated log event without heap `String`
+    /// allocations for trace/span IDs.
+    ///
+    /// Fast-rejects via [`Self::allows`] before acquiring provider admission or running redaction.
+    ///
+    /// # Errors
+    /// Returns provider closure, prepared staging refusal, or attribute redaction failure.
+    pub fn emit_structured_log_prepared(
+        &self,
+        level: tracing::Level,
+        target: &str,
+        event_name: &str,
+        attrs: &[KeyValue],
+        context: Option<&OtelContext>,
+    ) -> Result<(), NativeError> {
+        if !self.allows(target, level) {
+            return Ok(());
+        }
+        let _permit = self.providers.admit()?;
+        let ids = self.active_trace_ids(context);
+        let hex = StackHexIds::from_ids(ids);
+        let mut staged = StoredAttrs::<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>::new();
+        self.redact_attrs_into_stack(event_name, attrs, &mut staged)?;
+        let log_meta = StructuredLogMeta {
+            level,
+            target,
+            event_name,
+            message: "",
+        };
+        if let Some(sink) = self.active_filter_sink() {
+            let mut fields_buf = [("", SinkFieldValue::Bool(false)); MAX_SINK_ATTRS];
+            let count = staged.collect(&mut fields_buf);
+            let fields = fields_buf.get(..count).unwrap_or(&[]);
+            let rec = SinkEventRecord {
+                level,
+                target,
+                event: event_name,
+                message: "",
+                ctx: hex.as_sink_context("", ""),
+                fields,
+            };
+            sink.record_structured_event(&rec);
+        }
+        self.emit_sdk_log_record(&log_meta, ids, hex.parent_span_id_str(), &staged);
+        Ok(())
+    }
+
     /// Emit one redacted, optionally trace-correlated structured log record through this
-    /// backend's `"effect::log"` dispatch with explicit `effect.target` and `effect.trace_id`.
+    /// backend's `"effect::log"` dispatch with explicit `effect.target`, `effect.trace_id`,
+    /// `effect.span_id`, and `effect.parent_span_id` formatted in stack hex buffers.
     ///
     /// # Errors
     /// Returns provider closure or message redaction failure.
@@ -1101,31 +1450,210 @@ impl OtelBackend {
         message: &str,
         context: Option<&OtelContext>,
     ) -> Result<(), NativeError> {
+        self.emit_correlated_log_with_fields(level, target, message, &[], context)
+    }
+
+    /// Emit one redacted, optionally trace-correlated structured log record carrying typed
+    /// attributes, formatting `(trace_id, span_id, parent_span_id)` strictly in stack hex buffers.
+    ///
+    /// # Errors
+    /// Returns provider closure, prepared staging refusal, or message/attribute redaction failure.
+    pub fn emit_correlated_log_with_fields(
+        &self,
+        level: tracing::Level,
+        target: &str,
+        message: &str,
+        fields: &[KeyValue],
+        context: Option<&OtelContext>,
+    ) -> Result<(), NativeError> {
+        if !self.allows(target, level) {
+            return Ok(());
+        }
         let _permit = self.providers.admit()?;
         let redacted = (self.redaction.message)(message).map_err(NativeError::Native)?;
-        let trace_hex = context
-            .and_then(OtelContext::trace_ids)
-            .map_or_else(String::new, |(hi, lo, _, _)| format!("{hi:016x}{lo:016x}"));
+        let ids = self.active_trace_ids(context);
+        let hex = StackHexIds::from_ids(ids);
+        let mut staged = StoredAttrs::<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>::new();
+        if !fields.is_empty() {
+            self.redact_attrs_into_stack("", fields, &mut staged)?;
+        }
+        let log_meta = StructuredLogMeta {
+            level,
+            target,
+            event_name: "",
+            message: &redacted,
+        };
+        if let Some(sink) = self.active_filter_sink() {
+            let mut fields_buf = [("", SinkFieldValue::Bool(false)); MAX_SINK_ATTRS];
+            let count = staged.collect(&mut fields_buf);
+            let slice = fields_buf.get(..count).unwrap_or(&[]);
+            let rec = SinkEventRecord {
+                level,
+                target,
+                event: "",
+                message: &redacted,
+                ctx: hex.as_sink_context("", ""),
+                fields: slice,
+            };
+            sink.record_structured_event(&rec);
+            self.emit_sdk_log_record(&log_meta, ids, hex.parent_span_id_str(), &staged);
+            return Ok(());
+        }
+        if !fields.is_empty() {
+            self.emit_sdk_log_record(&log_meta, ids, hex.parent_span_id_str(), &staged);
+            return Ok(());
+        }
         let _ctx_guard = context.map(|ctx| ctx.native().clone().attach());
-        tracing::dispatcher::with_default(self.tracing.dispatch(), || match level {
-            tracing::Level::TRACE => {
-                event!(target: "effect::log", tracing::Level::TRACE, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
-            }
-            tracing::Level::DEBUG => {
-                event!(target: "effect::log", tracing::Level::DEBUG, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
-            }
-            tracing::Level::INFO => {
-                event!(target: "effect::log", tracing::Level::INFO, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
-            }
-            tracing::Level::WARN => {
-                event!(target: "effect::log", tracing::Level::WARN, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
-            }
-            tracing::Level::ERROR => {
-                event!(target: "effect::log", tracing::Level::ERROR, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
-            }
-        });
+        emit_correlated_tracing_event(
+            self.tracing.dispatch(),
+            level,
+            target,
+            &hex,
+            &redacted,
+        );
         Ok(())
     }
+
+    /// Redact `attrs` via prepared regional staging or ordinary redaction into a stack attribute table.
+    fn redact_attrs_into_stack(
+        &self,
+        name: &str,
+        attrs: &[KeyValue],
+        out: &mut StoredAttrs<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>,
+    ) -> Result<(), NativeError> {
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        if let Some(prepared) = &self.prepared {
+            let record = prepared.value().stage(name, attrs, &[])?;
+            let (_, mut groups) = record.parts()?;
+            let group = groups.next()?;
+            group.for_each(|kv| out.upsert_kv(&kv))?;
+            return Ok(());
+        }
+        for kv in (self.redaction.attributes)(attrs).map_err(NativeError::Native)? {
+            out.upsert_kv(&kv);
+        }
+        Ok(())
+    }
+
+    /// Emit one typed `SdkLogRecord` directly to `self.providers.logger()` without re-entering
+    /// `FilterSinkLayer`.
+    fn emit_sdk_log_record(
+        &self,
+        meta: &StructuredLogMeta<'_>,
+        ids: Option<(u64, u64, u64, u64, u8)>,
+        parent_hex: &str,
+        attrs: &StoredAttrs<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>,
+    ) {
+        self.emit_sdk_log_record_with_fields(meta, ids, parent_hex, |emit| {
+            attrs.for_each_field(emit);
+        });
+    }
+
+    /// Emit one typed `SdkLogRecord` directly to `self.providers.logger()` only when
+    /// `logger.event_enabled(...)` permits emission.
+    fn emit_sdk_log_record_with_fields(
+        &self,
+        meta: &StructuredLogMeta<'_>,
+        ids: Option<(u64, u64, u64, u64, u8)>,
+        parent_hex: &str,
+        visit_fields: impl FnOnce(&mut dyn FnMut(&str, SinkFieldValue<'_>)),
+    ) {
+        let severity = tracing_level_to_severity(meta.level);
+        let logger = self.providers.logger().logger("effect::log");
+        let ev_opt = (!meta.event_name.is_empty()).then_some(meta.event_name);
+        if !logger.event_enabled(severity, meta.target, ev_opt) {
+            return;
+        }
+        let mut record = logger.create_log_record();
+        record.set_severity_number(severity);
+        record.set_severity_text(meta.level.as_str());
+        record.set_target(Cow::Owned(meta.target.to_owned()));
+        if !meta.message.is_empty() {
+            record.set_body(AnyValue::from(meta.message.to_owned()));
+        } else if !meta.event_name.is_empty() {
+            record.set_body(AnyValue::from(meta.event_name.to_owned()));
+        }
+        if let Some((hi, lo, sid, _, flags)) = ids {
+            let tb = ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes();
+            record.set_trace_context(
+                opentelemetry::trace::TraceId::from_bytes(tb),
+                opentelemetry::trace::SpanId::from_bytes(sid.to_be_bytes()),
+                Some(opentelemetry::trace::TraceFlags::new(flags)),
+            );
+        }
+        if !meta.target.is_empty() {
+            record.add_attribute("effect.target", AnyValue::from(meta.target.to_owned()));
+        }
+        if !meta.event_name.is_empty() {
+            record.add_attribute("effect.event", AnyValue::from(meta.event_name.to_owned()));
+        }
+        if !parent_hex.is_empty() {
+            record.add_attribute(
+                "effect.parent_span_id",
+                AnyValue::from(parent_hex.to_owned()),
+            );
+        }
+        visit_fields(&mut |key, val| {
+            let any = match val {
+                SinkFieldValue::Str(s) => AnyValue::from(s.to_owned()),
+                SinkFieldValue::I64(n) => AnyValue::from(n),
+                SinkFieldValue::U64(n) => i64::try_from(n)
+                    .map_or_else(|_| AnyValue::from(n.to_string()), AnyValue::from),
+                SinkFieldValue::F64(f) => AnyValue::from(f),
+                SinkFieldValue::Bool(b) => AnyValue::from(b),
+            };
+            record.add_attribute(key.to_owned(), any);
+        });
+        logger.emit(record);
+    }
+}
+
+/// Borrowed metadata describing a structured log record emitted directly to the `OTel` SDK logger.
+struct StructuredLogMeta<'a> {
+    level: tracing::Level,
+    target: &'a str,
+    event_name: &'a str,
+    message: &'a str,
+}
+
+macro_rules! define_correlated_emitter {
+    ($fn_name:ident, $lvl:expr) => {
+        fn $fn_name(target: &str, hex: &StackHexIds, message: &str) {
+            event!(
+                target: "effect::log",
+                $lvl,
+                effect.target = target,
+                effect.trace_id = hex.trace_id_opt(),
+                effect.span_id = hex.span_id_opt(),
+                effect.parent_span_id = hex.parent_span_id_opt(),
+                message = %message,
+            );
+        }
+    };
+}
+define_correlated_emitter!(emit_correlated_trace, tracing::Level::TRACE);
+define_correlated_emitter!(emit_correlated_debug, tracing::Level::DEBUG);
+define_correlated_emitter!(emit_correlated_info, tracing::Level::INFO);
+define_correlated_emitter!(emit_correlated_warn, tracing::Level::WARN);
+define_correlated_emitter!(emit_correlated_error, tracing::Level::ERROR);
+
+/// Emit a correlated `"effect::log"` tracing event with stack-hex IDs when no `FilterLogSink` is attached.
+fn emit_correlated_tracing_event(
+    dispatch: &tracing::Dispatch,
+    level: tracing::Level,
+    target: &str,
+    hex: &StackHexIds,
+    message: &str,
+) {
+    tracing::dispatcher::with_default(dispatch, || match level {
+        tracing::Level::TRACE => emit_correlated_trace(target, hex, message),
+        tracing::Level::DEBUG => emit_correlated_debug(target, hex, message),
+        tracing::Level::INFO => emit_correlated_info(target, hex, message),
+        tracing::Level::WARN => emit_correlated_warn(target, hex, message),
+        tracing::Level::ERROR => emit_correlated_error(target, hex, message),
+    });
 }
 
 /// Map a [`Defect`] preserving any embedded [`MemoryError`] back to [`NativeError`].
@@ -1135,21 +1663,1040 @@ fn defect_to_native_error(defect: Defect) -> NativeError {
         .map_or(NativeError::Native(defect), NativeError::Memory)
 }
 
-/// Composable `tracing_subscriber::Layer` forwarding target filtering and structured log-ring
-/// capture to a shared [`effect_tracing::FilterLogSink`].
+/// Map `tracing::Level` into OpenTelemetry `Severity`.
+const fn tracing_level_to_severity(level: tracing::Level) -> Severity {
+    match level {
+        tracing::Level::TRACE => Severity::Trace,
+        tracing::Level::DEBUG => Severity::Debug,
+        tracing::Level::INFO => Severity::Info,
+        tracing::Level::WARN => Severity::Warn,
+        tracing::Level::ERROR => Severity::Error,
+    }
+}
+
+/// Map `effect::LogLevel` into `tracing::Level`.
+const fn log_level_to_tracing_level(level: LogLevel) -> tracing::Level {
+    match level {
+        LogLevel::Debug => tracing::Level::DEBUG,
+        LogLevel::Info => tracing::Level::INFO,
+        LogLevel::Warn => tracing::Level::WARN,
+        LogLevel::Error => tracing::Level::ERROR,
+    }
+}
+
+/// Lowercase ASCII hex character for a 4-bit nibble.
+const fn hex_nibble(nibble: u8) -> u8 {
+    match nibble & 0x0f {
+        0 => b'0',
+        1 => b'1',
+        2 => b'2',
+        3 => b'3',
+        4 => b'4',
+        5 => b'5',
+        6 => b'6',
+        7 => b'7',
+        8 => b'8',
+        9 => b'9',
+        10 => b'a',
+        11 => b'b',
+        12 => b'c',
+        13 => b'd',
+        14 => b'e',
+        _ => b'f',
+    }
+}
+
+/// Format a 64-bit span identifier into 16 lowercase ASCII hex bytes on the stack (zero alloc).
+#[must_use]
+const fn fmt_hex_u64(value: u64) -> [u8; 16] {
+    let b = value.to_be_bytes();
+    [
+        hex_nibble(b[0] >> 4),
+        hex_nibble(b[0]),
+        hex_nibble(b[1] >> 4),
+        hex_nibble(b[1]),
+        hex_nibble(b[2] >> 4),
+        hex_nibble(b[2]),
+        hex_nibble(b[3] >> 4),
+        hex_nibble(b[3]),
+        hex_nibble(b[4] >> 4),
+        hex_nibble(b[4]),
+        hex_nibble(b[5] >> 4),
+        hex_nibble(b[5]),
+        hex_nibble(b[6] >> 4),
+        hex_nibble(b[6]),
+        hex_nibble(b[7] >> 4),
+        hex_nibble(b[7]),
+    ]
+}
+
+/// Format a 128-bit trace identifier into 32 lowercase ASCII hex bytes on the stack (zero alloc).
+#[must_use]
+const fn fmt_hex_u128(value: u128) -> [u8; 32] {
+    let b = value.to_be_bytes();
+    [
+        hex_nibble(b[0] >> 4),
+        hex_nibble(b[0]),
+        hex_nibble(b[1] >> 4),
+        hex_nibble(b[1]),
+        hex_nibble(b[2] >> 4),
+        hex_nibble(b[2]),
+        hex_nibble(b[3] >> 4),
+        hex_nibble(b[3]),
+        hex_nibble(b[4] >> 4),
+        hex_nibble(b[4]),
+        hex_nibble(b[5] >> 4),
+        hex_nibble(b[5]),
+        hex_nibble(b[6] >> 4),
+        hex_nibble(b[6]),
+        hex_nibble(b[7] >> 4),
+        hex_nibble(b[7]),
+        hex_nibble(b[8] >> 4),
+        hex_nibble(b[8]),
+        hex_nibble(b[9] >> 4),
+        hex_nibble(b[9]),
+        hex_nibble(b[10] >> 4),
+        hex_nibble(b[10]),
+        hex_nibble(b[11] >> 4),
+        hex_nibble(b[11]),
+        hex_nibble(b[12] >> 4),
+        hex_nibble(b[12]),
+        hex_nibble(b[13] >> 4),
+        hex_nibble(b[13]),
+        hex_nibble(b[14] >> 4),
+        hex_nibble(b[14]),
+        hex_nibble(b[15] >> 4),
+        hex_nibble(b[15]),
+    ]
+}
+
+/// Format `(hi, lo)` 64-bit trace ID halves into 32 lowercase ASCII hex bytes on the stack.
+#[must_use]
+const fn fmt_hex_u64_pair(hi: u64, lo: u64) -> [u8; 32] {
+    fmt_hex_u128(((hi as u128) << 64) | (lo as u128))
+}
+
+/// Bitmask flags for [`StackHexIds`] presence tracking.
+const HEX_HAS_TRACE: u8 = 1;
+const HEX_HAS_SPAN: u8 = 2;
+const HEX_HAS_PARENT: u8 = 4;
+
+/// Stack-allocated formatted W3C trace, span, and parent span IDs (zero heap allocation).
+#[derive(Clone, Copy)]
+struct StackHexIds {
+    trace_id: [u8; 32],
+    span_id: [u8; 16],
+    parent_span_id: [u8; 16],
+    flags: u8,
+}
+
+impl StackHexIds {
+    const fn empty() -> Self {
+        Self {
+            trace_id: [0; 32],
+            span_id: [0; 16],
+            parent_span_id: [0; 16],
+            flags: 0,
+        }
+    }
+
+    const fn from_ids(ids: Option<(u64, u64, u64, u64, u8)>) -> Self {
+        match ids {
+            Some((hi, lo, sid, parent_sid, _)) => {
+                let mut flags = HEX_HAS_TRACE;
+                if sid != 0 {
+                    flags |= HEX_HAS_SPAN;
+                }
+                if parent_sid != 0 {
+                    flags |= HEX_HAS_PARENT;
+                }
+                Self {
+                    trace_id: fmt_hex_u64_pair(hi, lo),
+                    span_id: fmt_hex_u64(sid),
+                    parent_span_id: fmt_hex_u64(parent_sid),
+                    flags,
+                }
+            }
+            None => Self::empty(),
+        }
+    }
+
+    fn from_otel_context(context: &opentelemetry::Context) -> Self {
+        let span_ref = context.span();
+        let sc = span_ref.span_context();
+        if !sc.is_valid() {
+            return Self::empty();
+        }
+        let trace_val = u128::from_be_bytes(sc.trace_id().to_bytes());
+        let span_val = u64::from_be_bytes(sc.span_id().to_bytes());
+        let parent_val = attached_parent_span_id(context).unwrap_or(0);
+        let mut flags = HEX_HAS_TRACE | HEX_HAS_SPAN;
+        if parent_val != 0 {
+            flags |= HEX_HAS_PARENT;
+        }
+        Self {
+            trace_id: fmt_hex_u128(trace_val),
+            span_id: fmt_hex_u64(span_val),
+            parent_span_id: fmt_hex_u64(parent_val),
+            flags,
+        }
+    }
+
+    fn trace_id_str(&self) -> &str {
+        if (self.flags & HEX_HAS_TRACE) != 0 {
+            core::str::from_utf8(&self.trace_id).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    fn span_id_str(&self) -> &str {
+        if (self.flags & HEX_HAS_SPAN) != 0 {
+            core::str::from_utf8(&self.span_id).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    fn parent_span_id_str(&self) -> &str {
+        if (self.flags & HEX_HAS_PARENT) != 0 {
+            core::str::from_utf8(&self.parent_span_id).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    fn trace_id_opt(&self) -> Option<&str> {
+        let s = self.trace_id_str();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn span_id_opt(&self) -> Option<&str> {
+        let s = self.span_id_str();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn parent_span_id_opt(&self) -> Option<&str> {
+        let s = self.parent_span_id_str();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn as_sink_context<'a>(&'a self, kind: &'a str, span_name: &'a str) -> SinkTraceContext<'a> {
+        SinkTraceContext {
+            trace_id: self.trace_id_str(),
+            span_id: self.span_id_str(),
+            parent_span_id: self.parent_span_id_str(),
+            kind,
+            span_name,
+        }
+    }
+}
+
+/// Fixed-capacity UTF-8 stack string (zero heap allocation, char-boundary safe truncation).
+#[derive(Clone, Copy)]
+struct InlineStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> InlineStr<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn set(&mut self, value: &str) {
+        self.clear();
+        self.push_str(value);
+    }
+
+    fn push_str(&mut self, value: &str) {
+        let avail = N.saturating_sub(self.len);
+        if avail == 0 || value.is_empty() {
+            return;
+        }
+        let mut end = value.len().min(avail);
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        let target_end = self.len.saturating_add(end);
+        if let (Some(dst), Some(src)) = (
+            self.buf.get_mut(self.len..target_end),
+            value.as_bytes().get(..end),
+        ) {
+            dst.copy_from_slice(src);
+            self.len = target_end;
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
+    }
+
+    fn slice(&self, start: usize, len: usize) -> &str {
+        let end = start.saturating_add(len);
+        core::str::from_utf8(self.buf.get(start..end).unwrap_or(&[])).unwrap_or("")
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<const N: usize> core::fmt::Write for InlineStr<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+/// Byte span inside an [`InlineStr`] arena.
+#[derive(Clone, Copy)]
+struct ArenaSlice {
+    start: u16,
+    len: u16,
+}
+
+/// Typed field value stored inline inside [`StoredAttrs`].
+#[derive(Clone, Copy)]
+enum StoredVal {
+    Str(ArenaSlice),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Bool(bool),
+}
+
+/// Single key/value slot inside [`StoredAttrs`].
+#[derive(Clone, Copy)]
+struct StoredEntry {
+    key: ArenaSlice,
+    val: StoredVal,
+}
+
+/// Maximum attributes staged in a structured log or span event on the stack.
+const MAX_SINK_ATTRS: usize = 32;
+/// Inline UTF-8 arena size for structured log attributes.
+const SINK_ATTR_ARENA_BYTES: usize = 2048;
+/// Maximum attributes retained per span in [`SpanSinkMeta`].
+const SPAN_META_MAX_ATTRS: usize = 16;
+/// Inline UTF-8 arena size retained per span in [`SpanSinkMeta`].
+const SPAN_META_ARENA_BYTES: usize = 512;
+
+/// Fixed-capacity stack-friendly typed attribute store (zero heap allocations).
+#[derive(Clone, Copy)]
+struct StoredAttrs<const ARENA: usize, const MAX: usize> {
+    arena: InlineStr<ARENA>,
+    entries: [Option<StoredEntry>; MAX],
+    len: usize,
+}
+
+impl<const ARENA: usize, const MAX: usize> StoredAttrs<ARENA, MAX> {
+    const fn new() -> Self {
+        Self {
+            arena: InlineStr::new(),
+            entries: [None; MAX],
+            len: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn alloc_str(&mut self, text: &str) -> Option<ArenaSlice> {
+        let start = self.arena.len;
+        self.arena.push_str(text);
+        let written = self.arena.len.saturating_sub(start);
+        let start_u16 = u16::try_from(start).ok()?;
+        let len_u16 = u16::try_from(written).ok()?;
+        Some(ArenaSlice {
+            start: start_u16,
+            len: len_u16,
+        })
+    }
+
+    fn alloc_debug(&mut self, value: &dyn core::fmt::Debug) -> Option<ArenaSlice> {
+        let start = self.arena.len;
+        let _ = write!(self.arena, "{value:?}");
+        let written = self.arena.len.saturating_sub(start);
+        let start_u16 = u16::try_from(start).ok()?;
+        let len_u16 = u16::try_from(written).ok()?;
+        Some(ArenaSlice {
+            start: start_u16,
+            len: len_u16,
+        })
+    }
+
+    fn upsert_val(&mut self, key: &str, val: StoredVal) {
+        if key.is_empty() {
+            return;
+        }
+        for idx in 0..self.len {
+            if let Some(entry) = self.entries.get(idx).copied().flatten()
+                && self
+                    .arena
+                    .slice(usize::from(entry.key.start), usize::from(entry.key.len))
+                    == key
+            {
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    *slot = Some(StoredEntry {
+                        key: entry.key,
+                        val,
+                    });
+                }
+                return;
+            }
+        }
+        if self.len >= MAX {
+            return;
+        }
+        let Some(key_slice) = self.alloc_str(key) else {
+            return;
+        };
+        if let Some(slot) = self.entries.get_mut(self.len) {
+            *slot = Some(StoredEntry {
+                key: key_slice,
+                val,
+            });
+            self.len += 1;
+        }
+    }
+
+    fn upsert_str(&mut self, key: &str, value: &str) {
+        if let Some(val_slice) = self.alloc_str(value) {
+            self.upsert_val(key, StoredVal::Str(val_slice));
+        }
+    }
+
+    fn upsert_debug(&mut self, key: &str, value: &dyn core::fmt::Debug) {
+        if let Some(val_slice) = self.alloc_debug(value) {
+            self.upsert_val(key, StoredVal::Str(val_slice));
+        }
+    }
+
+    fn upsert_kv(&mut self, kv: &KeyValue) {
+        let key = kv.key.as_str();
+        match &kv.value {
+            Value::Bool(b) => self.upsert_val(key, StoredVal::Bool(*b)),
+            Value::I64(n) => self.upsert_val(key, StoredVal::I64(*n)),
+            Value::F64(f) => self.upsert_val(key, StoredVal::F64(*f)),
+            Value::String(s) => self.upsert_str(key, s.as_str()),
+            Value::Array(arr) => self.upsert_debug(key, arr),
+            other => self.upsert_debug(key, other),
+        }
+    }
+
+    fn for_each_field<'a>(&'a self, mut emit: impl FnMut(&'a str, SinkFieldValue<'a>)) {
+        for idx in 0..self.len {
+            let Some(entry) = self.entries.get(idx).copied().flatten() else {
+                continue;
+            };
+            let key = self
+                .arena
+                .slice(usize::from(entry.key.start), usize::from(entry.key.len));
+            let typed = match entry.val {
+                StoredVal::Str(r) => {
+                    SinkFieldValue::Str(self.arena.slice(usize::from(r.start), usize::from(r.len)))
+                }
+                StoredVal::I64(n) => SinkFieldValue::I64(n),
+                StoredVal::U64(n) => SinkFieldValue::U64(n),
+                StoredVal::F64(f) => SinkFieldValue::F64(f),
+                StoredVal::Bool(b) => SinkFieldValue::Bool(b),
+            };
+            emit(key, typed);
+        }
+    }
+
+    fn collect<'a>(&'a self, out: &mut [(&'a str, SinkFieldValue<'a>)]) -> usize {
+        let mut count = 0_usize;
+        self.for_each_field(|key, val| {
+            if let Some(dst) = out.get_mut(count) {
+                *dst = (key, val);
+                count += 1;
+            }
+        });
+        count
+    }
+}
+
+/// Bitflag indicating `SpanSinkMeta` has emitted its `span.open` waterfall record.
+const META_OPEN_EMITTED: u8 = 1;
+
+/// Lightweight stack-friendly per-span metadata retained in `tracing_subscriber::Registry`
+/// span extensions for zero-allocation `OTel` context correlation and span waterfall capture.
+#[derive(Clone)]
+struct SpanSinkMeta {
+    started: Instant,
+    level: tracing::Level,
+    target: InlineStr<128>,
+    name: InlineStr<128>,
+    kind: InlineStr<16>,
+    status: InlineStr<16>,
+    ids: StackHexIds,
+    state_flags: u8,
+    parent_tracing_id: Option<tracing::span::Id>,
+    attrs: StoredAttrs<SPAN_META_ARENA_BYTES, SPAN_META_MAX_ATTRS>,
+}
+
+impl SpanSinkMeta {
+    fn new(level: tracing::Level, target: &str, name: &str) -> Self {
+        let mut target_buf = InlineStr::new();
+        target_buf.set(target);
+        let mut name_buf = InlineStr::new();
+        name_buf.set(name);
+        Self {
+            started: Instant::now(),
+            level,
+            target: target_buf,
+            name: name_buf,
+            kind: InlineStr::new(),
+            status: InlineStr::new(),
+            ids: StackHexIds::empty(),
+            state_flags: 0,
+            parent_tracing_id: None,
+            attrs: StoredAttrs::new(),
+        }
+    }
+
+    const fn is_open_emitted(&self) -> bool {
+        (self.state_flags & META_OPEN_EMITTED) != 0
+    }
+
+    const fn mark_open_emitted(&mut self) {
+        self.state_flags |= META_OPEN_EMITTED;
+    }
+
+    const fn has_span_id(&self) -> bool {
+        (self.ids.flags & HEX_HAS_SPAN) != 0
+    }
+
+    const fn has_parent_span_id(&self) -> bool {
+        (self.ids.flags & HEX_HAS_PARENT) != 0
+    }
+
+    fn target_str(&self) -> &str {
+        self.target.as_str()
+    }
+
+    fn name_str(&self) -> &str {
+        self.name.as_str()
+    }
+
+    fn kind_str(&self) -> &str {
+        self.kind.as_str()
+    }
+
+    fn status_str(&self) -> &str {
+        self.status.as_str()
+    }
+
+    fn apply_otel_status_str(&mut self, raw: &str) {
+        let trimmed = raw.trim_matches('"');
+        if trimmed.eq_ignore_ascii_case("ok") {
+            self.status.set("ok");
+        } else if trimmed.eq_ignore_ascii_case("error") {
+            self.status.set("error");
+        } else if trimmed.eq_ignore_ascii_case("unset") {
+            self.status.clear();
+        }
+    }
+
+    fn apply_effect_outcome_str(&mut self, raw: &str) {
+        let trimmed = raw.trim_matches('"');
+        if trimmed.eq_ignore_ascii_case("succeeded") {
+            if self.status.is_empty() {
+                self.status.set("ok");
+            }
+        } else if trimmed.eq_ignore_ascii_case("interrupted")
+            || trimmed.eq_ignore_ascii_case("abandoned")
+        {
+            self.status.set("cancelled");
+        } else if trimmed.eq_ignore_ascii_case("failed")
+            || trimmed.eq_ignore_ascii_case("defected")
+        {
+            self.status.set("error");
+        }
+    }
+
+    const fn snapshot_correlation(&self) -> SpanCorrelationSnapshot {
+        SpanCorrelationSnapshot {
+            ids: self.ids,
+            kind: self.kind,
+            name: self.name,
+        }
+    }
+}
+
+/// Compact `Copy` snapshot copied out of `SpanSinkMeta` before releasing registry locks.
+#[derive(Clone, Copy)]
+struct SpanCorrelationSnapshot {
+    ids: StackHexIds,
+    kind: InlineStr<16>,
+    name: InlineStr<128>,
+}
+
+impl SpanCorrelationSnapshot {
+    fn as_sink_context(&self) -> SinkTraceContext<'_> {
+        self.ids
+            .as_sink_context(self.kind.as_str(), self.name.as_str())
+    }
+}
+
+/// Visitor extracting span attributes into [`SpanSinkMeta`] (and optionally a per-record delta).
+struct SpanMetaVisitor<'a> {
+    meta: &'a mut SpanSinkMeta,
+    delta: Option<&'a mut StoredAttrs<SPAN_META_ARENA_BYTES, SPAN_META_MAX_ATTRS>>,
+}
+
+impl SpanMetaVisitor<'_> {
+    fn record_delta_val(&mut self, key: &str, val: StoredVal, str_val: Option<&str>) {
+        if let Some(delta) = self.delta.as_deref_mut() {
+            if let Some(s) = str_val {
+                delta.upsert_str(key, s);
+            } else {
+                delta.upsert_val(key, val);
+            }
+        }
+    }
+}
+
+/// Return whether a tracing span field is internal Effect plumbing omitted from user attributes.
+fn is_internal_span_plumbing_field(name: &str) -> bool {
+    matches!(
+        name,
+        "annotations" | "started" | "finished" | "otel.name" | "otel.kind" | "name" | "outcome"
+    )
+}
+
+impl tracing::field::Visit for SpanMetaVisitor<'_> {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        let name = field.name();
+        if !is_internal_span_plumbing_field(name) {
+            self.meta.attrs.upsert_val(name, StoredVal::F64(value));
+            self.record_delta_val(name, StoredVal::F64(value), None);
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        let name = field.name();
+        if !is_internal_span_plumbing_field(name) {
+            self.meta.attrs.upsert_val(name, StoredVal::I64(value));
+            self.record_delta_val(name, StoredVal::I64(value), None);
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        let name = field.name();
+        if !is_internal_span_plumbing_field(name) {
+            self.meta.attrs.upsert_val(name, StoredVal::U64(value));
+            self.record_delta_val(name, StoredVal::U64(value), None);
+        }
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        let name = field.name();
+        if name == "cleanup_failed" {
+            if value {
+                self.meta.status.set("error");
+                self.meta.attrs.upsert_val(name, StoredVal::Bool(true));
+            }
+            return;
+        }
+        if !is_internal_span_plumbing_field(name) {
+            self.meta.attrs.upsert_val(name, StoredVal::Bool(value));
+            self.record_delta_val(name, StoredVal::Bool(value), None);
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let name = field.name();
+        match name {
+            "effect.target" => {
+                if !value.is_empty() {
+                    self.meta.target.set(value);
+                }
+            }
+            "otel.name" | "name" => {
+                if !value.is_empty() {
+                    self.meta.name.set(value);
+                }
+            }
+            "otel.kind" => {
+                if !value.is_empty() {
+                    self.meta.kind.set(value);
+                }
+            }
+            "otel.status_code" => {
+                self.meta.apply_otel_status_str(value);
+                self.record_delta_val(name, StoredVal::Bool(false), Some(value));
+            }
+            "otel.status_description" => {
+                if !value.is_empty() {
+                    self.meta.status.set("error");
+                }
+            }
+            "outcome" | "effect.outcome" => {
+                self.meta.apply_effect_outcome_str(value);
+            }
+            other if !is_internal_span_plumbing_field(other) => {
+                self.meta.attrs.upsert_str(other, value);
+                self.record_delta_val(other, StoredVal::Bool(false), Some(value));
+            }
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+        let name = field.name();
+        if matches!(name, "annotations" | "started" | "finished") {
+            return;
+        }
+        let mut scratch = InlineStr::<128>::new();
+        let _ = write!(scratch, "{value:?}");
+        let text = scratch.as_str().trim_matches('"');
+        match name {
+            "effect.target" => {
+                if !text.is_empty() {
+                    self.meta.target.set(text);
+                }
+            }
+            "otel.name" | "name" => {
+                if !text.is_empty() {
+                    self.meta.name.set(text);
+                }
+            }
+            "otel.kind" => {
+                if !text.is_empty() {
+                    self.meta.kind.set(text);
+                }
+            }
+            "otel.status_code" => {
+                self.meta.apply_otel_status_str(text);
+                self.record_delta_val(name, StoredVal::Bool(false), Some(text));
+            }
+            "outcome" | "effect.outcome" => {
+                self.meta.apply_effect_outcome_str(text);
+            }
+            other => {
+                self.meta.attrs.upsert_str(other, text);
+                self.record_delta_val(other, StoredVal::Bool(false), Some(text));
+            }
+        }
+    }
+}
+
+/// Hydrate a handle-addressed span's [`SpanSinkMeta`] and emit `span.open` immediately.
+fn activate_span_sink_meta(span: &tracing::Span, ctx: &OtelContext, sink: &FilterLogSink) {
+    let hex = StackHexIds::from_ids(ctx.trace_ids_with_parent());
+    let mut snapshot: Option<SpanSinkMeta> = None;
+    let _ = span.with_subscriber(|(id, dispatch)| {
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span_ref) = registry.span(id) else {
+            return;
+        };
+        let mut ext = span_ref.extensions_mut();
+        if let Some(meta) = ext.get_mut::<SpanSinkMeta>() {
+            meta.ids = hex;
+            if meta.target_str() == "effect_tracing" {
+                if meta.name_str().contains("::") {
+                    let name_copy = meta.name;
+                    meta.target.set(name_copy.as_str());
+                } else {
+                    meta.target.set("effect_otel::signals");
+                }
+            }
+            if !meta.is_open_emitted() {
+                meta.mark_open_emitted();
+                snapshot = Some(meta.clone());
+            }
+        }
+    });
+    if let Some(meta) = snapshot
+        && sink.allows(meta.target_str(), meta.level)
+    {
+        emit_meta_span_open(sink, &meta);
+    }
+}
+
+/// Mirror one redacted `KeyValue` onto a live span's [`SpanSinkMeta`] (if `FilterSinkLayer` is active).
+fn mirror_span_meta_kv(span: &tracing::Span, kv: &KeyValue, sink: Option<&FilterLogSink>) {
+    let mut record_info: Option<(InlineStr<128>, tracing::Level, [u8; 16], bool)> = None;
+    let _ = span.with_subscriber(|(id, dispatch)| {
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span_ref) = registry.span(id) else {
+            return;
+        };
+        let mut ext = span_ref.extensions_mut();
+        if let Some(meta) = ext.get_mut::<SpanSinkMeta>() {
+            if kv.key.as_str() == "effect.target" {
+                if let Value::String(s) = &kv.value
+                    && !s.as_str().is_empty()
+                {
+                    meta.target.set(s.as_str());
+                }
+            } else {
+                meta.attrs.upsert_kv(kv);
+                if meta.is_open_emitted() {
+                    record_info = Some((
+                        meta.target,
+                        meta.level,
+                        meta.ids.span_id,
+                        meta.has_span_id(),
+                    ));
+                }
+            }
+        }
+    });
+    if let (Some(sink), Some((target, level, span_id_buf, has_sid))) = (sink, record_info)
+        && sink.allows(target.as_str(), level)
+    {
+        let mut delta = StoredAttrs::<SINK_ATTR_ARENA_BYTES, 1>::new();
+        delta.upsert_kv(kv);
+        let mut buf = [("", SinkFieldValue::Bool(false)); 1];
+        let count = delta.collect(&mut buf);
+        let sid = if has_sid {
+            core::str::from_utf8(&span_id_buf).unwrap_or("")
+        } else {
+            ""
+        };
+        if let Some(slice) = buf.get(..count)
+            && !slice.is_empty()
+        {
+            sink.record_span_record(level, target.as_str(), sid, slice);
+        }
+    }
+}
+
+/// Mirror a status string (`"ok"`, `"error"`, `"cancelled"`, or `""`) onto a live span's [`SpanSinkMeta`].
+fn mirror_span_meta_status(span: &tracing::Span, status: &str) {
+    let _ = span.with_subscriber(|(id, dispatch)| {
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span_ref) = registry.span(id) else {
+            return;
+        };
+        let mut ext = span_ref.extensions_mut();
+        if let Some(meta) = ext.get_mut::<SpanSinkMeta>() {
+            if status.is_empty() {
+                meta.status.clear();
+            } else {
+                meta.status.set(status);
+            }
+        }
+    });
+}
+
+/// Forward an in-span `OTel` event onto [`FilterLogSink::record_span_event`] when active.
+fn mirror_span_event_to_sink(
+    span: &tracing::Span,
+    sink: &FilterLogSink,
+    event_name: &str,
+    attrs: &StoredAttrs<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>,
+) {
+    let mut info: Option<(InlineStr<128>, tracing::Level, SpanCorrelationSnapshot)> = None;
+    let _ = span.with_subscriber(|(id, dispatch)| {
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span_ref) = registry.span(id) else {
+            return;
+        };
+        if let Some(meta) = span_ref.extensions().get::<SpanSinkMeta>() {
+            info = Some((meta.target, meta.level, meta.snapshot_correlation()));
+        }
+    });
+    let (target_buf, level, corr) = info.unwrap_or_else(|| {
+        let mut target_buf = InlineStr::<128>::new();
+        target_buf.set(module_path!());
+        let corr = SpanCorrelationSnapshot {
+            ids: StackHexIds::from_otel_context(&span.context()),
+            kind: InlineStr::new(),
+            name: InlineStr::new(),
+        };
+        (target_buf, tracing::Level::INFO, corr)
+    });
+    if !sink.allows(target_buf.as_str(), level) {
+        return;
+    }
+    let mut fields_buf = [("", SinkFieldValue::Bool(false)); MAX_SINK_ATTRS];
+    let count = attrs.collect(&mut fields_buf);
+    let fields = fields_buf.get(..count).unwrap_or(&[]);
+    let ctx = corr.as_sink_context();
+    sink.record_span_event(level, target_buf.as_str(), event_name, &ctx, fields);
+}
+
+/// Emit `span.open` from a captured [`SpanSinkMeta`] snapshot.
+fn emit_meta_span_open(sink: &FilterLogSink, meta: &SpanSinkMeta) {
+    let mut fields_buf = [("", SinkFieldValue::Bool(false)); SPAN_META_MAX_ATTRS];
+    let count = meta.attrs.collect(&mut fields_buf);
+    let fields = fields_buf.get(..count).unwrap_or(&[]);
+    let ctx = meta.ids.as_sink_context(meta.kind_str(), meta.name_str());
+    sink.record_span_open(meta.level, meta.target_str(), &ctx, fields);
+}
+
+/// Emit `span.close` from a removed [`SpanSinkMeta`] with monotonic elapsed duration.
+fn emit_meta_span_close(sink: &FilterLogSink, meta: &SpanSinkMeta, dur_ms: f64) {
+    let mut fields_buf = [("", SinkFieldValue::Bool(false)); SPAN_META_MAX_ATTRS];
+    let count = meta.attrs.collect(&mut fields_buf);
+    let fields = fields_buf.get(..count).unwrap_or(&[]);
+    let rec = SinkSpanRecord {
+        level: meta.level,
+        target: meta.target_str(),
+        name: meta.name_str(),
+        kind: meta.kind_str(),
+        trace_id: meta.ids.trace_id_str(),
+        span_id: meta.ids.span_id_str(),
+        parent_span_id: meta.ids.parent_span_id_str(),
+        dur_ms,
+        status: meta.status_str(),
+        fields,
+    };
+    sink.record_span_close(&rec);
+}
+
+/// Composable `tracing_subscriber::Layer` bridging spans and logs into [`FilterLogSink`].
+///
+/// Captures full span lifecycle events (`open`, `record`, `close`), attaches live
+/// OpenTelemetry `(trace_id, span_id, parent_span_id)` correlation, and enforces
+/// per-target filtering.
 pub struct FilterSinkLayer {
     sink: Arc<effect_tracing::FilterLogSink>,
+    dispatch: OnceLock<tracing::dispatcher::WeakDispatch>,
 }
 
 impl FilterSinkLayer {
     /// Wrap a shared [`effect_tracing::FilterLogSink`] as a `tracing_subscriber::Layer`.
     #[must_use]
     pub const fn new(sink: Arc<effect_tracing::FilterLogSink>) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            dispatch: OnceLock::new(),
+        }
+    }
+
+    /// Query the live OpenTelemetry context for `id` via `tracing_opentelemetry::get_otel_context`
+    /// without holding any `Registry` span-extension lock.
+    fn query_otel_context(&self, id: &tracing::span::Id) -> Option<opentelemetry::Context> {
+        if let Some(dispatch) = self
+            .dispatch
+            .get()
+            .and_then(tracing::dispatcher::WeakDispatch::upgrade)
+        {
+            return tracing_opentelemetry::get_otel_context(id, &dispatch);
+        }
+        tracing::dispatcher::get_default(|d| tracing_opentelemetry::get_otel_context(id, d))
+    }
+
+    /// Hydrate `(trace_id, span_id, parent_span_id)` on `SpanSinkMeta` out of lock.
+    fn hydrate_otel_ids(
+        &self,
+        id: &tracing::span::Id,
+        ctx: &tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        let query_state = ctx.span(id).and_then(|span| {
+            span.extensions().get::<SpanSinkMeta>().map(|meta| {
+                let need_self = !meta.has_span_id();
+                let need_parent = if meta.has_parent_span_id() {
+                    None
+                } else {
+                    meta.parent_tracing_id.clone()
+                };
+                (need_self, need_parent)
+            })
+        });
+        let Some((need_self, need_parent)) = query_state else {
+            return;
+        };
+        let parent_sid_hex = need_parent.and_then(|pid| self.resolve_parent_span_hex(&pid, ctx));
+        let otel_cx = if need_self {
+            self.query_otel_context(id)
+        } else {
+            None
+        };
+        if let Some(span) = ctx.span(id)
+            && let Some(meta) = span.extensions_mut().get_mut::<SpanSinkMeta>()
+        {
+            if let Some((parent_hex, maybe_trace_hex)) = parent_sid_hex
+                && !meta.has_parent_span_id()
+            {
+                meta.ids.parent_span_id = parent_hex;
+                meta.ids.flags |= HEX_HAS_PARENT;
+                if (meta.ids.flags & HEX_HAS_TRACE) == 0
+                    && let Some(trace_hex) = maybe_trace_hex
+                {
+                    meta.ids.trace_id = trace_hex;
+                    meta.ids.flags |= HEX_HAS_TRACE;
+                }
+            }
+            if let Some(cx) = otel_cx {
+                let span_ref = cx.span();
+                let sc = span_ref.span_context();
+                if sc.is_valid() {
+                    meta.ids.trace_id = fmt_hex_u128(u128::from_be_bytes(sc.trace_id().to_bytes()));
+                    meta.ids.span_id = fmt_hex_u64(u64::from_be_bytes(sc.span_id().to_bytes()));
+                    meta.ids.flags |= HEX_HAS_TRACE | HEX_HAS_SPAN;
+                }
+                if let Some(attached_parent) = attached_parent_span_id(&cx) {
+                    if attached_parent != 0 {
+                        meta.ids.parent_span_id = fmt_hex_u64(attached_parent);
+                        meta.ids.flags |= HEX_HAS_PARENT;
+                    } else {
+                        meta.ids.flags &= !HEX_HAS_PARENT;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve a parent tracing span's 16-byte hex span ID (and optional 32-byte hex trace ID).
+    fn resolve_parent_span_hex(
+        &self,
+        parent_id: &tracing::span::Id,
+        ctx: &tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) -> Option<([u8; 16], Option<[u8; 32]>)> {
+        let cached = ctx.span(parent_id).and_then(|parent| {
+            parent.extensions().get::<SpanSinkMeta>().and_then(|meta| {
+                if meta.has_span_id() {
+                    let trace_opt =
+                        ((meta.ids.flags & HEX_HAS_TRACE) != 0).then_some(meta.ids.trace_id);
+                    Some((meta.ids.span_id, trace_opt))
+                } else {
+                    None
+                }
+            })
+        });
+        if cached.is_some() {
+            return cached;
+        }
+        let cx = self.query_otel_context(parent_id)?;
+        let span_ref = cx.span();
+        let sc = span_ref.span_context();
+        if !sc.is_valid() {
+            return None;
+        }
+        let sid = fmt_hex_u64(u64::from_be_bytes(sc.span_id().to_bytes()));
+        let tid = fmt_hex_u128(u128::from_be_bytes(sc.trace_id().to_bytes()));
+        Some((sid, Some(tid)))
     }
 }
 
 impl tracing_subscriber::Layer<tracing_subscriber::Registry> for FilterSinkLayer {
+    fn on_register_dispatch(&self, collector: &tracing::Dispatch) {
+        let _ = self.dispatch.set(collector.downgrade());
+    }
+
     fn enabled(
         &self,
         metadata: &tracing::Metadata<'_>,
@@ -1161,12 +2708,175 @@ impl tracing_subscriber::Layer<tracing_subscriber::Registry> for FilterSinkLayer
         self.sink.allows(metadata.target(), *metadata.level())
     }
 
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        let metadata = attrs.metadata();
+        let mut meta = SpanSinkMeta::new(*metadata.level(), metadata.target(), metadata.name());
+        if metadata.name() == "EffectSpan" {
+            let (pending_target, pending_kind) = pending_span_hints();
+            if let Some(t) = pending_target {
+                meta.target.set(t);
+            }
+            if let Some(k) = pending_kind {
+                meta.kind.set(k);
+            }
+        }
+        attrs.record(&mut SpanMetaVisitor {
+            meta: &mut meta,
+            delta: None,
+        });
+        let parent_ref = attrs
+            .parent()
+            .and_then(|parent_id| ctx.span(parent_id))
+            .or_else(|| attrs.is_contextual().then(|| ctx.lookup_current()).flatten());
+        if let Some(parent_span) = parent_ref {
+            meta.parent_tracing_id = Some(parent_span.id());
+            if let Some(parent_meta) = parent_span.extensions().get::<SpanSinkMeta>() {
+                if (parent_meta.ids.flags & HEX_HAS_TRACE) != 0 {
+                    meta.ids.trace_id = parent_meta.ids.trace_id;
+                    meta.ids.flags |= HEX_HAS_TRACE;
+                }
+                if parent_meta.has_span_id() {
+                    meta.ids.parent_span_id = parent_meta.ids.span_id;
+                    meta.ids.flags |= HEX_HAS_PARENT;
+                }
+            }
+        } else if attrs.is_contextual() {
+            let current = opentelemetry::Context::current();
+            let span_ref = current.span();
+            let sc = span_ref.span_context();
+            if sc.is_valid() {
+                meta.ids.trace_id = fmt_hex_u128(u128::from_be_bytes(sc.trace_id().to_bytes()));
+                meta.ids.parent_span_id = fmt_hex_u64(u64::from_be_bytes(sc.span_id().to_bytes()));
+                meta.ids.flags |= HEX_HAS_TRACE | HEX_HAS_PARENT;
+            }
+        }
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(meta);
+        }
+    }
+
+    fn on_enter(
+        &self,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        self.hydrate_otel_ids(id, &ctx);
+        let open_snapshot = ctx.span(id).and_then(|span| {
+            span.extensions_mut()
+                .get_mut::<SpanSinkMeta>()
+                .and_then(|meta| {
+                    if meta.is_open_emitted() {
+                        return None;
+                    }
+                    meta.mark_open_emitted();
+                    Some(meta.clone())
+                })
+        });
+        if let Some(meta) = open_snapshot
+            && self.sink.allows(meta.target_str(), meta.level)
+        {
+            emit_meta_span_open(&self.sink, &meta);
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        let mut delta = StoredAttrs::<SPAN_META_ARENA_BYTES, SPAN_META_MAX_ATTRS>::new();
+        let emit_info = ctx.span(id).and_then(|span| {
+            span.extensions_mut()
+                .get_mut::<SpanSinkMeta>()
+                .and_then(|meta| {
+                    values.record(&mut SpanMetaVisitor {
+                        meta,
+                        delta: Some(&mut delta),
+                    });
+                    if meta.is_open_emitted() && !delta.is_empty() {
+                        Some((meta.target, meta.level, meta.ids))
+                    } else {
+                        None
+                    }
+                })
+        });
+        if let Some((target, level, ids)) = emit_info
+            && self.sink.allows(target.as_str(), level)
+        {
+            let mut fields_buf = [("", SinkFieldValue::Bool(false)); SPAN_META_MAX_ATTRS];
+            let count = delta.collect(&mut fields_buf);
+            let fields = fields_buf.get(..count).unwrap_or(&[]);
+            self.sink
+                .record_span_record(level, target.as_str(), ids.span_id_str(), fields);
+        }
+    }
+
+    fn on_exit(
+        &self,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+    }
+
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
     ) {
-        self.sink.record_event(event);
+        let span_id = event
+            .parent()
+            .cloned()
+            .or_else(|| event.is_contextual().then(|| ctx.lookup_current().map(|s| s.id())).flatten());
+        if let Some(id) = span_id {
+            self.hydrate_otel_ids(&id, &ctx);
+            let corr = ctx.span(&id).and_then(|span| {
+                span.extensions()
+                    .get::<SpanSinkMeta>()
+                    .map(SpanSinkMeta::snapshot_correlation)
+            });
+            if let Some(snapshot) = corr {
+                let sink_ctx = snapshot.as_sink_context();
+                self.sink.record_event_with_context(event, &sink_ctx);
+                return;
+            }
+        }
+        let current = opentelemetry::Context::current();
+        if current.span().span_context().is_valid() {
+            let hex = StackHexIds::from_otel_context(&current);
+            let sink_ctx = hex.as_sink_context("", "");
+            self.sink.record_event_with_context(event, &sink_ctx);
+            return;
+        }
+        self.sink
+            .record_event_with_context(event, &SinkTraceContext::default());
+    }
+
+    fn on_close(
+        &self,
+        id: tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        self.hydrate_otel_ids(&id, &ctx);
+        let removed = ctx
+            .span(&id)
+            .and_then(|span| span.extensions_mut().remove::<SpanSinkMeta>());
+        let Some(meta) = removed else {
+            return;
+        };
+        if !self.sink.allows(meta.target_str(), meta.level) {
+            return;
+        }
+        if !meta.is_open_emitted() {
+            emit_meta_span_open(&self.sink, &meta);
+        }
+        let dur_ms = meta.started.elapsed().as_secs_f64() * 1000.0;
+        emit_meta_span_close(&self.sink, &meta, dur_ms);
     }
 }
 
@@ -1224,6 +2934,7 @@ fn make_ordinary_otel_start(
                     span.set_attribute(key.to_string(), value.to_string());
                 }
                 for value in (start.redaction.attributes)(&options.attributes)? {
+                    mirror_span_meta_kv(span, &value, None);
                     span.set_attribute(value.key, value.value);
                 }
                 for link in &options.links {
@@ -1255,7 +2966,10 @@ fn make_ordinary_otel_start(
                     groups
                         .next()
                         .and_then(|attributes| {
-                            attributes.for_each(|value| span.set_attribute(value.key, value.value))
+                            attributes.for_each(|value| {
+                                mirror_span_meta_kv(span, &value, None);
+                                span.set_attribute(value.key, value.value);
+                            })
                         })
                         .map_err(NativeError::into_defect)?;
                 } else {
@@ -1269,6 +2983,17 @@ fn make_ordinary_otel_start(
                     for (key, value) in info.annotations.iter() {
                         span.set_attribute(key.to_string(), value.to_string());
                     }
+                }
+            }
+            Some(PendingOptions::Child(child)) => {
+                start.attach_span_fields(span, &info.name, &child.kind, None, info.parent.as_ref())?;
+                span.set_attribute("effect.target", child.target);
+                for (key, value) in info.annotations.iter() {
+                    span.set_attribute(key.to_string(), value.to_string());
+                }
+                for value in (start.redaction.attributes)(&child.attributes)? {
+                    mirror_span_meta_kv(span, &value, None);
+                    span.set_attribute(value.key, value.value);
                 }
             }
             None => {
@@ -1342,6 +3067,12 @@ fn make_prepared_otel_before_start(
                     .stage("", &ordinary.attributes, &ordinary.links)
                     .map_err(NativeError::into_defect)?,
             ),
+            Some(PendingOptions::Child(child)) => PreparedStartRecord::Exclusive(
+                records
+                    .value()
+                    .stage("", &child.attributes, &[])
+                    .map_err(NativeError::into_defect)?,
+            ),
             None => PreparedStartRecord::Exclusive(
                 records
                     .value()
@@ -1372,7 +3103,7 @@ fn make_prepared_otel_start(
             return Ok(());
         }
         let (staged_name, mut groups) = record.parts().map_err(NativeError::into_defect)?;
-        let (kind, parent, otel_name) = match &options {
+        let (kind, parent, otel_name, child_target) = match &options {
             Some(PendingOptions::Prepared(prepared)) => (
                 &prepared.kind,
                 prepared.parent.as_ref(),
@@ -1381,20 +3112,35 @@ fn make_prepared_otel_start(
                 } else {
                     info.name
                 },
+                None,
             ),
             Some(PendingOptions::Ordinary(ordinary)) => {
-                (&ordinary.kind, ordinary.parent.as_ref(), info.name)
+                (&ordinary.kind, ordinary.parent.as_ref(), info.name, None)
             }
-            None => (&opentelemetry::trace::SpanKind::Internal, None, info.name),
+            Some(PendingOptions::Child(child)) => {
+                (&child.kind, None, info.name, Some(child.target))
+            }
+            None => (
+                &opentelemetry::trace::SpanKind::Internal,
+                None,
+                info.name,
+                None,
+            ),
         };
         start.attach_span_fields(span, otel_name, kind, parent, info.parent)?;
+        if let Some(target) = child_target {
+            span.set_attribute("effect.target", target);
+        }
         for (key, value) in info.annotations() {
             span.set_attribute(key.to_owned(), value.to_owned());
         }
         groups
             .next()
             .and_then(|attributes| {
-                attributes.for_each(|value| span.set_attribute(value.key, value.value))
+                attributes.for_each(|value| {
+                    mirror_span_meta_kv(span, &value, None);
+                    span.set_attribute(value.key, value.value);
+                })
             })
             .map_err(NativeError::into_defect)?;
         if let Some(PendingOptions::Ordinary(ordinary)) = options {
@@ -1411,13 +3157,12 @@ fn make_prepared_otel_start(
 }
 
 /// Concrete span finish hook shared by `OtelBackend::tracer` and its layout queries.
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Matches effect_tracing::TracingBackend finish hook signature"
-)]
-fn finish_otel_span(span: &tracing::Span, info: &SpanFinish) -> Result<(), Defect> {
-    finish_span(span, info);
-    Ok(())
+const fn make_finish_otel_span()
+-> impl Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect> + Send + Sync + 'static {
+    |span, info| {
+        finish_span(span, info);
+        Ok(())
+    }
 }
 
 /// Concrete ordinary log annotation redactor shared by `OtelBackend::logger` and its layout query.
@@ -1474,6 +3219,11 @@ fn finish_span(span: &tracing::Span, info: &SpanFinish) {
     // Outcome classification contains no typed business error/defect payload.
     span.set_attribute("effect.outcome", outcome_name(info.outcome));
     span.set_attribute("effect.cleanup_failed", info.cleanup_failed);
+    if matches!(info.outcome, SpanOutcome::Interrupted) {
+        span.set_attribute("cancelled", true);
+        mirror_span_meta_kv(span, &KeyValue::new("cancelled", true), None);
+        mirror_span_meta_status(span, "cancelled");
+    }
     if info.cleanup_failed || !matches!(info.outcome, SpanOutcome::Succeeded) {
         span.set_status(opentelemetry::trace::Status::error(outcome_name(
             info.outcome,
@@ -1493,6 +3243,11 @@ fn span_otel_context(span: &tracing::Span) -> opentelemetry::Context {
 
 /// Return static `effect::log` event metadata for early `Dispatch::enabled` filtering.
 fn otel_log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
+    otel_log_event_metadata_for_level(log_level_to_tracing_level(level))
+}
+
+/// Return static `effect::log` event metadata for any `tracing::Level`.
+fn otel_log_event_metadata_for_level(level: tracing::Level) -> &'static tracing::Metadata<'static> {
     use tracing::callsite::{Callsite, Identifier};
     use tracing::field::FieldSet;
     use tracing::metadata::Kind;
@@ -1509,7 +3264,27 @@ fn otel_log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'stati
         }
     }
 
-    const FIELDS: &[&str] = &["message", "annotations"];
+    const FIELDS: &[&str] = &[
+        "effect.target",
+        "effect.trace_id",
+        "effect.span_id",
+        "effect.parent_span_id",
+        "effect.kind",
+        "effect.event",
+        "message",
+        "effect.annotations",
+    ];
+    static TRACE_SITE: StaticLogCallsite = StaticLogCallsite(&TRACE_META);
+    static TRACE_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "effect_otel_log_trace",
+        "effect::log",
+        tracing::Level::TRACE,
+        None,
+        None,
+        Some(module_path!()),
+        FieldSet::new(FIELDS, Identifier(&TRACE_SITE)),
+        Kind::EVENT,
+    );
     static DEBUG_SITE: StaticLogCallsite = StaticLogCallsite(&DEBUG_META);
     static DEBUG_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "effect_otel_log_debug",
@@ -1556,34 +3331,218 @@ fn otel_log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'stati
     );
 
     match level {
-        LogLevel::Debug => &DEBUG_META,
-        LogLevel::Info => &INFO_META,
-        LogLevel::Warn => &WARN_META,
-        LogLevel::Error => &ERROR_META,
+        tracing::Level::TRACE => &TRACE_META,
+        tracing::Level::DEBUG => &DEBUG_META,
+        tracing::Level::INFO => &INFO_META,
+        tracing::Level::WARN => &WARN_META,
+        tracing::Level::ERROR => &ERROR_META,
     }
 }
 
-/// Emit a redacted log message and annotations on the Effect log target.
-fn emit_tracing_event(level: LogLevel, message: &str, annotations: &Annotations) {
-    emit_prepared_tracing_event(level, message, annotations);
+/// Return whether `key` is projected into a dedicated `effect.*` tracing event field.
+fn is_projected_log_key(key: &str) -> bool {
+    matches!(
+        key,
+        "effect.target"
+            | "effect.trace_id"
+            | "effect.span_id"
+            | "effect.parent_span_id"
+            | "effect.kind"
+            | "effect.event"
+    )
 }
 
-/// Emit a redacted log message and debug-formatted annotations on the `"effect::log"` target.
-fn emit_prepared_tracing_event(level: LogLevel, message: &str, annotations: &dyn std::fmt::Debug) {
+/// Format redacted `(key, value)` annotation pairs as structured zero-allocation `k=v` text.
+fn fmt_structured_annotation_pairs<'a>(
+    f: &mut std::fmt::Formatter<'_>,
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> std::fmt::Result {
+    let mut first = true;
+    for (key, value) in pairs {
+        if key.is_empty() || is_projected_log_key(key) {
+            continue;
+        }
+        if first {
+            first = false;
+        } else {
+            f.write_str(" ")?;
+        }
+        for ch in key.chars() {
+            if ch.is_ascii_whitespace() || ch == '=' {
+                f.write_str("_")?;
+            } else {
+                std::fmt::Write::write_char(f, ch)?;
+            }
+        }
+        f.write_str("=")?;
+        let needs_quotes = value.is_empty()
+            || value
+                .bytes()
+                .any(|b| b <= b' ' || b == b'=' || b == b'"' || b == b'\\');
+        if needs_quotes {
+            f.write_str("\"")?;
+            for ch in value.chars() {
+                match ch {
+                    '"' => f.write_str("\\\"")?,
+                    '\\' => f.write_str("\\\\")?,
+                    '\n' => f.write_str("\\n")?,
+                    '\r' => f.write_str("\\r")?,
+                    '\t' => f.write_str("\\t")?,
+                    other => std::fmt::Write::write_char(f, other)?,
+                }
+            }
+            f.write_str("\"")?;
+        } else {
+            f.write_str(value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation structured formatter over redacted ordinary [`Annotations`].
+struct OrdinaryAnnotationsDisplay<'a>(&'a Annotations);
+
+impl OrdinaryAnnotationsDisplay<'_> {
+    fn has_entries(&self) -> bool {
+        self.0
+            .keys()
+            .any(|k| !k.is_empty() && !is_projected_log_key(k.as_ref()))
+    }
+}
+
+impl std::fmt::Display for OrdinaryAnnotationsDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_structured_annotation_pairs(f, self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref())))
+    }
+}
+
+/// Zero-allocation structured formatter over redacted [`PreparedTraceContext`] annotations.
+struct PreparedAnnotationsDisplay<'a>(&'a PreparedTraceContext);
+
+impl PreparedAnnotationsDisplay<'_> {
+    fn has_entries(&self) -> bool {
+        self.0
+            .annotations()
+            .any(|(k, _)| !k.is_empty() && !is_projected_log_key(k))
+    }
+}
+
+impl std::fmt::Display for PreparedAnnotationsDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_structured_annotation_pairs(f, self.0.annotations())
+    }
+}
+
+/// Projected `effect.*` envelope metadata for structured `"effect::log"` tracing events.
+struct ProjectedOtelLogMeta<'a> {
+    target: &'a str,
+    trace_id: Option<&'a str>,
+    span_id: Option<&'a str>,
+    parent_span_id: Option<&'a str>,
+    kind: Option<&'a str>,
+    event_name: Option<&'a str>,
+}
+
+macro_rules! define_structured_effect_emitter {
+    ($fn_name:ident, $lvl:expr) => {
+        fn $fn_name<D: std::fmt::Display>(
+            meta: &ProjectedOtelLogMeta<'_>,
+            message: &str,
+            annotations: Option<&tracing::field::DisplayValue<D>>,
+        ) {
+            event!(
+                target: "effect::log",
+                $lvl,
+                effect.target = meta.target,
+                effect.trace_id = meta.trace_id,
+                effect.span_id = meta.span_id,
+                effect.parent_span_id = meta.parent_span_id,
+                effect.kind = meta.kind,
+                effect.event = meta.event_name,
+                message = %message,
+                effect.annotations = annotations,
+            );
+        }
+    };
+}
+define_structured_effect_emitter!(emit_structured_debug, tracing::Level::DEBUG);
+define_structured_effect_emitter!(emit_structured_info, tracing::Level::INFO);
+define_structured_effect_emitter!(emit_structured_warn, tracing::Level::WARN);
+define_structured_effect_emitter!(emit_structured_error, tracing::Level::ERROR);
+
+/// Emit one static-callsite structured `"effect::log"` event with projected fields.
+fn emit_structured_effect_log<D: std::fmt::Display>(
+    level: LogLevel,
+    meta: &ProjectedOtelLogMeta<'_>,
+    message: &str,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
+) {
     match level {
-        LogLevel::Debug => {
-            event!(target: "effect::log", tracing::Level::DEBUG, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Info => {
-            event!(target: "effect::log", tracing::Level::INFO, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Warn => {
-            event!(target: "effect::log", tracing::Level::WARN, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Error => {
-            event!(target: "effect::log", tracing::Level::ERROR, message = %message, annotations = ?annotations);
-        }
+        LogLevel::Debug => emit_structured_debug(meta, message, annotations),
+        LogLevel::Info => emit_structured_info(meta, message, annotations),
+        LogLevel::Warn => emit_structured_warn(meta, message, annotations),
+        LogLevel::Error => emit_structured_error(meta, message, annotations),
     }
+}
+
+/// Emit a redacted log message and structured annotations on the `"effect::log"` target,
+/// projecting `effect.target`, `effect.trace_id`, `effect.span_id`, `effect.parent_span_id`,
+/// `effect.kind`, and structured redacted annotations without raw `Debug` dumps.
+fn emit_tracing_event(level: LogLevel, message: &str, annotations: &Annotations) {
+    let current = opentelemetry::Context::current();
+    let hex = StackHexIds::from_otel_context(&current);
+    let get = |k: &str| {
+        annotations
+            .get(k)
+            .map(Arc::as_ref)
+            .filter(|v: &&str| !v.is_empty())
+    };
+    let meta = ProjectedOtelLogMeta {
+        target: get("effect.target").unwrap_or(module_path!()),
+        trace_id: get("effect.trace_id").or_else(|| hex.trace_id_opt()),
+        span_id: get("effect.span_id").or_else(|| hex.span_id_opt()),
+        parent_span_id: get("effect.parent_span_id").or_else(|| hex.parent_span_id_opt()),
+        kind: get("effect.kind"),
+        event_name: get("effect.event"),
+    };
+    let extra = OrdinaryAnnotationsDisplay(annotations);
+    let extra_val = extra.has_entries().then(|| tracing::field::display(&extra));
+    emit_structured_effect_log(level, &meta, message, extra_val.as_ref());
+}
+
+/// Emit a redacted log message and structured prepared annotations on the `"effect::log"` target,
+/// projecting `effect.target`, `effect.trace_id`, `effect.span_id`, `effect.parent_span_id`,
+/// `effect.kind`, and structured redacted annotations from `PreparedTraceContext` / entered `OtelContext`.
+fn emit_prepared_tracing_event(level: LogLevel, message: &str, context: &PreparedTraceContext) {
+    let current = opentelemetry::Context::current();
+    let hex = StackHexIds::from_otel_context(&current);
+    let get = |k: &str| context.get(k).filter(|v| !v.is_empty());
+    let meta = ProjectedOtelLogMeta {
+        target: get("effect.target").unwrap_or(module_path!()),
+        trace_id: get("effect.trace_id").or_else(|| hex.trace_id_opt()),
+        span_id: get("effect.span_id").or_else(|| hex.span_id_opt()),
+        parent_span_id: get("effect.parent_span_id").or_else(|| hex.parent_span_id_opt()),
+        kind: get("effect.kind"),
+        event_name: get("effect.event"),
+    };
+    let extra = PreparedAnnotationsDisplay(context);
+    let extra_val = extra.has_entries().then(|| tracing::field::display(&extra));
+    emit_structured_effect_log(level, &meta, message, extra_val.as_ref());
+}
+
+/// Peek the optional static `(target, kind)` hints from the thread-local pending span options.
+fn pending_span_hints() -> (Option<&'static str>, Option<&'static str>) {
+    PENDING_OPTIONS.with(|cell| {
+        let current = cell.take();
+        let hints = match current.as_ref() {
+            Some(PendingOptions::Ordinary(opts)) => (None, Some(kind_name(&opts.kind))),
+            Some(PendingOptions::Prepared(prep)) => (None, Some(kind_name(&prep.kind))),
+            Some(PendingOptions::Child(child)) => (Some(child.target), Some(kind_name(&child.kind))),
+            None => (None, None),
+        };
+        cell.set(current);
+        hints
+    })
 }
 
 /// Retain a handle to the span-start options staged for the current synchronous native span start.
@@ -1710,6 +3669,15 @@ enum PreparedSpanOptions {
     },
     /// Shared `SpanOptions` carrying caller-supplied attributes or links.
     Shared(Arc<SpanOptions>),
+    /// Child span options carrying explicit target, kind, and shared immutable attributes.
+    Child {
+        /// Explicit target override for `FilterSinkLayer` and `effect.target`.
+        target: &'static str,
+        /// SDK span kind.
+        kind: opentelemetry::trace::SpanKind,
+        /// Shared immutable initial attributes slice.
+        attributes: Arc<[KeyValue]>,
+    },
 }
 
 impl PreparedSpanOptions {
@@ -1723,6 +3691,35 @@ impl PreparedSpanOptions {
                 use_record_name: false,
             }),
             Self::Shared(options) => PendingOptions::Ordinary(Arc::clone(options)),
+            Self::Child {
+                target,
+                kind,
+                attributes,
+            } => PendingOptions::Child(ChildPendingSpan {
+                target,
+                kind: kind.clone(),
+                attributes: Arc::clone(attributes),
+            }),
+        }
+    }
+
+    /// Cheaply clone this options descriptor for hook re-entry.
+    fn clone_shared(&self) -> Self {
+        match self {
+            Self::Inline { kind, parent } => Self::Inline {
+                kind: kind.clone(),
+                parent: parent.clone(),
+            },
+            Self::Shared(shared) => Self::Shared(Arc::clone(shared)),
+            Self::Child {
+                target,
+                kind,
+                attributes,
+            } => Self::Child {
+                target,
+                kind: kind.clone(),
+                attributes: Arc::clone(attributes),
+            },
         }
     }
 }
@@ -1960,31 +3957,102 @@ impl Otel {
                     Ok(program) => program,
                     Err(error) => return Effect::construction_refused(&inner_storage, error),
                 };
-                let options = match &options {
-                    PreparedSpanOptions::Inline { kind, parent } => PreparedSpanOptions::Inline {
-                        kind: kind.clone(),
-                        parent: parent.clone(),
-                    },
-                    PreparedSpanOptions::Shared(shared) => {
-                        PreparedSpanOptions::Shared(Arc::clone(shared))
-                    }
-                };
+                let options = options.clone_shared();
                 effect_tracing::with_span_in(
                     &inner_storage,
                     Arc::clone(&name),
                     program,
                     move |env: &R| {
-                        let hook_options = match &options {
-                            PreparedSpanOptions::Inline { kind, parent } => {
-                                PreparedSpanOptions::Inline {
-                                    kind: kind.clone(),
-                                    parent: parent.clone(),
-                                }
+                        let hook_options = options.clone_shared();
+                        selected_backend(env).map(|backend| PreparedSpanHook {
+                            backend,
+                            parent: parent.clone(),
+                            options: hook_options,
+                        })
+                    },
+                )
+            },
+        }
+    }
+
+    /// Framed child span carrying an explicit `target`, [`opentelemetry::trace::SpanKind`], and
+    /// initial attributes, automatically classifying the terminal [`Exit`] of `program` onto
+    /// the live span before close:
+    /// - `Exit::Success(_)` -> `Status::Ok`
+    /// - `Exit::Fail(_)` -> `error.type` + `Status::Error`
+    /// - `Exit::Die(defect)` -> `exception.type` + `Status::Error`
+    /// - `Exit::Interrupted` -> `cancelled = true`
+    /// - `Exit::FinalizationFailed(cf)` -> `cleanup.failures = <n>` + `Status::Error`
+    pub fn child_span_in<A, E, R>(
+        storage: &EffectConstruction<R, E>,
+        name: impl Into<Arc<str>>,
+        target: &'static str,
+        kind: opentelemetry::trace::SpanKind,
+        attributes: impl Into<Arc<[KeyValue]>>,
+        program: Effect<A, E, R>,
+    ) -> Effect<A, E, R>
+    where
+        A: Send + 'static,
+        E: Send + 'static,
+        R: HasOtel + Send + Sync + 'static,
+    {
+        let inner_storage = match storage.try_clone() {
+            Ok(storage) => storage,
+            Err(error) => return Effect::construction_refused(storage, error),
+        };
+        let name = name.into();
+        let options = PreparedSpanOptions::Child {
+            target,
+            kind,
+            attributes: attributes.into(),
+        };
+        let parent_span = effect_future! {
+            exit_with_context;
+            storage: storage,
+            body: move |_: Arc<R>, native| {
+                let exit = match native.trace() {
+                    Ok(trace) => Exit::Success(trace.span.clone()),
+                    Err(error) => Exit::Die(Defect::from(error)),
+                };
+                std::future::ready(exit)
+            },
+        };
+        effect! {
+            bind;
+            storage: storage,
+            program: parent_span,
+            body: move |parent: Option<SpanId>| {
+                let body_program = match program.try_clone_recipe() {
+                    Ok(program) => program,
+                    Err(error) => return Effect::construction_refused(&inner_storage, error),
+                };
+                let observed = effect_future! {
+                    exit_with_context;
+                    storage: &inner_storage,
+                    body: move |env: Arc<R>, native| {
+                        let cloned = body_program.try_clone_recipe();
+                        async move {
+                            let inner = match cloned {
+                                Ok(inner) => inner,
+                                Err(error) => return Exit::Die(Defect::from(error)),
+                            };
+                            let trace_snapshot = native.trace().and_then(TraceContext::try_clone);
+                            let exit = native.run(inner, Arc::clone(&env)).await;
+                            if let Ok(trace) = trace_snapshot {
+                                let backend = env.otel();
+                                backend.diagnose(|| classify_exit_on_span(backend, &trace, &exit));
                             }
-                            PreparedSpanOptions::Shared(shared) => {
-                                PreparedSpanOptions::Shared(Arc::clone(shared))
-                            }
-                        };
+                            exit
+                        }
+                    },
+                };
+                let options = options.clone_shared();
+                effect_tracing::with_span_in(
+                    &inner_storage,
+                    Arc::clone(&name),
+                    observed,
+                    move |env: &R| {
+                        let hook_options = options.clone_shared();
                         selected_backend(env).map(|backend| PreparedSpanHook {
                             backend,
                             parent: parent.clone(),
@@ -2487,7 +4555,7 @@ impl Otel {
         E: Send + 'static,
         R: HasOtel + Send + Sync + 'static,
     {
-        Self::event_with_in(storage, name, Vec::new())
+        otel! { event; storage: storage, name: name, attributes: Vec::new(), }
     }
 
     /// Emit typed redacted event attributes with SDK time, never core epoch guesses.
@@ -2641,6 +4709,129 @@ impl Otel {
             backend.emit_log(level, &message, trace)
         })
     }
+
+    /// Framed structured log operation emitting a typed event against the live span context.
+    ///
+    /// Fast-rejects via [`OtelBackend::allows`] before acquiring any lock or redacting
+    /// attributes when `(target, level)` is disabled.
+    pub fn log_with_in<E, R>(
+        storage: &EffectConstruction<R, E>,
+        level: LogLevel,
+        target: &'static str,
+        event_name: &'static str,
+        attributes: impl Into<Arc<[KeyValue]>>,
+    ) -> Effect<(), E, R>
+    where
+        E: Send + 'static,
+        R: HasOtel + Send + Sync + 'static,
+    {
+        let attributes: Arc<[KeyValue]> = attributes.into();
+        let tracing_level = log_level_to_tracing_level(level);
+        best_effort_in(storage, move |backend, trace| {
+            if !backend.allows(target, tracing_level) {
+                return Ok(());
+            }
+            let ctx = backend
+                .current_otel_context(trace)
+                .map_err(NativeError::Native)?;
+            let ctx_opt = ctx.span_context().is_valid().then_some(ctx);
+            backend.emit_structured_log_prepared(
+                tracing_level,
+                target,
+                event_name,
+                &attributes,
+                ctx_opt.as_ref(),
+            )
+        })
+    }
+}
+
+/// Safe static exception type label derived from [`Defect::kind`] without leaking raw payloads.
+const fn defect_exception_type(defect: &Defect) -> &'static str {
+    if defect.memory_error().is_some() {
+        return "effect.memory_error";
+    }
+    match defect.kind() {
+        DefectKind::CallbackPanic => "effect.panic",
+        DefectKind::Custom => "effect.defect",
+        DefectKind::Library(_) => "effect.library_defect",
+    }
+}
+
+/// Automatically classify a terminal [`Exit`] onto the currently active child span before close.
+fn classify_exit_on_span<A, E>(
+    backend: &OtelBackend,
+    trace: &TraceContext,
+    exit: &Exit<A, E>,
+) -> Result<(), NativeError> {
+    match exit {
+        Exit::Success(_) => emit_status(backend, trace, &opentelemetry::trace::Status::Ok),
+        Exit::Fail(_) => {
+            emit_attribute(
+                backend,
+                trace,
+                &KeyValue::new("error.type", std::any::type_name::<E>()),
+            )?;
+            emit_status(
+                backend,
+                trace,
+                &opentelemetry::trace::Status::error("failed"),
+            )
+        }
+        Exit::Die(defect) => {
+            emit_attribute(
+                backend,
+                trace,
+                &KeyValue::new("exception.type", defect_exception_type(defect)),
+            )?;
+            emit_status(
+                backend,
+                trace,
+                &opentelemetry::trace::Status::error("defected"),
+            )
+        }
+        Exit::Interrupted => {
+            emit_attribute(backend, trace, &KeyValue::new("cancelled", true))?;
+            let _ = backend.with_native(trace, |span| {
+                mirror_span_meta_status(span, "cancelled");
+                Ok(())
+            });
+            Ok(())
+        }
+        Exit::FinalizationFailed(details) => {
+            let count = 1_usize.saturating_add(details.rest.len());
+            emit_attribute(
+                backend,
+                trace,
+                &KeyValue::new("cleanup.failures", i64::try_from(count).unwrap_or(i64::MAX)),
+            )?;
+            match &details.primary {
+                PrimaryOutcome::Succeeded => {}
+                PrimaryOutcome::Failed(_) => {
+                    emit_attribute(
+                        backend,
+                        trace,
+                        &KeyValue::new("error.type", std::any::type_name::<E>()),
+                    )?;
+                }
+                PrimaryOutcome::Defected(defect) => {
+                    emit_attribute(
+                        backend,
+                        trace,
+                        &KeyValue::new("exception.type", defect_exception_type(defect)),
+                    )?;
+                }
+                PrimaryOutcome::WasInterrupted => {
+                    emit_attribute(backend, trace, &KeyValue::new("cancelled", true))?;
+                }
+            }
+            emit_status(
+                backend,
+                trace,
+                &opentelemetry::trace::Status::error("finalization_failed"),
+            )
+        }
+    }
 }
 
 /// Emit one typed attribute on the live span through prepared or ordinary redaction.
@@ -2650,16 +4841,21 @@ fn emit_attribute(
     value: &KeyValue,
 ) -> Result<(), NativeError> {
     let source = std::slice::from_ref(value);
+    let sink = backend.active_filter_sink();
     if let Some(prepared) = &backend.prepared {
         let record = prepared.value().stage("", source, &[])?;
         let (_, mut groups) = record.parts()?;
         let attributes = groups.next()?;
         return backend.with_native(trace, |span| {
-            attributes.for_each(|value| span.set_attribute(value.key, value.value))
+            attributes.for_each(|value| {
+                mirror_span_meta_kv(span, &value, sink);
+                span.set_attribute(value.key, value.value);
+            })
         });
     }
     backend.with_native(trace, |span| {
         for value in (backend.redaction.attributes)(source).map_err(NativeError::Native)? {
+            mirror_span_meta_kv(span, &value, sink);
             span.set_attribute(value.key, value.value);
         }
         Ok(())
@@ -2673,20 +4869,34 @@ fn emit_event(
     name: &str,
     attributes: &[KeyValue],
 ) -> Result<(), NativeError> {
+    let sink = backend.active_filter_sink();
     if let Some(prepared) = &backend.prepared {
         let record = prepared.value().stage(name, attributes, &[])?;
         let (name, mut groups) = record.parts()?;
         let attributes = groups.next()?;
         return backend.with_native(trace, |span| {
-            span.add_event(name.to_owned(), attributes.native()?);
+            let native_attrs = attributes.native()?;
+            if let Some(sink) = sink {
+                let mut staged = StoredAttrs::<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>::new();
+                for kv in &native_attrs {
+                    staged.upsert_kv(kv);
+                }
+                mirror_span_event_to_sink(span, sink, name, &staged);
+            }
+            span.add_event(name.to_owned(), native_attrs);
             Ok(())
         });
     }
     backend.with_native(trace, |span| {
-        span.add_event(
-            name.to_owned(),
-            (backend.redaction.attributes)(attributes).map_err(NativeError::Native)?,
-        );
+        let redacted = (backend.redaction.attributes)(attributes).map_err(NativeError::Native)?;
+        if let Some(sink) = sink {
+            let mut staged = StoredAttrs::<SINK_ATTR_ARENA_BYTES, MAX_SINK_ATTRS>::new();
+            for kv in &redacted {
+                staged.upsert_kv(kv);
+            }
+            mirror_span_event_to_sink(span, sink, name, &staged);
+        }
+        span.add_event(name.to_owned(), redacted);
         Ok(())
     })
 }
@@ -2698,17 +4908,19 @@ fn emit_status(
     status: &opentelemetry::trace::Status,
 ) -> Result<(), NativeError> {
     backend.with_native(trace, |span| {
-        let status = match status {
-            opentelemetry::trace::Status::Unset => opentelemetry::trace::Status::Unset,
-            opentelemetry::trace::Status::Ok => opentelemetry::trace::Status::Ok,
-            opentelemetry::trace::Status::Error { description } => {
+        let (status, label) = match status {
+            opentelemetry::trace::Status::Unset => (opentelemetry::trace::Status::Unset, ""),
+            opentelemetry::trace::Status::Ok => (opentelemetry::trace::Status::Ok, "ok"),
+            opentelemetry::trace::Status::Error { description } => (
                 opentelemetry::trace::Status::error(
                     (backend.redaction.message)(description)
                         .map_err(NativeError::Native)?
                         .to_string(),
-                )
-            }
+                ),
+                "error",
+            ),
         };
+        mirror_span_meta_status(span, label);
         span.set_status(status);
         Ok(())
     })

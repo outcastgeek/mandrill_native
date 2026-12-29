@@ -31,7 +31,7 @@ fn retained_value_refuses_old_frame_reuse_before_the_update_callback() -> Result
     let prepared = (memory! {
         total: 256 KiB, mode: prepared, metadata: work, partition work: 256 KiB,
     })
-    .and_then(|plan| plan.prepare())
+    .and_then(effect::memory::MemoryConfiguration::prepare)
     .map_err(|error| format!("{error:?}"))?;
     let domain = (transaction! {
         prepare_domain;

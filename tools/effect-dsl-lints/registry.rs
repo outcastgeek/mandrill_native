@@ -847,7 +847,7 @@ const OWNERS: &[(&str, &[&str])] = &[
             "run",
         ],
     ),
-    ("Otel", &["span"]),
+    ("Otel", &["span", "child_span_in", "log_with_in", "record_metric_in"]),
 ];
 
 /// These public representations are constructed by macro lowerings. Struct aliases
@@ -913,6 +913,7 @@ fn native_owner(krate: &str, owner: &str) -> bool {
             "scope::prepared::PreparedReleasePlan",
             "scope::prepared::resource::PreparedResourcePlan",
             "scope::prepared::resource::future::PreparedFutureResourcePlan",
+            "prepared_exit_mapper::PreparedExitMapper",
             "resource::Release",
             "scope::Scope",
             "layer::Layer",

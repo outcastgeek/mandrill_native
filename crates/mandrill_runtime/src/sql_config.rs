@@ -62,13 +62,17 @@ const DEFAULT_PREPARED_STMT_SQL_BYTES: usize = 1024;
 const DEFAULT_PREPARED_STMT_BINDINGS: usize = 16;
 const DEFAULT_PREPARED_STMT_BINDING_BYTES: usize = 1024;
 
+const POOL_FLAG_READ_ONLY: u8 = 1 << 0;
+const POOL_FLAG_REPLICA: u8 = 1 << 1;
+const POOL_FLAG_WAL: u8 = 1 << 2;
+const POOL_FLAG_ENCRYPTED: u8 = 1 << 3;
+const POOL_FLAG_TEST_BEFORE_ACQUIRE: u8 = 1 << 4;
+
 /// Validated pool/connect configuration ready to open against Turso + `REGION_SQL`.
 pub struct ValidatedPoolConfig {
-    pub is_read_only: bool,
-    pub is_replica: bool,
+    pub mode_flags: u8,
     pub max_connections: u32,
     pub min_connections: u32,
-    pub test_before_acquire: bool,
     pub acquire_timeout_ms: u64,
     pub idle_timeout_ms: u64,
     pub max_lifetime_ms: u64,
@@ -77,6 +81,33 @@ pub struct ValidatedPoolConfig {
     pub prepared_row_lanes: usize,
     pub prepared_rows_per_lane: usize,
     pub max_rows_limit: usize,
+}
+
+impl ValidatedPoolConfig {
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        (self.mode_flags & POOL_FLAG_READ_ONLY) != 0
+    }
+
+    #[must_use]
+    pub const fn is_replica(&self) -> bool {
+        (self.mode_flags & POOL_FLAG_REPLICA) != 0
+    }
+
+    #[must_use]
+    pub const fn is_wal(&self) -> bool {
+        (self.mode_flags & POOL_FLAG_WAL) != 0
+    }
+
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        (self.mode_flags & POOL_FLAG_ENCRYPTED) != 0
+    }
+
+    #[must_use]
+    pub const fn test_before_acquire(&self) -> bool {
+        (self.mode_flags & POOL_FLAG_TEST_BEFORE_ACQUIRE) != 0
+    }
 }
 
 /// Regional `REGION_SQL` pools prepared strictly from `rt.memory` for one open pool.
@@ -251,6 +282,13 @@ fn validate_pool_config_parts(
         ));
     }
     let encryption = validate_encryption(strings.cipher, strings.hexkey)?;
+    let is_encrypted = encryption.is_some();
+    let is_wal = !is_memory
+        && ((cfg.flags & MANDRILL_SQL_FLAG_MVCC) != 0
+            || (cfg.experimental_features_mask & MANDRILL_SQL_EXP_MULTIPROCESS_WAL) != 0
+            || pragmas.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("journal_mode") && v.eq_ignore_ascii_case("wal")
+            }));
     let sync = validate_sync(
         cfg,
         strings.sync_url,
@@ -269,12 +307,26 @@ fn validate_pool_config_parts(
         sync,
         pragmas,
     );
+    let mut mode_flags = 0_u8;
+    if is_read_only {
+        mode_flags |= POOL_FLAG_READ_ONLY;
+    }
+    if is_replica {
+        mode_flags |= POOL_FLAG_REPLICA;
+    }
+    if is_wal {
+        mode_flags |= POOL_FLAG_WAL;
+    }
+    if is_encrypted {
+        mode_flags |= POOL_FLAG_ENCRYPTED;
+    }
+    if (cfg.flags & MANDRILL_SQL_FLAG_TEST_BEFORE_ACQUIRE) != 0 {
+        mode_flags |= POOL_FLAG_TEST_BEFORE_ACQUIRE;
+    }
     Ok(ValidatedPoolConfig {
-        is_read_only,
-        is_replica,
+        mode_flags,
         max_connections: cfg.max_connections,
         min_connections: cfg.min_connections,
-        test_before_acquire: (cfg.flags & MANDRILL_SQL_FLAG_TEST_BEFORE_ACQUIRE) != 0,
         acquire_timeout_ms: cfg.acquire_timeout_ms,
         idle_timeout_ms: cfg.idle_timeout_ms,
         max_lifetime_ms: cfg.max_lifetime_ms,
@@ -534,7 +586,7 @@ pub fn build_pool_options(cfg: &ValidatedPoolConfig) -> TursoPoolOptions {
     let mut pool_opts = TursoPoolOptions::new()
         .max_connections(cfg.max_connections)
         .min_connections(cfg.min_connections)
-        .test_before_acquire(cfg.test_before_acquire);
+        .test_before_acquire(cfg.test_before_acquire());
     if cfg.acquire_timeout_ms > 0 {
         pool_opts = pool_opts.acquire_timeout(Duration::from_millis(cfg.acquire_timeout_ms));
     }

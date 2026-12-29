@@ -2150,7 +2150,7 @@ mod drain_panic_tests {
         /// Records attempted delivery before raising the test panic.
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            panic!("queue wake panic");
+            std::panic::resume_unwind(Box::new("queue wake panic"));
         }
     }
     /// Payload fixture that records destruction and panics.
@@ -2159,7 +2159,7 @@ mod drain_panic_tests {
         /// Records retirement before raising the test panic.
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            panic!("queue item drop panic");
+            std::panic::resume_unwind(Box::new("queue item drop panic"));
         }
     }
 
@@ -2240,8 +2240,8 @@ mod drain_panic_tests {
             PanickingItem(Arc::clone(&drops)),
         )));
         let listener = control.control().changed.listen()?;
-        let waker = Waker::from(Arc::new(PanickingWake(Arc::clone(&wakes))));
-        assert!(listener.poll(&mut Context::from_waker(&waker)).is_pending());
+        let notify_waker = Waker::from(Arc::new(PanickingWake(Arc::clone(&wakes))));
+        assert!(listener.poll(&Context::from_waker(&notify_waker)).is_pending());
         let mut scratch = Scratch {
             notify: FixedVector::prepare(memory.allocator(region)?, 1)?,
             discard: FixedVector::prepare(memory.allocator(region)?, 1)?,

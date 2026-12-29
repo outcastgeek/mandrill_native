@@ -7,13 +7,8 @@ use fx::{
 use fx::{effect_blocking, effect_cpu, effect_future, effect_scope, effect_try_cpu};
 use std::{cell::Cell, sync::Arc};
 
-#[path = "scope_memory.rs"]
-#[allow(
-    dead_code,
-    reason = "the job fixtures use only part of the shared scope memory helper"
-)]
 /// Caller-selected scope backing shared by job composition scenarios.
-pub mod scope_memory;
+pub use super::tasks::scope_memory;
 
 struct Environment {
     tasks: Threads,
@@ -65,7 +60,7 @@ struct Data(Cell<usize>); // Neither Clone nor Sync.
 )]
 /// Run shared CPU, blocking, and async job scenarios using local fixture backing.
 pub async fn job_cases() -> Result<(), fx::memory::MemoryError> {
-    exercise(scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2).unwrap()).await?;
+    exercise(scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2)?).await?;
     Ok(())
 }
 
@@ -77,20 +72,18 @@ pub async fn job_cases() -> Result<(), fx::memory::MemoryError> {
 pub async fn job_cases_in(
     backing: &'static fx::memory::RegionAllocator<'static>,
 ) -> Result<(), fx::memory::MemoryError> {
-    exercise(scope_memory::ScopeMemory::<Data>::prepare_in(1, 2, true, backing).unwrap()).await?;
+    exercise(scope_memory::ScopeMemory::<Data>::prepare_in(1, 2, true, backing)?).await?;
     Ok(())
 }
 
 async fn exercise(memory: scope_memory::ScopeMemory<Data>) -> Result<(), fx::memory::MemoryError> {
     let env = Arc::new(Environment::try_default()?);
-    let storage = memory
-        .construction(|error| panic!("job scope storage refused: {error:?}"))
-        .unwrap();
+    let storage = memory.construction(|_| Data(Cell::new(0)))?;
     let workflow: Effect<Data, Data, Environment> = effect_scope! {
     storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
-                let scope = scope.try_clone().expect("test clone");
+                let scope = fx::effect_from_result! { once; result: scope.try_clone().map_err(|_| Data(Cell::new(0))), }?;
                 let fetched = effect_future! { body: |_| async { Data(Cell::new(3)) }, }?;
                 let parsed = effect_cpu! { once; body: move |cancel| {
                     assert!(!cancel.is_requested());
@@ -108,7 +101,7 @@ async fn exercise(memory: scope_memory::ScopeMemory<Data>) -> Result<(), fx::mem
     for _ in 0..2 {
         assert_eq!(
             workflow
-                .run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+                .run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone()?)
                 .await,
             Exit::Success(Data(Cell::new(5)))
         );

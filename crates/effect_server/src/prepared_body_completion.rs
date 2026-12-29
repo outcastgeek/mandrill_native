@@ -272,9 +272,9 @@ impl BodyPool {
         let resources = if channel.is_some() {
             Some(PreparedBodyExitResources {
                 mappers: [
-                    effect::PreparedExitMapper::admit(config)?,
-                    effect::PreparedExitMapper::admit(config)?,
-                    effect::PreparedExitMapper::admit(config)?,
+                    effect::effect_future! { exit_mapper_admit; cleanup: config, }?,
+                    effect::effect_future! { exit_mapper_admit; cleanup: config, }?,
+                    effect::effect_future! { exit_mapper_admit; cleanup: config, }?,
                 ],
                 cleanup: config.reserve_failures()?,
                 config: config.try_clone()?,

@@ -19,6 +19,7 @@ use crate::ffi::{
     BridgeResult, RegionalHandleTable, RegionalMap, map_memory_status, read_slice_utf8,
 };
 use crate::memory::REGION_WEB;
+use crate::otel::ServiceNameSlot;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
@@ -29,16 +30,15 @@ use effect::persistence::{
 };
 use effect::{
     AdmissionError, CacheCapacity, Cancellation, Deferred, DependencyCacheError, Effect,
-    EffectConstruction, EffectEnvironment, Exit, JsonValue, KeyDomain, KeyNamespace, KeySegment,
-    PanicMessageOverflow, PreparedAdmissionError, PreparedCacheCapacity, PreparedCacheRefusals,
-    PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool,
-    PreparedProviderAdmission, PreparedScopeLimits, PreparedScopedExecution, Scope, SharedValue,
-    StableKey, Tracer, effect, effect_fail, effect_from_result, effect_future, effect_map,
-    effect_provide_some, effect_scope, effect_sync, effect_try_future, effect_try_sync,
-    memory_write,
+    EffectConstruction, EffectEnvironment, Exit, GaugeValue, JsonValue, KeyDomain, KeyNamespace,
+    KeySegment, LogLevel, MetricKind, MetricValue, PanicMessageOverflow, PreparedAdmissionError,
+    PreparedCacheCapacity, PreparedCacheRefusals, PreparedCleanupConfig, PreparedCleanupPool,
+    PreparedPanicConfig, PreparedPanicPool, PreparedProviderAdmission, PreparedScopeLimits,
+    PreparedScopedExecution, Scope, SharedValue, StableKey, effect, effect_fail,
+    effect_from_result, effect_future, effect_map, effect_provide_some, effect_scope, effect_sync,
+    effect_try_future, effect_try_sync, memory_write,
 };
-use effect_otel::server::{PreparedRequestSpan, RequestObservation};
-use effect_otel::{NativeError as OtelNativeError, OtelBackend};
+use effect_tracing::SinkFieldValue;
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
 use effect_server::native::http::{self, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -80,7 +80,6 @@ use effect_server_web::management::{
     LoopbackExposure, PreparedMetricsOutput, prometheus_host_execution_demand,
     with_prepared_prometheus_host,
 };
-use effect_server_web::observability::Observability;
 use effect_server_web::output_cache::{FiniteOutputPolicy, OutputCacheDefinition};
 use effect_server_web::rendering::prepared_html_into;
 use effect_server_web::{WebError, availability, dependent_read_through, web};
@@ -97,7 +96,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const WEB_SCOPE_LIMITS: PreparedScopeLimits = PreparedScopeLimits {
     finalizers: 4,
@@ -285,6 +284,18 @@ impl OutputCacheSubsystem {
             Exit::Success(()) => {
                 let _ = self.counters.invalidations.fetch_add(1, Ordering::AcqRel);
                 let _ = self.counters.generation.fetch_add(1, Ordering::AcqRel);
+                let evicted =
+                    i64::try_from(self.counters.entries_approx.load(Ordering::Acquire))
+                        .unwrap_or(i64::MAX);
+                self.env.otel_emit_borrowed(
+                    LogLevel::Debug,
+                    "effect_server_web::output_cache",
+                    "web.output_cache.invalidated",
+                    &[
+                        ("tag", SinkFieldValue::Str(dep)),
+                        ("evicted", SinkFieldValue::I64(evicted)),
+                    ],
+                );
                 Ok(())
             }
             Exit::Fail(_) => Err((MandrillStatus::InternalDefect, "cache invalidation failed")),
@@ -311,18 +322,46 @@ impl OutputCacheSubsystem {
         let (policy, cache_res, frames_res) = handle;
         if !is_request_cache_eligible(&policy, method, query, headers) {
             let _ = self.counters.bypasses.fetch_add(1, Ordering::AcqRel);
+            self.env.otel_record_metric_once(
+                "web_output_cache_requests_total",
+                MetricKind::Counter,
+                &[("outcome", "bypass")],
+                MetricValue::Counter(1),
+            );
             return None;
         }
         let key = build_output_key(&policy, path, query, headers)?;
         let cache = cache_res.ok()?;
         let frames = frames_res.ok()?;
         let counters = Arc::clone(&self.counters);
+        let env_tel = Arc::clone(&self.env);
+        let policy_name = policy.name;
         let eff = effect_map! {
             program: cache.try_get(key),
             map: move |found: Option<SharedValue<CachedHttpResponse>>| {
-                let shared = found?;
+                let Some(shared) = found else {
+                    env_tel.otel_record_metric_once(
+                        "web_output_cache_requests_total",
+                        MetricKind::Counter,
+                        &[("outcome", "miss")],
+                        MetricValue::Counter(1),
+                    );
+                    env_tel.otel_emit_borrowed(
+                        LogLevel::Debug,
+                        "effect_server_web::cache",
+                        "web.read_through.miss",
+                        &[("policy", SinkFieldValue::Str(policy_name.as_ref()))],
+                    );
+                    return None;
+                };
                 let resp = shared.with(Clone::clone).ok()?;
                 let _ = counters.hits.fetch_add(1, Ordering::AcqRel);
+                env_tel.otel_record_metric_once(
+                    "web_output_cache_requests_total",
+                    MetricKind::Counter,
+                    &[("outcome", "hit")],
+                    MetricValue::Counter(1),
+                );
                 Some(resp)
             },
         };
@@ -592,7 +631,7 @@ fn open_output_cache_actor(
     let actor_frames = run_frames.try_clone().map_err(map_mem)?;
     let env_task = Arc::clone(&rt.env);
     let ready_err = ready.clone();
-    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(&rt.env),
         crate::event_ring::InFlightMeta {
@@ -974,6 +1013,7 @@ struct LiveMaintenance {
     control: Maintenance,
     storage: EffectConstruction<MandrillRuntimeEnv, WebError>,
     run_frames: RunFrames,
+    retry_after_s: u64,
 }
 
 /// Process-local maintenance & admission subsystem backed by `REGION_WEB`.
@@ -1035,8 +1075,20 @@ impl MaintenanceSubsystem {
                 control,
                 storage,
                 run_frames,
+                retry_after_s: retry_after_secs,
             });
         });
+        let enabled = !matches!(mode, MaintenanceMode::Open);
+        let retry_i64 = i64::try_from(retry_after_secs).unwrap_or(i64::MAX);
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_server_web::management",
+            "web.maintenance.changed",
+            &[
+                ("enabled", SinkFieldValue::Bool(enabled)),
+                ("retry_after_s", SinkFieldValue::I64(retry_i64)),
+            ],
+        );
         Ok(())
     }
 
@@ -1048,10 +1100,11 @@ impl MaintenanceSubsystem {
                     m.control.try_clone(),
                     m.storage.try_clone(),
                     m.run_frames.try_clone(),
+                    m.retry_after_s,
                 )
             })
         });
-        let Some((ctrl_res, storage_res, frames_res)) = handle else {
+        let Some((ctrl_res, storage_res, frames_res, retry_after_s)) = handle else {
             return Err((MandrillStatus::NotFound, "maintenance not initialized"));
         };
         let ctrl = ctrl_res.map_err(|e| (map_memory_status(e), "maintenance clone refused"))?;
@@ -1059,7 +1112,20 @@ impl MaintenanceSubsystem {
         let frames = frames_res.map_err(|e| (map_memory_status(e), "maintenance frames refused"))?;
         let eff = ctrl.set(&storage, parsed);
         match self.env.block_on_with_frames(&eff, frames) {
-            Exit::Success(()) => Ok(()),
+            Exit::Success(()) => {
+                let enabled = !matches!(parsed, MaintenanceMode::Open);
+                let retry_i64 = i64::try_from(retry_after_s).unwrap_or(i64::MAX);
+                self.env.otel_emit_borrowed(
+                    LogLevel::Info,
+                    "effect_server_web::management",
+                    "web.maintenance.changed",
+                    &[
+                        ("enabled", SinkFieldValue::Bool(enabled)),
+                        ("retry_after_s", SinkFieldValue::I64(retry_i64)),
+                    ],
+                );
+                Ok(())
+            }
             Exit::Fail(WebError::Memory(m)) => {
                 Err((map_memory_status(m), "maintenance set_mode memory refused"))
             }
@@ -1122,6 +1188,16 @@ impl MaintenanceSubsystem {
         match decision {
             Ok(()) => None,
             Err(rej) => {
+                self.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_server_web::admission",
+                    "web.admission.saturated",
+                    &[
+                        ("active", SinkFieldValue::I64(0_i64)),
+                        ("max", SinkFieldValue::I64(0_i64)),
+                        ("outcome", SinkFieldValue::Str("shed_503")),
+                    ],
+                );
                 let mut map = HeaderMap::new();
                 let _ = rej.headers(&mut map);
                 Some(map)
@@ -1285,7 +1361,71 @@ impl AvailabilitySubsystem {
         Some(AvailabilityHookAction::Run(eff, frames))
     }
 
+    fn record_probe_telemetry(
+        &self,
+        probe_name: &'static str,
+        dur_ms: f64,
+        res: &BridgeResult<AvailabilityReportResult>,
+    ) {
+        match res {
+            Ok(rep) if rep.http_status == 200 => {
+                self.env.otel_record_metric_once(
+                    "web_probe_up",
+                    MetricKind::Gauge,
+                    &[("probe", probe_name)],
+                    MetricValue::Gauge(GaugeValue::Float(1.0)),
+                );
+            }
+            Ok(rep) => {
+                let err_status = rep.http_status;
+                self.env.otel_record_metric_once(
+                    "web_probe_up",
+                    MetricKind::Gauge,
+                    &[("probe", probe_name)],
+                    MetricValue::Gauge(GaugeValue::Float(0.0)),
+                );
+                self.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_server_web::availability",
+                    "web.probe.unhealthy",
+                    &[
+                        ("probe", SinkFieldValue::Str(probe_name)),
+                        ("check", SinkFieldValue::Str(probe_name)),
+                        ("err", SinkFieldValue::I64(i64::from(err_status))),
+                        ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                    ],
+                );
+            }
+            Err((_, err_msg)) => {
+                let err_str = *err_msg;
+                self.env.otel_record_metric_once(
+                    "web_probe_up",
+                    MetricKind::Gauge,
+                    &[("probe", probe_name)],
+                    MetricValue::Gauge(GaugeValue::Float(0.0)),
+                );
+                self.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_server_web::availability",
+                    "web.probe.unhealthy",
+                    &[
+                        ("probe", SinkFieldValue::Str(probe_name)),
+                        ("check", SinkFieldValue::Str(probe_name)),
+                        ("err", SinkFieldValue::Str(err_str)),
+                        ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                    ],
+                );
+            }
+        }
+    }
+
     fn collect_role_report(&self, role: ProbeRole) -> BridgeResult<AvailabilityReportResult> {
+        let started = Instant::now();
+        let probe_name = match role {
+            ProbeRole::Readiness => "readiness",
+            ProbeRole::Health => "health",
+            ProbeRole::Liveness => "liveness",
+        };
         let snapshot = self.live.with(|slot| {
             slot.as_ref().map(|a| {
                 let target = match role {
@@ -1300,13 +1440,22 @@ impl AvailabilitySubsystem {
             return Err((MandrillStatus::NotFound, "availability not configured"));
         };
         let Some(avail_res) = target_opt else {
+            self.env.otel_record_metric_once(
+                "web_probe_up",
+                MetricKind::Gauge,
+                &[("probe", probe_name)],
+                MetricValue::Gauge(GaugeValue::Float(1.0)),
+            );
             return Ok(empty_healthy_report(&service, role));
         };
         let avail = avail_res.map_err(|e| (map_memory_status(e), "availability clone refused"))?;
         let frames = frames_res.map_err(|e| (map_memory_status(e), "availability frames refused"))?;
         let reply_eff = avail.reply(role);
         let exit = self.env.block_on_with_frames(&reply_eff, frames);
-        decode_availability_exit(exit)
+        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let res = decode_availability_exit(exit);
+        self.record_probe_telemetry(probe_name, dur_ms, &res);
+        res
     }
 
     pub fn shutdown(&self) {
@@ -1754,7 +1903,7 @@ fn build_live_availability(
         .liveness_req
         .len()
         .saturating_add(parsed.liveness_opt.len());
-    let max_probes = NonZeroUsize::new(r_count.max(h_count).max(l_count).max(1))
+    let max_probes = NonZeroUsize::new(r_count.max(h_count).max(l_count))
         .unwrap_or(NonZeroUsize::MIN);
     let (scopes, workspace, run_frames) = prepare_availability_scopes(memory, max_probes)?;
     let health = build_secondary_availability(
@@ -2613,7 +2762,12 @@ fn select_prom_host_demand(
     let map_mem = |e: MemoryError| (map_memory_status(e), "Prometheus host REGION_WEB refused");
     let usage = memory.usage(REGION_WEB).map_err(map_mem)?;
     let budget = usage.committed.get().saturating_sub(usage.active_backing.get());
-    let mut connections = scrapes.max(1);
+    let mut connections = NonZeroUsize::new(scrapes)
+        .ok_or((
+            MandrillStatus::InvalidConfig,
+            "Prometheus max_concurrent_scrapes must be > 0",
+        ))?
+        .get();
     while connections >= 1 {
         let demand = build_prom_host_demand(connections).map_err(map_mem)?;
         let panic_cfg = PreparedPanicConfig {
@@ -2837,7 +2991,7 @@ fn start_prepared_prom_host(
     });
     let env_done = Arc::clone(&rt.env);
     let ready_err = port_ready.clone();
-    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(&rt.env),
         crate::event_ring::InFlightMeta {
@@ -2900,6 +3054,7 @@ struct LiveSessionPermit {
 
 struct LiveSessionAdmission {
     owner: SessionAdmission,
+    max_sessions: u32,
     storage: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
     execution: PreparedScopedExecution<MandrillStatus>,
     run_frames: RunFrames,
@@ -2954,6 +3109,7 @@ impl SessionAdmissionSubsystem {
         self.live.with(|slot| {
             *slot = Some(LiveSessionAdmission {
                 owner,
+                max_sessions: maximum,
                 storage,
                 execution,
                 run_frames,
@@ -2968,17 +3124,19 @@ impl SessionAdmissionSubsystem {
             slot.as_ref().map(|s| {
                 (
                     s.owner.try_clone(),
+                    s.max_sessions,
                     s.storage.try_clone(),
                     s.execution.try_clone(),
                     s.run_frames.try_clone(),
                 )
             })
         });
-        let Some((owner_res, storage_res, exec_res, frames_res)) = handle else {
+        let Some((owner_res, max_sessions, storage_res, exec_res, frames_res)) = handle else {
             return Err((MandrillStatus::NotFound, "session admission not initialized"));
         };
         let map_mem = |e: MemoryError| (map_memory_status(e), "session admission clone refused");
         let owner = owner_res.map_err(map_mem)?;
+        let owner_for_metric = owner.try_clone().map_err(map_mem)?;
         let storage = storage_res.map_err(map_mem)?;
         let execution = exec_res.map_err(map_mem)?;
         let frames = frames_res.map_err(map_mem)?;
@@ -2992,7 +3150,7 @@ impl SessionAdmissionSubsystem {
             release_signal.try_clone().map_err(map_mem)?,
         );
         let join_handle = spawn_session_permit_actor(&self.env, &lifecycle, frames, ready.clone());
-        await_actor_startup(
+        if let Err(err) = await_actor_startup(
             &self.env,
             &ready,
             &release_signal,
@@ -3000,7 +3158,20 @@ impl SessionAdmissionSubsystem {
             "timed out acquiring session permit",
             "session permit acquire cancelled",
             "session permit acquire defect",
-        )?;
+        ) {
+            let active_now = i64::try_from(owner_for_metric.active()).unwrap_or(i64::MAX);
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::admission",
+                "web.admission.saturated",
+                &[
+                    ("active", SinkFieldValue::I64(active_now)),
+                    ("max", SinkFieldValue::I64(i64::from(max_sessions))),
+                    ("outcome", SinkFieldValue::Str("shed_503")),
+                ],
+            );
+            return Err(err);
+        }
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let permit = LiveSessionPermit {
             release_signal,
@@ -3013,7 +3184,16 @@ impl SessionAdmissionSubsystem {
             permit,
             "session permit table full",
         ) {
-            Ok(_) => Ok(session_id),
+            Ok(_) => {
+                let active_f64 = f64::from(u32::try_from(owner_for_metric.active()).unwrap_or(u32::MAX));
+                self.env.otel_record_metric_once(
+                    "web_admission_active",
+                    MetricKind::Gauge,
+                    &[],
+                    MetricValue::Gauge(GaugeValue::Float(active_f64)),
+                );
+                Ok(session_id)
+            }
             Err((st, msg, rejected)) => {
                 release_session_permit(&self.env, &rejected);
                 Err((st, msg))
@@ -3026,6 +3206,15 @@ impl SessionAdmissionSubsystem {
             return Err((MandrillStatus::NotFound, "session permit not found"));
         };
         release_session_permit(&self.env, &permit);
+        if let Ok(active) = self.active() {
+            let active_f64 = f64::from(u32::try_from(active).unwrap_or(u32::MAX));
+            self.env.otel_record_metric_once(
+                "web_admission_active",
+                MetricKind::Gauge,
+                &[],
+                MetricValue::Gauge(GaugeValue::Float(active_f64)),
+            );
+        }
         Ok(())
     }
 
@@ -3216,7 +3405,7 @@ fn spawn_session_permit_actor(
     ready: Deferred<(), (MandrillStatus, &'static str)>,
 ) -> TrackedTask {
     let env_task = Arc::clone(env);
-    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(env),
         crate::event_ring::InFlightMeta {
@@ -3430,7 +3619,23 @@ impl RateLimitSubsystem {
             project: move |_: &MandrillRuntimeEnv| Arc::clone(&rate_env),
         };
         match self.env.block_on_with_frames(&eff, frames) {
-            Exit::Success(decision) => Ok(decision),
+            Exit::Success(decision) => {
+                if !decision.allowed {
+                    let retry_ms = i64::try_from(decision.retry_after_ms).unwrap_or(i64::MAX);
+                    self.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect_server_web::admission",
+                        "web.admission.saturated",
+                        &[
+                            ("active", SinkFieldValue::I64(0_i64)),
+                            ("max", SinkFieldValue::I64(0_i64)),
+                            ("retry_after_ms", SinkFieldValue::I64(retry_ms)),
+                            ("outcome", SinkFieldValue::Str("shed_503")),
+                        ],
+                    );
+                }
+                Ok(decision)
+            }
             Exit::Fail(st) => Err((st, "rate limit store error")),
             Exit::Interrupted => Err((MandrillStatus::Cancelled, "rate limit check cancelled")),
             Exit::Die(_) | Exit::FinalizationFailed(_) => {
@@ -3493,29 +3698,22 @@ fn map_rate_decision(decision: RateLimitDecision) -> WebRateDecision {
 // 8. Observability (`effect_server_web::observability::Observability`)
 // ===========================================================================
 
-#[derive(EffectEnvironment)]
-#[effect_environment(clock(provider = TokioClock, get = clock), tracer = tracer, otel = otel)]
-struct WebObsEnv {
-    clock: TokioClock,
-    tracer: Tracer,
-    otel: OtelBackend,
-}
-
 struct LiveWebObservability {
-    _hooks: Observability<ServerError, WebObsEnv>,
-    span_name: String,
+    span_name: ServiceNameSlot,
     max_concurrent_spans: u32,
 }
 
-/// Prepared `effect_server_web::observability::Observability` policy subsystem in `REGION_WEB`.
+/// Validated `effect_server_web::observability::Observability` policy subsystem in `REGION_WEB`.
 pub struct ObservabilitySubsystem {
+    env: Arc<MandrillRuntimeEnv>,
     live: MetadataLock<Option<LiveWebObservability>>,
 }
 
 impl ObservabilitySubsystem {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
         Self {
+            env,
             live: MetadataLock::new(None),
         }
     }
@@ -3529,6 +3727,12 @@ impl ObservabilitySubsystem {
     ) -> BridgeResult<()> {
         if !enabled {
             self.live.with(|slot| *slot = None);
+            self.env.otel_emit_borrowed(
+                LogLevel::Info,
+                "effect_server_web::observability",
+                "web.observability.configured",
+                &[("enabled", SinkFieldValue::Bool(false))],
+            );
             return Ok(());
         }
         if rt.memory.allocator(REGION_WEB).is_err() {
@@ -3538,101 +3742,54 @@ impl ObservabilitySubsystem {
         if trimmed.is_empty() {
             return Err((MandrillStatus::InvalidConfig, "observability span_name must not be empty"));
         }
-        let max_spans = usize::try_from(max_concurrent_spans)
+        let _max_spans = usize::try_from(max_concurrent_spans)
             .ok()
             .and_then(NonZeroUsize::new)
             .ok_or((
                 MandrillStatus::InvalidConfig,
                 "observability max_concurrent_spans must be > 0",
             ))?;
-        let Some((_, propagation)) = rt.otel.active_backend_and_propagation() else {
+        if rt.otel.active_backend_and_propagation().is_none() {
             return Err((
                 MandrillStatus::SubsystemDisabled,
                 "effect_otel propagation not initialized",
             ));
-        };
-        let map_mem = |e: MemoryError| (map_memory_status(e), "observability REGION_WEB refused");
-        self.live.with(|slot| *slot = None);
-        let core_name: Arc<str> = Arc::from(trimmed);
-        let meta_name = Arc::clone(&core_name);
-        let metadata = move |_req: &Request, emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
-            emit(PreparedRequestSpan {
-                name: meta_name.as_ref(),
-                attributes: &[],
-            });
-        };
-        let observe = |_obs: RequestObservation| effect_sync! { body { () }, };
-        let ctrl_layout =
-            Observability::<ServerError, WebObsEnv>::control_frame_layout(&metadata, &observe);
-        let ctrl_frames = rt.memory.frames(REGION_WEB, 2, ctrl_layout).map_err(map_mem)?;
-        let recipe_layout = Layout::from_size_align(2048, 64)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid observability recipe layout"))?;
-        let recipes = rt.memory.frames(REGION_WEB, 8, recipe_layout).map_err(map_mem)?;
-        let storage = effect! {
-            construction;
-            pool: &recipes,
-            on_capacity: ServerError::Memory,
         }
-        .map_err(map_mem)?;
-        let admission = PreparedProviderAdmission::prepare(&rt.memory, REGION_WEB, max_spans, 0)
-            .map_err(map_mem)?;
-        let hooks = Observability::new_prepared(
-            &ctrl_frames,
-            &storage,
-            propagation,
-            core_name,
-            metadata,
-            observe,
-            map_otel_to_server_err,
-        )
-        .map_err(map_mem)?
-        .with_prepared_admission(admission, |err| map_obs_admission_err(&err));
-        let _verified_clone = hooks.try_clone().map_err(map_mem)?;
+        let span_slot = ServiceNameSlot::new(trimmed);
         self.live.with(|slot| {
             *slot = Some(LiveWebObservability {
-                _hooks: hooks,
-                span_name: trimmed.to_owned(),
+                span_name: span_slot,
                 max_concurrent_spans,
             });
         });
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_server_web::observability",
+            "web.observability.configured",
+            &[
+                ("enabled", SinkFieldValue::Bool(true)),
+                ("span_name", SinkFieldValue::Str(span_slot.as_str())),
+                (
+                    "max_concurrent_spans",
+                    SinkFieldValue::I64(i64::from(max_concurrent_spans)),
+                ),
+            ],
+        );
         Ok(())
     }
 
     #[must_use]
-    pub fn status(&self) -> (bool, u32, String) {
+    pub fn status(&self) -> (bool, u32, ServiceNameSlot) {
         self.live.with(|slot| {
-            slot.as_ref().map_or_else(
-                || (false, 0, String::new()),
-                |live| (true, live.max_concurrent_spans, live.span_name.clone()),
+            slot.as_ref().map_or(
+                (false, 0, ServiceNameSlot::empty()),
+                |live| (true, live.max_concurrent_spans, live.span_name),
             )
         })
     }
 
     pub fn shutdown(&self) {
         self.live.with(|slot| *slot = None);
-    }
-}
-
-fn map_otel_to_server_err(err: OtelNativeError) -> ServerError {
-    match err {
-        OtelNativeError::Memory(m) => ServerError::Memory(m),
-        OtelNativeError::NoActiveSpan => ServerError::Invalid("no active otel span".into()),
-        OtelNativeError::Parent(_) => ServerError::Invalid("invalid otel parent context".into()),
-        OtelNativeError::ProviderClosed => ServerError::Disconnected,
-        OtelNativeError::Native(d) => ServerError::Invalid(d.message().to_owned()),
-    }
-}
-
-fn map_obs_admission_err(err: &PreparedAdmissionError) -> ServerError {
-    match err {
-        PreparedAdmissionError::Admission(AdmissionError::Full) => {
-            ServerError::Limit("observability span admission full".into())
-        }
-        PreparedAdmissionError::Admission(AdmissionError::Closed) => ServerError::Disconnected,
-        PreparedAdmissionError::Admission(AdmissionError::Overflow) => {
-            ServerError::Invalid("observability span admission overflow".into())
-        }
-        PreparedAdmissionError::Memory(m) => ServerError::Memory(*m),
     }
 }
 
@@ -3722,6 +3879,14 @@ impl DashboardSubsystem {
             return Err((MandrillStatus::NotFound, "dashboard not configured"));
         };
         let allowed = role.trim() == required;
+        if !allowed {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::dashboard",
+                "web.dashboard.denied",
+                &[("required_role", SinkFieldValue::Str(required.as_str()))],
+            );
+        }
         let map_mem = |e: MemoryError| (map_memory_status(e), "dashboard status clone refused");
         let sampler = sampler_res.map_err(map_mem)?;
         let storage = storage_res.map_err(map_mem)?;
@@ -3997,7 +4162,7 @@ fn spawn_dashboard_sampler_actor(
     ready: Deferred<RuntimeSampler<std::io::Error>, (MandrillStatus, &'static str)>,
 ) -> TrackedTask {
     let env_task = Arc::clone(env);
-    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(env),
         crate::event_ring::InFlightMeta {
@@ -4225,6 +4390,24 @@ fn web_database_layouts() -> Result<(Layout, Layout), MemoryError> {
 
 /// Run `effect_server_web::database::{readiness, readiness_prepared, sync_panel}` against
 /// an open SQL pool using `REGION_WEB`-budgeted storage.
+fn emit_web_database_unhealthy(
+    env: &Arc<MandrillRuntimeEnv>,
+    pool_id: u64,
+    reason: &'static str,
+) {
+    let pid = i64::try_from(pool_id).unwrap_or(i64::MAX);
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_web::database",
+        "web.database.unhealthy",
+        &[
+            ("pool_id", SinkFieldValue::I64(pid)),
+            ("reason", SinkFieldValue::Str(reason)),
+            ("ready", SinkFieldValue::Bool(false)),
+        ],
+    );
+}
+
 pub fn check_web_database_status(
     rt: &MandrillRuntimeInner,
     pool_id: u64,
@@ -4233,7 +4416,10 @@ pub fn check_web_database_status(
     if rt.memory.allocator(REGION_WEB).is_err() {
         return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
     }
-    let kernel = rt.sql.pool_kernel(pool_id)?;
+    let Ok(kernel) = rt.sql.pool_kernel(pool_id) else {
+        emit_web_database_unhealthy(&rt.env, pool_id, "pool_not_found");
+        return Err((MandrillStatus::NotFound, "SQL pool not found"));
+    };
     let pool = kernel.pool().clone();
     let map_mem = |e: MemoryError| (map_memory_status(e), "web database REGION_WEB refused");
     let (recipe_layout, work_layout) = web_database_layouts().map_err(map_mem)?;
@@ -4300,6 +4486,9 @@ pub fn check_web_database_status(
             return Err((MandrillStatus::InternalDefect, "web database sync defect"));
         }
     };
+    if !sync_status.ready {
+        emit_web_database_unhealthy(&rt.env, pool_id, "readiness_failed");
+    }
     Ok(sync_status)
 }
 
@@ -4410,8 +4599,26 @@ pub fn check_web_identity_stage(
     let req = build_stage_request(stage_kind, header_value)?;
     let eff = admitted(req);
     match rt.env.block_on_with_frames(&eff, run_frames) {
-        Exit::Success(ok) => Ok(ok),
-        Exit::Fail(st) => Err((st, "web identity stage failed")),
+        Exit::Success(ok) => {
+            if !ok {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_server_web::identity",
+                    "web.identity.stage_rejected",
+                    &[("stage_kind", SinkFieldValue::I64(i64::from(stage_kind)))],
+                );
+            }
+            Ok(ok)
+        }
+        Exit::Fail(st) => {
+            rt.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::identity",
+                "web.identity.stage_rejected",
+                &[("stage_kind", SinkFieldValue::I64(i64::from(stage_kind)))],
+            );
+            Err((st, "web identity stage failed"))
+        }
         Exit::Interrupted => Err((MandrillStatus::Cancelled, "web identity stage cancelled")),
         Exit::Die(_) | Exit::FinalizationFailed(_) => {
             Err((MandrillStatus::InternalDefect, "web identity stage defect"))
@@ -4503,6 +4710,13 @@ pub fn render_escaped_html_prepared(
         core::convert::identity,
     )
     .map_err(|err| {
+        let cap_i64 = i64::try_from(buffer_bytes).unwrap_or(i64::MAX);
+        rt.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_server_web::rendering",
+            "web.rendering.overflow",
+            &[("buffer_bytes", SinkFieldValue::I64(cap_i64))],
+        );
         if let ServerError::Memory(m) = err {
             (map_memory_status(m), "PreparedHtmlWriter buffer overflow")
         } else {

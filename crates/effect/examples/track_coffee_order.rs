@@ -15,6 +15,7 @@ use std::num::NonZeroUsize;
 pub mod order_tracking;
 use cafe_support::transport::{Session, stream_request};
 use cafe_support::{Cafe, limits, parse_policy, rpc_policy};
+use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
 use effect::rpc::{
     OperationId, RpcStreamMiddlewareError, RpcStreamProtocol, RpcStreamProtocolError,
     RpcStreamServerError, RpcVersion,
@@ -58,14 +59,18 @@ fn follow_order(
             handler: |request: FindOrder, _context| {
                 effect! {
                     bind; program: status_history(request), body: |mut history: Vec<OrderStatus>| {
-                        match history.pop() {
-                            Some(terminal) => effect::effect_sync! {
-                                once; body: move || rpc_stream_operation! {
-                                finite; chunks: history, terminal: terminal,
-                                exhausted: effect::Defect::new("coffee order has no further status updates"),
-                            }, },
-                            None => effect::effect_fail! { error: OrderProblem::NoHistory, },
-                        }
+                        let terminal = history.pop();
+                        terminal.map_or_else(
+                            || effect::effect_fail! { error: OrderProblem::NoHistory, },
+                            |terminal| {
+                                effect::effect_sync! {
+                                    once; body: move || rpc_stream_operation! {
+                                        finite; chunks: history, terminal: terminal,
+                                        exhausted: effect::Defect::new("coffee order has no further status updates"),
+                                    },
+                                }
+                            },
+                        )
                     },
                 }
             },
@@ -128,7 +133,6 @@ type StatusError = RpcStreamMiddlewareError<OrderProblem, OrderProblem>;
 /// Supply an existing ticket and run the subscription with one explicit R.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backing = program_memory::initialize(64 * 1024 * 1024)?;
-    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
     let region = RegionId::named("track-coffee-order");
     let bytes = cafe_support::activation_capacity()
         .storage_bytes()?

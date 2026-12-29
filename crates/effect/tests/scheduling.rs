@@ -45,7 +45,7 @@ fn skip_ignores_missed_work_but_keeps_the_occurrence_due_now() -> Result<(), Str
         .map_err(|error| format!("due occurrence: {error:?}"))?;
     assert_eq!(due.len(), 1);
     assert_eq!(due.first().ok_or("missing due occurrence")?.instant, due_at);
-    assert!(
+    assert_eq!(
         cron.due(
             after,
             late,
@@ -54,8 +54,8 @@ fn skip_ignores_missed_work_but_keeps_the_occurrence_due_now() -> Result<(), Str
             MissedOccurrencePolicy::Skip,
             budget,
         )
-        .map_err(|error| format!("missed occurrence: {error:?}"))?
-        .is_empty()
+        .map_err(|error| format!("missed occurrence: {error:?}"))?,
+        [] as [effect::CalendarOccurrence; 0]
     );
 
     let namespace = KeyNamespace::<Domain>::new("schedules")

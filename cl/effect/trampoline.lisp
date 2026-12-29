@@ -142,7 +142,7 @@
 (defstruct k-ensuring-done primary-exit prev-depth)
 (defstruct k-restore-env prev-env)
 (defstruct k-restore-mask prev-depth)
-(defstruct k-restore-spans prev-spans)
+(defstruct k-restore-spans prev-spans prev-quads)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Fiber & Cooperative `sb-thread` Scheduler
@@ -173,6 +173,7 @@
   (stack nil :type list)
   env
   (active-spans nil :type list)
+  (trace-quad-stack nil :type list)
   (uninterruptible-depth 0 :type fixnum)
   (cancel-token (make-cancellation-token))
   (scheduler nil)
@@ -200,7 +201,6 @@
   (op-table (make-hash-table :test 'eql) :read-only t)
   (fiber-lock (bt:make-lock "effect-sched-fibers") :read-only t)
   (active-fibers (make-hash-table :test 'eql) :read-only t)
-  (trace-fibers-p nil :type boolean)
   (next-op-id 1 :type (integer 1 *))
   (running-p nil :type boolean)
   (stop-requested-p nil :type boolean)
@@ -242,42 +242,93 @@
     (setf (%sched-otlp-handler sched) handler-fn))
   t)
 
-(defun scheduler-set-trace-fibers (sched enabled-p)
-  (bt:with-lock-held ((%sched-lock sched))
-    (setf (%sched-trace-fibers-p sched) (not (null enabled-p))))
-  t)
-
 (defun %fiber-trace-ids (fiber)
   (let* ((stack (fiber-active-fsc-stack fiber))
          (ids (mandrill-formal-kernels:fsc-active-trace-ids stack)))
     (values (or (first ids) 0) (or (second ids) 0))))
 
-(defun %emit-fiber-debug (sched fiber fmt &rest args)
-  (when (and sched (%sched-trace-fibers-p sched) (%sched-runtime-handle sched))
-    (multiple-value-bind (hi lo) (%fiber-trace-ids fiber)
-      (ignore-errors
-        (mandrill-ffi:otel-log-emit
-         (%sched-runtime-handle sched)
-         mandrill-ffi:+mandrill-otel-log-debug+
-         "effect::fiber"
-         (apply #'format nil fmt args)
-         :trace-id-hi hi
-         :trace-id-lo lo)))))
+(defun %fiber-active-trace-quad (fiber)
+  "Return `(values trace-hi trace-lo span-id parent-span-id)` for FIBER."
+  (if (null fiber)
+      (values 0 0 0 0)
+      (let ((quads (fiber-state-trace-quad-stack fiber)))
+        (if quads
+            (let ((q (first quads)))
+              (values (or (first q) 0)
+                      (or (second q) 0)
+                      (or (third q) 0)
+                      (or (fourth q) 0)))
+            (let ((stack (fiber-active-fsc-stack fiber)))
+              (if (and (mandrill-formal-kernels:fsc-stack-p stack) (consp stack))
+                  (let* ((top (first stack))
+                         (ids (mandrill-formal-kernels:fsc-active-trace-ids stack)))
+                    (values (or (first ids) 0)
+                            (or (second ids) 0)
+                            (or (mandrill-formal-kernels:fsc-entry-span-id top) 0)
+                            0))
+                  (values 0 0 0 0)))))))
+
+(defun %fiber-push-span (fiber trace-hi trace-lo span-id &optional (parent-span-id 0 parent-supplied-p))
+  "Push `(trace-hi trace-lo span-id parent-span-id)` onto FIBER's trace quad stack."
+  (when fiber
+    (bt:with-lock-held ((fiber-state-lock fiber))
+      (let* ((prev (fiber-state-trace-quad-stack fiber))
+             (parent-sid (if parent-supplied-p
+                             (or parent-span-id 0)
+                             (if prev (or (third (first prev)) 0) 0)))
+             (quad (list (or trace-hi 0)
+                         (or trace-lo 0)
+                         (or span-id 0)
+                         parent-sid)))
+        (push quad (fiber-state-trace-quad-stack fiber))
+        quad))))
+
+(defun %fiber-pop-span (fiber)
+  "Pop and return the innermost `(trace-hi trace-lo span-id parent-span-id)` quad from FIBER."
+  (when fiber
+    (bt:with-lock-held ((fiber-state-lock fiber))
+      (pop (fiber-state-trace-quad-stack fiber)))))
 
 (defun %scheduler-register-active-fiber (sched fiber)
   (when sched
     (bt:with-lock-held ((%sched-fiber-lock sched))
       (setf (gethash (fiber-state-id fiber) (%sched-active-fibers sched)) fiber))
-    (%emit-fiber-debug sched fiber "fiber start fid=~D" (fiber-state-id fiber))))
+    (let ((rt (%sched-runtime-handle sched)))
+      (when (and rt (mandrill-ffi:otel-filter-allows
+                     rt "effect::fiber" mandrill-ffi:+mandrill-otel-log-debug+))
+        (multiple-value-bind (hi lo sid parent-sid) (%fiber-active-trace-quad fiber)
+          (mandrill-ffi:otel-log-structured
+           rt
+           mandrill-ffi:+mandrill-otel-log-debug+
+           "effect::fiber"
+           "fiber.started"
+           (format nil "fiber_id=~D" (fiber-state-id fiber))
+           :trace-id-hi hi
+           :trace-id-lo lo
+           :span-id sid
+           :parent-span-id parent-sid))))))
 
 (defun %scheduler-unregister-active-fiber (sched fiber)
   (when sched
     (bt:with-lock-held ((%sched-fiber-lock sched))
       (remhash (fiber-state-id fiber) (%sched-active-fibers sched)))
-    (let ((age-ms (floor (* 1000 (- (get-internal-real-time) (fiber-state-started-at fiber)))
-                         internal-time-units-per-second)))
-      (%emit-fiber-debug sched fiber "fiber complete fid=~D duration_ms=~D"
-                         (fiber-state-id fiber) age-ms))))
+    (let ((rt (%sched-runtime-handle sched)))
+      (when (and rt (mandrill-ffi:otel-filter-allows
+                     rt "effect::fiber" mandrill-ffi:+mandrill-otel-log-debug+))
+        (multiple-value-bind (hi lo sid parent-sid) (%fiber-active-trace-quad fiber)
+          (let ((age-ms (max 0 (floor (* 1000 (- (get-internal-real-time)
+                                                 (fiber-state-started-at fiber)))
+                                      internal-time-units-per-second))))
+            (mandrill-ffi:otel-log-structured
+             rt
+             mandrill-ffi:+mandrill-otel-log-debug+
+             "effect::fiber"
+             "fiber.completed"
+             (format nil "fiber_id=~D age_ms=~D" (fiber-state-id fiber) age-ms)
+             :trace-id-hi hi
+             :trace-id-lo lo
+             :span-id sid
+             :parent-span-id parent-sid)))))))
 
 (defun scheduler-inflight-fibers (sched)
   "Snapshot all active in-flight CL fibers on SCHED as a list of
@@ -416,6 +467,23 @@ validated against ACL2 Domain 15 `mandrill-formal-kernels:ft-table-p`."
             waiters (nreverse (fiber-state-waiters fiber))
             (fiber-state-waiters fiber) nil)
       (bt:condition-notify (fiber-state-wake-cv fiber)))
+    (when sched
+      (let ((rt (%sched-runtime-handle sched)))
+        (when rt
+          (multiple-value-bind (tag payload) (inspect-exit final-exit)
+            (when (or (eq tag :defected) (eq tag :finalization-failed))
+              (multiple-value-bind (hi lo sid parent-sid) (%fiber-active-trace-quad fiber)
+                (mandrill-ffi:otel-log-structured
+                 rt
+                 mandrill-ffi:+mandrill-otel-log-error+
+                 "effect::fiber"
+                 "fiber.defect"
+                 (format nil "fiber_id=~D tag=~A error=~A"
+                         (fiber-state-id fiber) tag payload)
+                 :trace-id-hi hi
+                 :trace-id-lo lo
+                 :span-id sid
+                 :parent-span-id parent-sid)))))))
     (%scheduler-unregister-active-fiber sched fiber)
     (dolist (entry waiters)
       (ignore-errors (funcall (cdr entry) final-exit)))
@@ -524,12 +592,19 @@ Returns `:done` or `:suspended`."
                   current (unwrap-effect (node-provide-effect current))))
            (node-with-span-ctx
             (let ((prev (fiber-state-active-spans fiber))
+                  (prev-quads (fiber-state-trace-quad-stack fiber))
                   (entry (node-with-span-ctx-fsc-entry current))
                   (span-obj (node-with-span-ctx-span-obj current)))
-              (push (make-k-restore-spans :prev-spans prev) stack)
+              (push (make-k-restore-spans :prev-spans prev :prev-quads prev-quads) stack)
               (when (mandrill-formal-kernels:fsc-entry-p entry)
-                (setf (fiber-state-active-spans fiber)
-                      (cons (cons span-obj entry) prev)))
+                (let* ((hi (mandrill-formal-kernels:fsc-entry-trace-hi entry))
+                       (lo (mandrill-formal-kernels:fsc-entry-trace-lo entry))
+                       (sid (mandrill-formal-kernels:fsc-entry-span-id entry))
+                       (parent-sid (if prev-quads (or (third (first prev-quads)) 0) 0)))
+                  (setf (fiber-state-active-spans fiber)
+                        (cons (cons span-obj entry) prev))
+                  (setf (fiber-state-trace-quad-stack fiber)
+                        (cons (list hi lo sid parent-sid) prev-quads))))
               (setf current (unwrap-effect (node-with-span-ctx-effect current)))))
            (node-uninterruptible
             (push (make-k-restore-mask :prev-depth (fiber-state-uninterruptible-depth fiber)) stack)
@@ -574,8 +649,6 @@ Returns `:done` or `:suspended`."
                            (fiber-state-stack fiber) stack
                            (fiber-state-pending-op-id fiber) op-id
                            (fiber-state-status fiber) :suspended))
-                   (%emit-fiber-debug sched fiber "fiber suspend fid=~D op_id=~D"
-                                      (fiber-state-id fiber) op-id)
                    (setf resume-once
                          (%make-once-resumer
                           fiber
@@ -663,7 +736,8 @@ Returns `:done` or `:suspended`."
              (k-restore-env
               (setf (fiber-state-env fiber) (k-restore-env-prev-env frame)))
              (k-restore-spans
-              (setf (fiber-state-active-spans fiber) (k-restore-spans-prev-spans frame)))
+              (setf (fiber-state-active-spans fiber) (k-restore-spans-prev-spans frame)
+                    (fiber-state-trace-quad-stack fiber) (k-restore-spans-prev-quads frame)))
              (k-restore-mask
               (setf (fiber-state-uninterruptible-depth fiber)
                     (k-restore-mask-prev-depth frame)))
@@ -941,13 +1015,14 @@ Returns `(values ok-p trace-hi trace-lo)` with stack-allocated temporary tuples 
       (setf (%sched-running-p sched) nil))
     t))
 
-(defun scheduler-fork-effect (sched eff env &optional parent-cancel inherited-spans)
+(defun scheduler-fork-effect (sched eff env &optional parent-cancel inherited-spans inherited-quads)
   "Fork `eff` onto `sched` (linked to `parent-cancel` or `sched`'s root cancel) and return its `fiber-state`."
   (let* ((tok (cancellation-child (or parent-cancel (scheduler-root-cancel sched))))
          (fiber (%make-fiber-state
                  :current (unwrap-effect eff)
                  :env env
                  :active-spans inherited-spans
+                 :trace-quad-stack inherited-quads
                  :cancel-token tok
                  :scheduler sched)))
     (%scheduler-register-active-fiber sched fiber)
@@ -959,17 +1034,20 @@ Returns `(values ok-p trace-hi trace-lo)` with stack-allocated temporary tuples 
   (let* ((sched (fiber-state-scheduler parent-fiber))
          (parent-tok (fiber-state-cancel-token parent-fiber))
          (parent-spans (fiber-state-active-spans parent-fiber))
+         (parent-quads (fiber-state-trace-quad-stack parent-fiber))
          (entry-stack (mapcar #'cdr parent-spans))
          (snap (and (mandrill-formal-kernels:fsc-stack-p entry-stack)
                     (mandrill-formal-kernels:fsc-fork-snapshot entry-stack)))
-         (inherited (when snap parent-spans)))
+         (inherited (when snap parent-spans))
+         (inherited-quads (when parent-quads (copy-list parent-quads))))
     (if sched
-        (scheduler-fork-effect sched eff env parent-tok inherited)
+        (scheduler-fork-effect sched eff env parent-tok inherited inherited-quads)
         (let* ((tok (cancellation-child parent-tok))
                (child (%make-fiber-state
                        :current (unwrap-effect eff)
                        :env env
                        :active-spans inherited
+                       :trace-quad-stack inherited-quads
                        :cancel-token tok
                        :scheduler nil)))
           (bt:make-thread

@@ -26,13 +26,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
-#[path = "../../support/scope_memory.rs"]
-#[allow(
-    dead_code,
-    reason = "the takeover fixture only selects scoped execution"
-)]
-/// Constructs the regional scope and run storage for the takeover scenario.
-mod scope_memory;
+use crate::provider_program::scope_memory;
 
 /// Key domain isolating this fixture's workflow and cluster identities.
 struct Domain;
@@ -201,7 +195,7 @@ where
 
 /// Abandons the old owner and activates its replacement at the fixture's selected times.
 fn change_owner<R>(
-    store: Arc<MemoryClusterMessageStore>,
+    store: &Arc<MemoryClusterMessageStore>,
     old_owner: ClusterOwner,
     address: ClusterAddress,
     replacement: ActivationId,
@@ -209,7 +203,7 @@ fn change_owner<R>(
 where
     R: Send + Sync + 'static,
 {
-    let activating = Arc::clone(&store);
+    let activating = Arc::clone(store);
     effect! {
     bind;
     program: effect_provide_some! { program: effect_map_error! { program: store
@@ -282,12 +276,12 @@ where
                        effect! {
         bind;
         program: change_owner::<R>(
-                           Arc::clone(&store),
+                           &store,
                            old_owner.clone(),
                            address.clone(),
                            replacement.clone(),
                        ),
-        body: move |_| finish_reply::<R>(Arc::clone(&payload), Arc::clone(&executions)),
+        body: move |()| finish_reply::<R>(Arc::clone(&payload), Arc::clone(&executions)),
         }
                    } else {
                        finish_reply::<R>(Arc::clone(&payload), Arc::clone(&executions))
@@ -304,114 +298,110 @@ type RunnerError = ClusterRunnerError<
     std::convert::Infallible,
 >;
 
-/// Exercise workflow takeover through the supplied cluster and runtime capabilities.
-pub async fn run<R>(
-    base: Arc<R>,
-    backing: &'static effect::memory::RegionAllocator<'static>,
-) -> bool
-where
-    R: HasTaskSpawner
-        + HasCpuExecutor
-        + HasWorkflowEngine<Engine = MemoryWorkflowEngine>
-        + Send
-        + Sync
-        + 'static,
-{
-    let Ok(namespace) = KeyNamespace::<Domain>::new("handoff") else {
-        return false;
-    };
-    let Ok(run_key) = key(&namespace, "run") else {
-        return false;
-    };
-    let Ok(shard_key) = key(&namespace, "shard") else {
-        return false;
-    };
-    let Ok(request_key) = key(&namespace, "request") else {
-        return false;
-    };
-    let Ok(old_key) = key(&namespace, "old") else {
-        return false;
-    };
-    let Ok(new_key) = key(&namespace, "new") else {
-        return false;
-    };
-    let Ok(definition) = WorkflowDefinitionId::new("provider-handoff-workflow") else {
-        return false;
-    };
-    let Ok(entity_type) = ClusterEntityType::new("provider-workflow") else {
-        return false;
-    };
+/// Fixture keys, workflow handle, and cluster identity prepared for takeover execution.
+struct TakeoverIds {
+    /// Workflow run identifier.
+    run: WorkflowRunId,
+    /// Workflow handle dispatched on delivery.
+    handle: WorkflowHandle,
+    /// Cluster address owning the workflow activation.
+    address: ClusterAddress,
+    /// Initial accepted request identifier.
+    request: ClusterRequestId,
+    /// Initial activation identifier.
+    old_key: StableKey<Domain>,
+    /// Replacement activation identifier.
+    new_key: StableKey<Domain>,
+}
+
+/// Builds the stable workflow and cluster identities for the takeover scenario.
+fn takeover_ids() -> Option<TakeoverIds> {
+    let namespace = KeyNamespace::<Domain>::new("handoff").ok()?;
+    let run_key = key(&namespace, "run").ok()?;
+    let shard_key = key(&namespace, "shard").ok()?;
+    let request_key = key(&namespace, "request").ok()?;
+    let old_key = key(&namespace, "old").ok()?;
+    let new_key = key(&namespace, "new").ok()?;
+    let definition = WorkflowDefinitionId::new("provider-handoff-workflow").ok()?;
+    let entity_type = ClusterEntityType::new("provider-workflow").ok()?;
     let run = WorkflowRunId::from_stable(run_key.clone());
     let handle = WorkflowHandle {
         run: run.clone(),
         definition,
         version: WorkflowVersion::new(NonZeroU32::MIN),
     };
-    let registration = WorkflowRegistration {
-        id: handle.definition.clone(),
-        version: handle.version,
-        compatibility: Arc::from(&b"provider-v1"[..]),
-    };
-    if !matches!(
-        base.workflow_engine()
-            .register(registration)
-            .run(Arc::new(()))
-            .await,
-        Exit::Success(())
-    ) {
-        return false;
-    }
-    let store = (|| -> Result<_, effect::memory::MemoryError> {
-        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
-        let capacity = effect::cluster::PreparedClusterStoreCapacity {
-            activation: effect::cluster::PreparedClusterActivationCapacity {
-                addresses: NonZeroUsize::MIN,
-                identity_bytes_per_address: effect::memory::Bytes::new(1024),
-            },
-            records: NonZeroUsize::MIN,
-            chunks_per_record: NonZeroUsize::MIN,
-            observers_per_record: NonZeroUsize::MIN,
-            identity_bytes_per_record: effect::memory::Bytes::new(1024),
-            identity_bytes_per_observer: effect::memory::Bytes::new(256),
-            payloads: NonZeroUsize::MIN.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
-            bytes_per_payload: effect::memory::Bytes::new(4096),
-            snapshots: NonZeroUsize::MIN.saturating_add(3),
-            records_per_page: NonZeroUsize::MIN,
-        };
-        let region = RegionId::named("cluster-takeover");
-        let bytes = capacity
-            .storage_bytes()?
-            .checked_add(Bytes::new(64 * 1024))?;
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )?
-        .metadata(region)?
-        .prepare_in(backing)?;
-        let workflow_replies = memory.frames(
-            region,
-            8,
-            std::alloc::Layout::new::<effect::workflow::WorkflowSnapshot>(),
-        )?;
-        effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
-            .map(|store| (Arc::new(store), workflow_replies))
-    })();
-    let Ok((store, workflow_replies)) = store else {
-        return false;
-    };
     let address = ClusterAddress {
         entity_type,
         entity: ClusterEntityId::from_stable(run_key),
         shard: ClusterShardId::from_stable(shard_key),
     };
-    let request = ClusterRequestId::from_stable(request_key);
+    Some(TakeoverIds {
+        run,
+        handle,
+        address,
+        request: ClusterRequestId::from_stable(request_key),
+        old_key,
+        new_key,
+    })
+}
+
+/// Allocates the prepared cluster store and workflow reply frame pool.
+fn prepare_takeover_store(
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<
+    (
+        Arc<MemoryClusterMessageStore>,
+        effect::memory::FramePool<'static>,
+    ),
+    effect::memory::MemoryError,
+> {
+    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
+    let capacity = effect::cluster::PreparedClusterStoreCapacity {
+        activation: effect::cluster::PreparedClusterActivationCapacity {
+            addresses: NonZeroUsize::MIN,
+            identity_bytes_per_address: Bytes::new(1024),
+        },
+        records: NonZeroUsize::MIN,
+        chunks_per_record: NonZeroUsize::MIN,
+        observers_per_record: NonZeroUsize::MIN,
+        identity_bytes_per_record: Bytes::new(1024),
+        identity_bytes_per_observer: Bytes::new(256),
+        payloads: NonZeroUsize::MIN.saturating_mul(NonZeroUsize::MIN.saturating_add(7)),
+        bytes_per_payload: Bytes::new(4096),
+        snapshots: NonZeroUsize::MIN.saturating_add(3),
+        records_per_page: NonZeroUsize::MIN,
+    };
+    let region = RegionId::named("cluster-takeover");
+    let bytes = capacity
+        .storage_bytes()?
+        .checked_add(Bytes::new(64 * 1024))?;
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )?
+    .metadata(region)?
+    .prepare_in(backing)?;
+    let workflow_replies = memory.frames(
+        region,
+        8,
+        std::alloc::Layout::new::<effect::workflow::WorkflowSnapshot>(),
+    )?;
+    effect::cluster! { memory: &memory, region: region, store_capacity: capacity, }
+        .map(|store| (Arc::new(store), workflow_replies))
+}
+
+/// Accepts the initial request and activates the first owner.
+async fn seed_takeover_store(
+    store: &MemoryClusterMessageStore,
+    ids: &TakeoverIds,
+) -> Option<ClusterOwner> {
     let accepted = store
         .accept(AcceptedRequest {
-            address: address.clone(),
-            id: request.clone(),
+            address: ids.address.clone(),
+            id: ids.request.clone(),
             payload: Arc::from(&b"start"[..]),
             idempotency_key: None,
             accepted_at: UtcMillis::new(1),
@@ -425,25 +415,105 @@ where
         .run(Arc::new(()))
         .await;
     if !matches!(accepted, Exit::Success(MessageAcceptance::Accepted { .. })) {
-        return false;
+        return None;
     }
     let initial = store
         .activate(
-            address.clone(),
-            ActivationId::from_stable(old_key),
+            ids.address.clone(),
+            ActivationId::from_stable(ids.old_key.clone()),
             UtcMillis::new(1),
             UtcMillis::new(3),
         )
         .run(Arc::new(()))
         .await;
-    let Exit::Success(ActivationOutcome::Activated { lease, .. }) = initial else {
+    match initial {
+        Exit::Success(ActivationOutcome::Activated { lease, .. }) => Some(lease.owner),
+        Exit::Success(ActivationOutcome::AlreadyActive(_) | ActivationOutcome::Busy(_))
+        | Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_) => None,
+    }
+}
+
+/// Runs one cluster runner claim/execute cycle against the takeover environment.
+async fn run_takeover_once<R>(
+    storage: &effect::EffectConstruction<Environment<R>, RunnerError>,
+    execution: &effect::PreparedScopedExecution<RunnerError>,
+    environment: &Arc<Environment<R>>,
+    frames: effect::memory::RunFrames,
+    owner: ClusterOwner,
+    now_millis: i64,
+) -> Exit<Vec<Result<ClusterRunOutcome, RunnerError>>, RunnerError>
+where
+    R: HasTaskSpawner
+        + HasCpuExecutor
+        + HasWorkflowEngine<Engine = MemoryWorkflowEngine>
+        + Send
+        + Sync
+        + 'static,
+{
+    ClusterRunner::run_once::<
+        Environment<R>,
+        PreparedClusterStoreError,
+        ExecutionError,
+        std::convert::Infallible,
+    >(
+        storage,
+        execution,
+        ClaimOptions {
+            owner,
+            now: UtcMillis::new(now_millis),
+            lease_until: UtcMillis::new(now_millis + 1),
+            limit: NonZeroUsize::MIN,
+        },
+        NonZeroUsize::MIN,
+    )
+    .run_with_frames(Arc::clone(environment), frames)
+    .await
+}
+
+/// Exercise workflow takeover through the supplied cluster and runtime capabilities.
+pub async fn run<R>(
+    base: Arc<R>,
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> bool
+where
+    R: HasTaskSpawner
+        + HasCpuExecutor
+        + HasWorkflowEngine<Engine = MemoryWorkflowEngine>
+        + Send
+        + Sync
+        + 'static,
+{
+    let Some(ids) = takeover_ids() else {
+        return false;
+    };
+    let registration = WorkflowRegistration {
+        id: ids.handle.definition.clone(),
+        version: ids.handle.version,
+        compatibility: Arc::from(&b"provider-v1"[..]),
+    };
+    if !matches!(
+        base.workflow_engine()
+            .register(registration)
+            .run(Arc::new(()))
+            .await,
+        Exit::Success(())
+    ) {
+        return false;
+    }
+    let Ok((store, workflow_replies)) = prepare_takeover_store(backing) else {
+        return false;
+    };
+    let Some(initial_owner) = seed_takeover_store(&store, &ids).await else {
         return false;
     };
     let executor = Arc::new(TakeoverExecutor {
         store: Arc::clone(&store),
-        old_owner: lease.owner.clone(),
-        replacement: ActivationId::from_stable(new_key),
-        handle,
+        old_owner: initial_owner.clone(),
+        replacement: ActivationId::from_stable(ids.new_key.clone()),
+        handle: ids.handle,
         first: AtomicBool::new(true),
         executions: Arc::new(AtomicUsize::new(0)),
         _environment: PhantomData,
@@ -465,23 +535,14 @@ where
     let Ok(first_frames) = memory.frames.try_clone() else {
         return false;
     };
-    let first = ClusterRunner::run_once::<
-        Environment<R>,
-        PreparedClusterStoreError,
-        ExecutionError,
-        std::convert::Infallible,
-    >(
+    let first = run_takeover_once(
         &storage,
         &memory.execution,
-        ClaimOptions {
-            owner: lease.owner,
-            now: UtcMillis::new(1),
-            lease_until: UtcMillis::new(2),
-            limit: NonZeroUsize::MIN,
-        },
-        NonZeroUsize::MIN,
+        &environment,
+        first_frames,
+        initial_owner,
+        1,
     )
-    .run_with_frames(Arc::clone(&environment), first_frames)
     .await;
     if !matches!(first, Exit::Success(outcomes) if matches!(outcomes.as_slice(),
     [Err(RunnerError::UncertainCompletion {
@@ -491,7 +552,7 @@ where
     }
     let committed = environment
         .workflow_engine()
-        .inspect(run.clone())
+        .inspect(ids.run)
         .run(Arc::new(()))
         .await;
     if !matches!(committed, Exit::Success(Some(snapshot))
@@ -500,30 +561,21 @@ where
         return false;
     }
     let replacement = store
-        .inspect_activation(address.clone())
+        .inspect_activation(ids.address)
         .run(Arc::new(()))
         .await;
     let Exit::Success(Some(status)) = replacement else {
         return false;
     };
     environment.clock.set(UtcMillis::new(2));
-    let second = ClusterRunner::run_once::<
-        Environment<R>,
-        PreparedClusterStoreError,
-        ExecutionError,
-        std::convert::Infallible,
-    >(
+    let second = run_takeover_once(
         &storage,
         &memory.execution,
-        ClaimOptions {
-            owner: status.lease.owner,
-            now: UtcMillis::new(2),
-            lease_until: UtcMillis::new(3),
-            limit: NonZeroUsize::MIN,
-        },
-        NonZeroUsize::MIN,
+        &environment,
+        memory.frames,
+        status.lease.owner,
+        2,
     )
-    .run_with_frames(Arc::clone(&environment), memory.frames)
     .await;
     matches!(second, Exit::Success(outcomes) if matches!(outcomes.as_slice(),
     [Ok(ClusterRunOutcome {

@@ -40,10 +40,17 @@ impl HasAtomicProjectionStore<usize> for Environment {
     }
 }
 
-#[test]
-/// Verify journal append drives projections and notifications while retaining journal authority.
-fn append_projects_and_notifies_without_moving_authority_from_journal() -> Result<(), String> {
-    let limit = NonZeroUsize::MIN.saturating_add(1);
+/// Bundled journal fixture environment, stream, envelope, accepted versions, and namespace.
+type EventlogFixture = (
+    Arc<Environment>,
+    JournalStream,
+    EventEnvelope,
+    BTreeMap<(EventGroupId, EventTag), EventVersion>,
+    KeyNamespace<Domain>,
+);
+
+/// Creates a test environment and builds a single event envelope and accepted version map.
+fn build_fixture(limit: NonZeroUsize) -> Result<EventlogFixture, String> {
     let environment = Arc::new(Environment {
         journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
             streams: limit,
@@ -77,11 +84,16 @@ fn append_projects_and_notifies_without_moving_authority_from_journal() -> Resul
         occurred_at: UtcMillis::new(0),
     };
     let accepted = BTreeMap::from([((group, tag), version)]);
-    let projection = projection! { key: ProjectionKey {
-        id: ProjectionId::from_stable(key("projection")?),
-        stream: stream.clone(),
-    }, version: ProjectionVersion::new(NonZeroU32::MIN), accepted: accepted.clone(), initial: || 0usize, fold: |count, _| Ok::<usize, ()>(count + 1),  };
-    let invalidation = InvalidationKey::from_stable(key("changed")?);
+    Ok((environment, stream, event, accepted, namespace))
+}
+
+/// Verifies invalidation shutdown and drop-newest notifications do not alter the journal cursor.
+fn verify_notification_failures(
+    environment: &Arc<Environment>,
+    stream: &JournalStream,
+    invalidation: InvalidationKey,
+    limit: NonZeroUsize,
+) -> Result<(), String> {
     let registry = InvalidationRegistry::new(PubSubOptions {
         capacity: limit,
         overflow: PubSubOverflow::Backpressure,
@@ -91,10 +103,93 @@ fn append_projects_and_notifies_without_moving_authority_from_journal() -> Resul
     let Exit::Success(subscriber) = block_on(
         registry
             .subscribe::<Environment>()
-            .run(Arc::clone(&environment)),
+            .run(Arc::clone(environment)),
     ) else {
         return Err(String::from("invalidation subscription must succeed"));
     };
+    let observation = EventObservation::new(
+        registry
+            .try_clone()
+            .map_err(|error| format!("invalidation owner: {error:?}"))?,
+        {
+            let invalidation = invalidation.clone();
+            move |_| vec![invalidation.clone()]
+        },
+    );
+    let observed = block_on(
+        observation
+            .reconcile(stream.clone(), JournalCursor::new(0), limit)
+            .run(Arc::clone(environment)),
+    );
+    assert!(
+        matches!(observed, Exit::Success(report) if report.next.value() == 1 && report.notification.is_some())
+    );
+    assert!(
+        matches!(block_on(subscriber.take().run(Arc::clone(environment))), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
+    );
+    assert!(matches!(
+        block_on(
+            registry
+                .shutdown(PubSubShutdown::Discard)
+                .run(Arc::clone(environment))
+        ),
+        Exit::Success(true)
+    ));
+    let notification_failure = block_on(
+        observation
+            .reconcile(stream.clone(), JournalCursor::new(0), limit)
+            .run(Arc::clone(environment)),
+    );
+    assert!(
+        matches!(notification_failure, Exit::Fail(effect::eventlog::EventObservationError::Notification { replay_after, .. }) if replay_after.value() == 0)
+    );
+
+    let dropping_registry = InvalidationRegistry::new(PubSubOptions {
+        capacity: NonZeroUsize::MIN,
+        overflow: PubSubOverflow::DropNewest,
+        replay: ReplayPolicy::None,
+    })
+    .map_err(|error| format!("dropping invalidation registry: {error:?}"))?;
+    let _slow_subscriber = block_on(
+        dropping_registry
+            .subscribe::<Environment>()
+            .run(Arc::clone(environment)),
+    );
+    assert!(matches!(
+        block_on(
+            dropping_registry
+                .invalidate::<Environment>(vec![invalidation.clone()])
+                .run(Arc::clone(environment))
+        ),
+        Exit::Success(Some(_))
+    ));
+    let dropping_observation = EventObservation::new(dropping_registry, {
+        move |_| vec![invalidation.clone()]
+    });
+    assert!(matches!(
+        block_on(dropping_observation.reconcile(stream.clone(), JournalCursor::new(0), limit)
+            .run(Arc::clone(environment))),
+        Exit::Fail(effect::eventlog::EventObservationError::NotificationDropped {
+            replay_after, dropped,
+        }) if replay_after.value() == 0 && dropped.get() == 1
+    ));
+    Ok(())
+}
+
+#[test]
+/// Verify journal append drives projections and notifications while retaining journal authority.
+fn append_projects_and_notifies_without_moving_authority_from_journal() -> Result<(), String> {
+    let limit = NonZeroUsize::MIN.saturating_add(1);
+    let (environment, stream, event, accepted, namespace) = build_fixture(limit)?;
+    let key = |text: &'static str| {
+        StableKey::new(&namespace, [KeySegment::Text(Arc::from(text))])
+            .map_err(|error| format!("{text} identity: {error:?}"))
+    };
+    let projection = projection! { key: ProjectionKey {
+        id: ProjectionId::from_stable(key("projection")?),
+        stream: stream.clone(),
+    }, version: ProjectionVersion::new(NonZeroU32::MIN), accepted: accepted.clone(), initial: || 0usize, fold: |count, _| Ok::<usize, ()>(count + 1),  };
+    let invalidation = InvalidationKey::from_stable(key("changed")?);
 
     let appended = block_on(
         environment
@@ -126,74 +221,7 @@ fn append_projects_and_notifies_without_moving_authority_from_journal() -> Resul
         matches!(projected, Exit::Success(ProjectionAdvance::Advanced { snapshot, .. }) if *snapshot.state == 1 && snapshot.checkpoint.value() == 1)
     );
 
-    let observation = EventObservation::new(
-        registry
-            .try_clone()
-            .map_err(|error| format!("invalidation owner: {error:?}"))?,
-        {
-            let invalidation = invalidation.clone();
-            move |_| vec![invalidation.clone()]
-        },
-    );
-    let observed = block_on(
-        observation
-            .reconcile(stream.clone(), JournalCursor::new(0), limit)
-            .run(Arc::clone(&environment)),
-    );
-    assert!(
-        matches!(observed, Exit::Success(report) if report.next.value() == 1 && report.notification.is_some())
-    );
-    assert!(
-        matches!(block_on(subscriber.take().run(Arc::clone(&environment))), Exit::Success(SubscriptionEvent::Item(batch)) if batch.keys.as_ref() == [invalidation.clone()])
-    );
-
-    assert!(matches!(
-        block_on(
-            registry
-                .shutdown(PubSubShutdown::Discard)
-                .run(Arc::clone(&environment))
-        ),
-        Exit::Success(true)
-    ));
-    let notification_failure = block_on(
-        observation
-            .reconcile(stream.clone(), JournalCursor::new(0), limit)
-            .run(Arc::clone(&environment)),
-    );
-    assert!(
-        matches!(notification_failure, Exit::Fail(effect::eventlog::EventObservationError::Notification { replay_after, .. }) if replay_after.value() == 0)
-    );
-
-    let dropping_registry = InvalidationRegistry::new(PubSubOptions {
-        capacity: NonZeroUsize::MIN,
-        overflow: PubSubOverflow::DropNewest,
-        replay: ReplayPolicy::None,
-    })
-    .map_err(|error| format!("dropping invalidation registry: {error:?}"))?;
-    let _slow_subscriber = block_on(
-        dropping_registry
-            .subscribe::<Environment>()
-            .run(Arc::clone(&environment)),
-    );
-    assert!(matches!(
-        block_on(
-            dropping_registry
-                .invalidate::<Environment>(vec![invalidation.clone()])
-                .run(Arc::clone(&environment))
-        ),
-        Exit::Success(Some(_))
-    ));
-    let dropping_observation = EventObservation::new(dropping_registry, {
-        let invalidation = invalidation.clone();
-        move |_| vec![invalidation.clone()]
-    });
-    assert!(matches!(
-        block_on(dropping_observation.reconcile(stream.clone(), JournalCursor::new(0), limit)
-            .run(Arc::clone(&environment))),
-        Exit::Fail(effect::eventlog::EventObservationError::NotificationDropped {
-            replay_after, dropped,
-        }) if replay_after.value() == 0 && dropped.get() == 1
-    ));
+    verify_notification_failures(&environment, &stream, invalidation, limit)?;
 
     // Reconciliation is replayable; the journal remains the append authority.
     let cursor = block_on(environment.journal.cursor(stream).run(Arc::new(())));

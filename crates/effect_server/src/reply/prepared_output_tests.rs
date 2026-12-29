@@ -296,31 +296,43 @@ fn writer<R: Send + Sync + 'static>() -> Result<
     Ok((body, writer, memory))
 }
 
-#[tokio::test]
-async fn prepared_sse_without_native_pool_returns_typed_missing_storage()
+/// Drive an asynchronous prepared-output test on an explicit current-thread Tokio reactor.
+fn run_async<T>(
+    future: impl std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(future)
+}
+
+#[test]
+fn prepared_sse_without_native_pool_returns_typed_missing_storage()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (_body, writer, _memory) = writer::<()>()?;
-    let record = crate::SseRecord {
-        event: None,
-        id: None,
-        retry: None,
-        data: "message".into(),
-    };
-    let result = writer
-        .sse(
-            record,
-            crate::SsePolicy {
-                frame_bytes: NonZeroUsize::MIN.saturating_add(63),
-                cursor_bytes: NonZeroUsize::MIN,
-            },
-        )
-        .run(Arc::new(()))
-        .await;
-    assert!(matches!(
-        result,
-        Exit::Fail(ServerError::Memory(MemoryError::MissingRuntimeStorage))
-    ));
-    Ok(())
+    run_async(async {
+        let (_body, writer, _memory) = writer::<()>()?;
+        let record = crate::SseRecord {
+            event: None,
+            id: None,
+            retry: None,
+            data: "message".into(),
+        };
+        let result = writer
+            .sse(
+                record,
+                crate::SsePolicy {
+                    frame_bytes: NonZeroUsize::MIN.saturating_add(63),
+                    cursor_bytes: NonZeroUsize::MIN,
+                },
+            )
+            .run(Arc::new(()))
+            .await;
+        assert!(matches!(
+            result,
+            Exit::Fail(ServerError::Memory(MemoryError::MissingRuntimeStorage))
+        ));
+        Ok(())
+    })
 }
 
 struct NoBlocking;
@@ -337,61 +349,65 @@ impl HasServerError for NoBlocking {
     }
 }
 
-#[tokio::test]
-async fn prepared_json_without_native_pool_never_invokes_the_codec()
+#[test]
+fn prepared_json_without_native_pool_never_invokes_the_codec()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (_body, writer, memory) = writer::<NoBlocking>()?;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = calls.clone();
-    let codec = effect::codec! { pure; ast: effect::SchemaAst::opaque(), decode: |_: &effect::JsonValue| Ok(()), encode: |(): &()| Ok(effect::JsonValue::Null), }
-        .with_writer(move |(), output| { observed.fetch_add(1, Ordering::Relaxed); output.null() });
-    let codec = JsonWriterCodec::require(codec)?;
-    let reply: Reply<ServerError, NoBlocking> = crate::reply! { json_codec(codec, (), effect::JsonWriterPolicy { bytes: NonZeroUsize::MIN.saturating_add(63), depth: NonZeroUsize::MIN }) };
-    let ReplyBody::Program(program) = reply.body else {
-        return Err("expected JSON producer".into());
-    };
-    let region = RegionId(0);
-    let scope_memory = crate::scope_test_memory::ScopeMemory::prepare_in(&memory, region)?;
-    let _sealed = memory.seal();
-    let entered = Arc::new(AtomicUsize::new(0));
-    let entered_witness = Arc::clone(&entered);
-    let operation = effect::effect_scope! {
-        storage: &scope_memory.storage, execution: &scope_memory.execution,
-        body: move |scope| {
-            entered_witness.fetch_add(1, Ordering::Relaxed);
-            program.execute(writer.clone(), scope)
-        },
-    };
-    // Scope execution is supplied; the selected native blocking pool remains
-    // absent, so the original provider/codec refusal boundary is still tested.
-    let result = operation
-        .run_with_frames(Arc::new(NoBlocking), scope_memory.frames)
-        .await;
-    assert_eq!(
-        entered.load(Ordering::Relaxed),
-        1,
-        "scope refused before provider preflight"
-    );
-    assert!(matches!(
-        result,
-        Exit::Fail(ServerError::Memory(MemoryError::MissingRuntimeStorage))
-    ));
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    Ok(())
+    run_async(async {
+        let (_body, writer, memory) = writer::<NoBlocking>()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let codec = effect::codec! { pure; ast: effect::SchemaAst::opaque(), decode: |_: &effect::JsonValue| Ok(()), encode: |(): &()| Ok(effect::JsonValue::Null), }
+            .with_writer(move |(), output| { observed.fetch_add(1, Ordering::Relaxed); output.null() });
+        let codec = JsonWriterCodec::require(codec)?;
+        let reply: Reply<ServerError, NoBlocking> = crate::reply! { json_codec(codec, (), effect::JsonWriterPolicy { bytes: NonZeroUsize::MIN.saturating_add(63), depth: NonZeroUsize::MIN }) };
+        let ReplyBody::Program(program) = reply.body else {
+            return Err("expected JSON producer".into());
+        };
+        let region = RegionId(0);
+        let scope_memory = crate::scope_test_memory::ScopeMemory::prepare_in(&memory, region)?;
+        let _sealed = memory.seal();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_witness = Arc::clone(&entered);
+        let operation = effect::effect_scope! {
+            storage: &scope_memory.storage, execution: &scope_memory.execution,
+            body: move |scope| {
+                entered_witness.fetch_add(1, Ordering::Relaxed);
+                program.execute(writer.clone(), scope)
+            },
+        };
+        // Scope execution is supplied; the selected native blocking pool remains
+        // absent, so the original provider/codec refusal boundary is still tested.
+        let result = operation
+            .run_with_frames(Arc::new(NoBlocking), scope_memory.frames)
+            .await;
+        assert_eq!(
+            entered.load(Ordering::Relaxed),
+            1,
+            "scope refused before provider preflight"
+        );
+        assert!(matches!(
+            result,
+            Exit::Fail(ServerError::Memory(MemoryError::MissingRuntimeStorage))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
 }
 
-#[tokio::test]
-async fn owned_bytes_pass_through_prepared_channel_without_native_pool()
+#[test]
+fn owned_bytes_pass_through_prepared_channel_without_native_pool()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (mut body, writer, _memory) = writer::<()>()?;
-    let bytes = Bytes::from(vec![1, 2, 3, 4]);
-    let pointer = bytes.as_ptr();
-    let write = writer.write(bytes);
-    let (result, frame) = tokio::join!(write.run(Arc::new(())), body.frame());
-    assert!(matches!(result, Exit::Success(())));
-    let frame = frame.ok_or("missing DATA frame")??;
-    let data = frame.into_data().map_err(|_| "expected DATA")?;
-    assert_eq!(data.as_ptr(), pointer);
-    assert_eq!(&data[..], &[1, 2, 3, 4]);
-    Ok(())
+    run_async(async {
+        let (mut body, writer, _memory) = writer::<()>()?;
+        let bytes = Bytes::from(vec![1, 2, 3, 4]);
+        let pointer = bytes.as_ptr();
+        let write = writer.write(bytes);
+        let (result, frame) = tokio::join!(write.run(Arc::new(())), body.frame());
+        assert!(matches!(result, Exit::Success(())));
+        let frame = frame.ok_or("missing DATA frame")??;
+        let data = frame.into_data().map_err(|_| "expected DATA")?;
+        assert_eq!(data.as_ptr(), pointer);
+        assert_eq!(&data[..], &[1, 2, 3, 4]);
+        Ok(())
+    })
 }

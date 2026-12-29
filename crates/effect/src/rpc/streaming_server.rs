@@ -1065,11 +1065,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_sequence_can_be_acknowledged_before_terminal_but_not_another_chunk()
-    -> Result<(), String> {
+    fn final_sequence_policy() -> RpcEnvelopePolicy {
         let limit = NonZeroUsize::MAX;
-        let policy = RpcEnvelopePolicy {
+        RpcEnvelopePolicy {
             frame: FramePolicy {
                 maximum_payload: limit,
             },
@@ -1080,7 +1078,58 @@ mod tests {
                 collection: limit,
                 issues: limit,
             },
+        }
+    }
+
+    fn verify_final_chunk_and_terminal(
+        session: &BoundarySession,
+        policy: RpcEnvelopePolicy,
+    ) -> Result<(), String> {
+        let sent = session
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(sent.len(), 2);
+        let [first, last] = sent.as_slice() else {
+            return Err(String::from("expected a final chunk and terminal result"));
         };
+        let first = decode_frame::<i64, ()>(first, policy)
+            .map_err(|error| format!("final chunk: {error:?}"))?;
+        let last = decode_frame::<i64, ()>(last, policy)
+            .map_err(|error| format!("terminal result: {error:?}"))?;
+        assert_eq!(first.kind, RpcEnvelopeKind::StreamChunk);
+        assert_eq!(first.sequence, Some(NonZeroU64::MAX));
+        assert_eq!(last.kind, RpcEnvelopeKind::StreamEnd);
+        assert_eq!(last.sequence, None);
+        drop(sent);
+        Ok(())
+    }
+
+    fn build_final_sequence_ack(
+        operation_id: OperationId,
+        version: RpcVersion,
+        call: RpcCallId,
+        policy: RpcEnvelopePolicy,
+    ) -> Result<Vec<u8>, String> {
+        RpcEnvelope {
+            operation: operation_id,
+            version,
+            call,
+            kind: RpcEnvelopeKind::Acknowledge,
+            sequence: Some(NonZeroU64::MAX),
+            payload: JsonValue::Null,
+            metadata: BTreeMap::new(),
+        }
+        .encode(policy)
+        .map_err(|error| format!("acknowledgement envelope: {error:?}"))?
+        .into_bytes()
+        .map_err(|error| format!("acknowledgement frame: {error:?}"))
+    }
+
+    #[test]
+    fn final_sequence_can_be_acknowledged_before_terminal_but_not_another_chunk()
+    -> Result<(), String> {
+        let policy = final_sequence_policy();
         let operation_id = OperationId::new("final-sequence")
             .map_err(|error| format!("operation identity: {error:?}"))?;
         let version = RpcVersion::new(NonZeroU32::MIN);
@@ -1095,19 +1144,7 @@ mod tests {
             error: json_i64(),
             limits: policy.json,
         };
-        let ack = RpcEnvelope {
-            operation: operation_id.clone(),
-            version,
-            call: call.clone(),
-            kind: RpcEnvelopeKind::Acknowledge,
-            sequence: Some(NonZeroU64::MAX),
-            payload: JsonValue::Null,
-            metadata: BTreeMap::new(),
-        }
-        .encode(policy)
-        .map_err(|error| format!("acknowledgement envelope: {error:?}"))?
-        .into_bytes()
-        .map_err(|error| format!("acknowledgement frame: {error:?}"))?;
+        let ack = build_final_sequence_ack(operation_id, version, call.clone(), policy)?;
         let session = || {
             Arc::new(BoundarySession {
                 incoming: Arc::new(Mutex::new(Some(ack.clone()))),
@@ -1120,16 +1157,14 @@ mod tests {
             let pulls = Arc::clone(&pulls);
             move || {
                 let pulls = Arc::clone(&pulls);
-                {
-                    let __dsl_program: Effect<RpcProduced<i64, i64>, i64> = effect_sync! {
-                        body: move || {
+                effect_sync! {
+                    body: move || {
                         if pulls.fetch_add(1, Ordering::SeqCst) == 0 {
                             RpcProduced::Chunk(42)
                         } else {
                             RpcProduced::Terminal(43)
                         }
-                    }, };
-                    __dsl_program
+                    },
                 }
             }
         });
@@ -1147,29 +1182,10 @@ mod tests {
         );
         assert!(matches!(completed, Exit::Success(())));
         assert_eq!(pulls.load(Ordering::SeqCst), 2);
-        let sent = terminal_session
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(sent.len(), 2);
-        let [first, last] = sent.as_slice() else {
-            return Err(String::from("expected a final chunk and terminal result"));
-        };
-        let first = decode_frame::<i64, ()>(first, policy)
-            .map_err(|error| format!("final chunk: {error:?}"))?;
-        let last = decode_frame::<i64, ()>(last, policy)
-            .map_err(|error| format!("terminal result: {error:?}"))?;
-        assert_eq!(first.kind, RpcEnvelopeKind::StreamChunk);
-        assert_eq!(first.sequence, Some(NonZeroU64::MAX));
-        assert_eq!(last.kind, RpcEnvelopeKind::StreamEnd);
-        assert_eq!(last.sequence, None);
-        drop(sent);
+        verify_final_chunk_and_terminal(&terminal_session, policy)?;
 
-        let extra_chunk = RpcStreamProducer::new(|| {
-            let __dsl_program: Effect<RpcProduced<i64, i64>, i64> =
-                effect_sync! { body: || RpcProduced::Chunk(42), };
-            __dsl_program
-        });
+        let extra_chunk =
+            RpcStreamProducer::new(|| effect_sync! { body: || RpcProduced::Chunk(42), });
         let exhausted_session = session();
         let exhausted = block_on(
             serve_pulls(

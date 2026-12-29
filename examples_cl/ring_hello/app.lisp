@@ -83,7 +83,7 @@
 (def-handler greet-handler ((:keys (path-params query-params)))
   (let who = (get path-params :who "world"))
   (let salutation = (get query-params :greeting "Hello"))
-  (with-span "ring.greet" :kind :server
+  (with-span "ring_hello::greet" :kind :server
     (log! :info "greet requested for " who)
     (metric! :count :ring_hello_greets_total)
     (:status 200

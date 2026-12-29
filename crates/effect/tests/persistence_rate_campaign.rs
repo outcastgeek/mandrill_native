@@ -16,7 +16,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 /// Advances the seeded xorshift generator for rate-limit workload choices.
-fn next(state: &mut u64) -> u64 {
+const fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -25,7 +25,7 @@ fn next(state: &mut u64) -> u64 {
 
 /// Drives a rate-limit operation and reports any non-success outcome to the fixture.
 fn success<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
-    effect: Effect<A, E>,
+    effect: &Effect<A, E>,
 ) -> Result<A, String> {
     match block_on(effect.run(Arc::new(()))) {
         Exit::Success(value) => Ok(value),
@@ -191,14 +191,38 @@ impl AdaptiveModel {
     }
 }
 
-#[test]
-/// Compares configured rate-limit histories against independent reference models.
-fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn std::error::Error>> {
-    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json")
-        });
+struct RatePolicyConfig {
+    seeds: u64,
+    transitions: u64,
+    base_seed: u64,
+    capacity: u64,
+    refill: u64,
+    period: u64,
+    minimum: u64,
+    initial: u64,
+    maximum: u64,
+    increase: u64,
+    decrease: u64,
+    simultaneous: usize,
+    seconds: u64,
+    interval: RateLimitPeriod,
+    fixed: RateLimitPolicy,
+    token: RateLimitPolicy,
+    adaptive: AdaptiveWindowPolicy,
+}
+
+/// Converts a validated positive campaign integer into a `NonZeroU64`.
+fn positive(value: u64) -> NonZeroU64 {
+    assert!(value > 0, "zero campaign policy");
+    NonZeroU64::MIN.saturating_add(value - 1)
+}
+
+/// Loads and validates rate-limit campaign settings from the configured JSON file.
+fn load_rate_config() -> Result<RatePolicyConfig, Box<dyn std::error::Error>> {
+    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json"),
+        std::path::PathBuf::from,
+    );
     let config: JsonValue = std::fs::read_to_string(configured)?.parse()?;
     let number = |path: &[&str]| -> Result<u64, String> {
         path.iter()
@@ -212,6 +236,7 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
     };
     let seeds = number(&["campaigns", "persistence", "seeds"])?;
     let transitions = number(&["campaigns", "persistence", "transitions"])?;
+    let base_seed = number(&["seed"])?;
     let rate = |field| number(&["campaigns", "persistence", "rate_limit", field]);
     let capacity = rate("capacity")?;
     let refill = rate("refill")?;
@@ -227,10 +252,6 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
     assert!(capacity > 0 && refill > 0 && period > 0);
     assert!(minimum > 0 && minimum <= initial && initial <= maximum);
     assert!(simultaneous > usize::try_from(capacity)?);
-    let positive = |value| {
-        assert!(value > 0, "zero campaign policy");
-        NonZeroU64::MIN.saturating_add(value - 1)
-    };
     let interval = RateLimitPeriod::from_millis(positive(period));
     let fixed = RateLimitPolicy::FixedWindow {
         capacity: positive(capacity),
@@ -250,157 +271,258 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
         positive(decrease),
     )
     .map_err(|error| format!("adaptive bounds: {error:?}"))?;
-    let invalid = AdaptiveWindowPolicy::new(
-        interval,
-        positive(maximum),
-        positive(minimum),
-        positive(initial),
-        positive(increase),
-        positive(decrease),
+    assert!(
+        AdaptiveWindowPolicy::new(
+            interval,
+            positive(maximum),
+            positive(minimum),
+            positive(initial),
+            positive(increase),
+            positive(decrease),
+        )
+        .is_err()
     );
-    assert!(invalid.is_err());
-    let started = Instant::now();
-    let mut decisions = [0_u64; 4];
-    let mut feedbacks = [0_u64; 2];
-    for seed in 0..seeds {
-        let store = MemoryRateLimitStore::new(RateLimitStoreCapacity::Bounded(
-            NonZeroUsize::MIN.saturating_add(2),
-        ));
-        let fixed_key: Arc<[u8]> = Arc::from(&b"fixed"[..]);
-        let token_key: Arc<[u8]> = Arc::from(&b"token"[..]);
-        let adaptive_key: Arc<[u8]> = Arc::from(&b"adaptive"[..]);
-        let first = positive(1);
-        assert_eq!(
-            success(store.acquire(Arc::clone(&fixed_key), fixed, UtcMillis::new(0), first))?,
-            RateLimitDecision::Allowed {
-                remaining: capacity - 1
-            }
-        );
-        assert_eq!(
-            success(store.acquire(Arc::clone(&token_key), token, UtcMillis::new(0), first))?,
-            RateLimitDecision::Allowed {
-                remaining: capacity - 1
-            }
-        );
-        assert_eq!(
-            success(store.acquire(
-                Arc::clone(&adaptive_key),
-                RateLimitPolicy::AdaptiveWindow(adaptive),
-                UtcMillis::new(0),
-                first
-            ))?,
-            RateLimitDecision::Allowed {
-                remaining: initial - 1
-            }
-        );
-        let mut fixed_model = FixedModel { window: 0, used: 1 };
-        let mut token_model = TokenModel {
-            credit: u128::from(capacity - 1) * u128::from(period),
-            last: 0,
-        };
-        let mut adaptive_model = AdaptiveModel {
-            window: 0,
-            used: 1,
-            current: initial,
-            last_feedback: None,
-        };
-        let mut generator = number(&["seed"])?.wrapping_add(seed).max(1);
-        let mut now = 0_i64;
-        for transition in 0..transitions {
-            now += i64::try_from(next(&mut generator) % (period + 2))?;
-            let fixed_cost = 1 + next(&mut generator) % (capacity + 1);
-            let fixed_actual = success(store.acquire(
-                Arc::clone(&fixed_key),
-                fixed,
-                UtcMillis::new(now),
-                positive(fixed_cost),
-            ))?;
-            assert_eq!(
-                fixed_actual,
-                fixed_model.acquire(now, fixed_cost, capacity, period)?
-            );
-            *decisions
-                .get_mut(decision_index(fixed_actual))
-                .ok_or("invalid decision index")? += 1;
+    Ok(RatePolicyConfig {
+        seeds,
+        transitions,
+        base_seed,
+        capacity,
+        refill,
+        period,
+        minimum,
+        initial,
+        maximum,
+        increase,
+        decrease,
+        simultaneous,
+        seconds,
+        interval,
+        fixed,
+        token,
+        adaptive,
+    })
+}
 
-            let token_cost = 1 + next(&mut generator) % (capacity + 1);
-            let token_actual = success(store.acquire(
-                Arc::clone(&token_key),
-                token,
-                UtcMillis::new(now),
-                positive(token_cost),
-            ))?;
-            assert_eq!(
-                token_actual,
-                token_model.acquire(now, token_cost, capacity, refill, period)?
-            );
-            *decisions
-                .get_mut(decision_index(token_actual))
-                .ok_or("invalid decision index")? += 1;
+/// Shared store, key, and timing context for an adaptive rate-limit step.
+struct AdaptiveStepContext<'a> {
+    cfg: &'a RatePolicyConfig,
+    store: &'a MemoryRateLimitStore,
+    adaptive_key: &'a Arc<[u8]>,
+    now: i64,
+    transition: u64,
+}
 
-            if next(&mut generator) & 1 == 0 {
-                let adaptive_cost = 1 + next(&mut generator) % (maximum + 1);
-                let actual = success(store.acquire(
-                    Arc::clone(&adaptive_key),
-                    RateLimitPolicy::AdaptiveWindow(adaptive),
-                    UtcMillis::new(now),
-                    positive(adaptive_cost),
-                ))?;
-                assert_eq!(
-                    actual,
-                    adaptive_model.acquire(now, adaptive_cost, maximum, period)?
-                );
-                *decisions
-                    .get_mut(decision_index(actual))
-                    .ok_or("invalid decision index")? += 1;
+/// Runs the adaptive acquire or feedback branch for one transition.
+fn step_adaptive_branch(
+    ctx: &AdaptiveStepContext<'_>,
+    adaptive_model: &mut AdaptiveModel,
+    generator: &mut u64,
+    decisions: &mut [u64; 4],
+    feedbacks: &mut [u64; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let AdaptiveStepContext {
+        cfg,
+        store,
+        adaptive_key,
+        now,
+        transition,
+    } = *ctx;
+    if next(generator) & 1 == 0 {
+        let adaptive_cost = 1 + next(generator) % (cfg.maximum + 1);
+        let actual = success(&store.acquire(
+            Arc::clone(adaptive_key),
+            RateLimitPolicy::AdaptiveWindow(cfg.adaptive),
+            UtcMillis::new(now),
+            positive(adaptive_cost),
+        ))?;
+        assert_eq!(
+            actual,
+            adaptive_model.acquire(now, adaptive_cost, cfg.maximum, cfg.period)?
+        );
+        *decisions
+            .get_mut(decision_index(actual))
+            .ok_or("invalid decision index")? += 1;
+    } else {
+        let delayed = next(generator) % (cfg.period + 1);
+        let report = AdaptiveFeedback {
+            instant: UtcMillis::new(now - i64::try_from(delayed)?),
+            ordinal: positive(transition + 1),
+            signal: if next(generator) & 1 == 0 {
+                AdaptiveSignal::Healthy
             } else {
-                let delayed = next(&mut generator) % (period + 1);
-                let report = AdaptiveFeedback {
-                    instant: UtcMillis::new(now - i64::try_from(delayed)?),
-                    ordinal: positive(transition + 1),
-                    signal: if next(&mut generator) & 1 == 0 {
-                        AdaptiveSignal::Healthy
-                    } else {
-                        AdaptiveSignal::Overloaded
-                    },
-                };
-                let actual = success(store.feedback(Arc::clone(&adaptive_key), adaptive, report))?;
-                let expected =
-                    adaptive_model.feedback(report, minimum, maximum, increase, decrease)?;
-                assert_eq!(actual, expected);
-                *feedbacks
-                    .get_mut(usize::from(matches!(
-                        actual,
-                        FeedbackOutcome::IgnoredStale { .. }
-                    )))
-                    .ok_or("invalid feedback index")? += 1;
-            }
-            assert!(
-                started.elapsed().as_secs() <= seconds,
-                "rate campaign timed out"
-            );
-        }
-        assert!(matches!(
-            block_on(
-                store
-                    .acquire(Arc::from(&b"fourth"[..]), fixed, UtcMillis::new(now), first,)
-                    .run(Arc::new(()))
-            ),
-            Exit::Fail(MemoryRateLimitError::CapacityExceeded)
-        ));
-        let incompatible = RateLimitPolicy::FixedWindow {
-            capacity: positive(capacity + 1),
-            period: interval,
+                AdaptiveSignal::Overloaded
+            },
         };
-        assert!(matches!(
-            block_on(
-                store
-                    .acquire(fixed_key, incompatible, UtcMillis::new(now), first,)
-                    .run(Arc::new(()))
-            ),
-            Exit::Fail(MemoryRateLimitError::PolicyConflict)
-        ));
+        let actual = success(&store.feedback(Arc::clone(adaptive_key), cfg.adaptive, report))?;
+        let expected = adaptive_model.feedback(
+            report,
+            cfg.minimum,
+            cfg.maximum,
+            cfg.increase,
+            cfg.decrease,
+        )?;
+        assert_eq!(actual, expected);
+        *feedbacks
+            .get_mut(usize::from(matches!(
+                actual,
+                FeedbackOutcome::IgnoredStale { .. }
+            )))
+            .ok_or("invalid feedback index")? += 1;
     }
+    Ok(())
+}
+
+/// Checks capacity-exceeded and policy-conflict refusals at the end of a rate-limit seed.
+fn verify_rate_refusals(
+    cfg: &RatePolicyConfig,
+    store: &MemoryRateLimitStore,
+    fixed_key: Arc<[u8]>,
+    now: i64,
+    first: NonZeroU64,
+) {
+    assert!(matches!(
+        block_on(
+            store
+                .acquire(Arc::from(&b"fourth"[..]), cfg.fixed, UtcMillis::new(now), first)
+                .run(Arc::new(()))
+        ),
+        Exit::Fail(MemoryRateLimitError::CapacityExceeded)
+    ));
+    let incompatible = RateLimitPolicy::FixedWindow {
+        capacity: positive(cfg.capacity + 1),
+        period: cfg.interval,
+    };
+    assert!(matches!(
+        block_on(
+            store
+                .acquire(fixed_key, incompatible, UtcMillis::new(now), first)
+                .run(Arc::new(()))
+        ),
+        Exit::Fail(MemoryRateLimitError::PolicyConflict)
+    ));
+}
+
+/// Checks initial acquire outcomes for fixed, token-bucket, and adaptive limiters.
+fn seed_initial_rate_acquires(
+    cfg: &RatePolicyConfig,
+    store: &MemoryRateLimitStore,
+    fixed_key: &Arc<[u8]>,
+    token_key: &Arc<[u8]>,
+    adaptive_key: &Arc<[u8]>,
+    first: NonZeroU64,
+) -> Result<(), String> {
+    assert_eq!(
+        success(&store.acquire(Arc::clone(fixed_key), cfg.fixed, UtcMillis::new(0), first))?,
+        RateLimitDecision::Allowed {
+            remaining: cfg.capacity - 1
+        }
+    );
+    assert_eq!(
+        success(&store.acquire(Arc::clone(token_key), cfg.token, UtcMillis::new(0), first))?,
+        RateLimitDecision::Allowed {
+            remaining: cfg.capacity - 1
+        }
+    );
+    assert_eq!(
+        success(&store.acquire(
+            Arc::clone(adaptive_key),
+            RateLimitPolicy::AdaptiveWindow(cfg.adaptive),
+            UtcMillis::new(0),
+            first
+        ))?,
+        RateLimitDecision::Allowed {
+            remaining: cfg.initial - 1
+        }
+    );
+    Ok(())
+}
+
+/// Executes one seeded history across fixed-window, token-bucket, and adaptive limiters.
+fn run_rate_seed(
+    cfg: &RatePolicyConfig,
+    seed: u64,
+    started: Instant,
+    decisions: &mut [u64; 4],
+    feedbacks: &mut [u64; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = MemoryRateLimitStore::new(RateLimitStoreCapacity::Bounded(
+        NonZeroUsize::MIN.saturating_add(2),
+    ));
+    let fixed_key: Arc<[u8]> = Arc::from(&b"fixed"[..]);
+    let token_key: Arc<[u8]> = Arc::from(&b"token"[..]);
+    let adaptive_key: Arc<[u8]> = Arc::from(&b"adaptive"[..]);
+    let first = positive(1);
+    seed_initial_rate_acquires(cfg, &store, &fixed_key, &token_key, &adaptive_key, first)?;
+    let mut fixed_model = FixedModel { window: 0, used: 1 };
+    let mut token_model = TokenModel {
+        credit: u128::from(cfg.capacity - 1) * u128::from(cfg.period),
+        last: 0,
+    };
+    let mut adaptive_model = AdaptiveModel {
+        window: 0,
+        used: 1,
+        current: cfg.initial,
+        last_feedback: None,
+    };
+    let mut generator = cfg.base_seed.wrapping_add(seed).max(1);
+    let mut now = 0_i64;
+    for transition in 0..cfg.transitions {
+        now += i64::try_from(next(&mut generator) % (cfg.period + 2))?;
+        let fixed_cost = 1 + next(&mut generator) % (cfg.capacity + 1);
+        let fixed_actual = success(&store.acquire(
+            Arc::clone(&fixed_key),
+            cfg.fixed,
+            UtcMillis::new(now),
+            positive(fixed_cost),
+        ))?;
+        assert_eq!(
+            fixed_actual,
+            fixed_model.acquire(now, fixed_cost, cfg.capacity, cfg.period)?
+        );
+        *decisions
+            .get_mut(decision_index(fixed_actual))
+            .ok_or("invalid decision index")? += 1;
+        let token_cost = 1 + next(&mut generator) % (cfg.capacity + 1);
+        let token_actual = success(&store.acquire(
+            Arc::clone(&token_key),
+            cfg.token,
+            UtcMillis::new(now),
+            positive(token_cost),
+        ))?;
+        assert_eq!(
+            token_actual,
+            token_model.acquire(now, token_cost, cfg.capacity, cfg.refill, cfg.period)?
+        );
+        *decisions
+            .get_mut(decision_index(token_actual))
+            .ok_or("invalid decision index")? += 1;
+        let adaptive_ctx = AdaptiveStepContext {
+            cfg,
+            store: &store,
+            adaptive_key: &adaptive_key,
+            now,
+            transition,
+        };
+        step_adaptive_branch(
+            &adaptive_ctx,
+            &mut adaptive_model,
+            &mut generator,
+            decisions,
+            feedbacks,
+        )?;
+        assert!(
+            started.elapsed().as_secs() <= cfg.seconds,
+            "rate campaign timed out"
+        );
+    }
+    verify_rate_refusals(cfg, &store, fixed_key, now, first);
+    Ok(())
+}
+
+/// Checks pre-cancellation and concurrent contention behavior for fixed-window limiting.
+fn verify_cancellation_and_contention(
+    cfg: &RatePolicyConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cancelled_store = MemoryRateLimitStore::new(RateLimitStoreCapacity::Unbounded);
     let cancellation = Arc::new(Cancellation::try_new()?);
     assert!(cancellation.request());
@@ -408,7 +530,7 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
     let pre_cancelled = effect_provide_some! { program: cancelled_store
     .acquire(
         Arc::clone(&cancellation_key),
-        fixed,
+        cfg.fixed,
         UtcMillis::new(0),
         positive(1),
     ), project: |_: &Cancellation| (), };
@@ -417,24 +539,29 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
         Exit::Interrupted
     );
     assert_eq!(
-        success(cancelled_store.acquire(cancellation_key, fixed, UtcMillis::new(0), positive(1),))?,
+        success(&cancelled_store.acquire(
+            cancellation_key,
+            cfg.fixed,
+            UtcMillis::new(0),
+            positive(1),
+        ))?,
         RateLimitDecision::Allowed {
-            remaining: capacity - 1
+            remaining: cfg.capacity - 1
         }
     );
 
     let contended = Arc::new(MemoryRateLimitStore::new(RateLimitStoreCapacity::Unbounded));
-    let barrier = Arc::new(Barrier::new(simultaneous));
+    let barrier = Arc::new(Barrier::new(cfg.simultaneous));
     let hot_key: Arc<[u8]> = Arc::from(&b"hot-window"[..]);
     let outcomes = std::thread::scope(|scope| {
-        let mut threads = Vec::with_capacity(simultaneous);
-        for _ in 0..simultaneous {
+        let mut threads = Vec::with_capacity(cfg.simultaneous);
+        for _ in 0..cfg.simultaneous {
             let store = Arc::clone(&contended);
             let barrier = Arc::clone(&barrier);
             let key = Arc::clone(&hot_key);
             threads.push(scope.spawn(move || {
                 barrier.wait();
-                success(store.acquire(key, fixed, UtcMillis::new(0), positive(1)))
+                success(&store.acquire(key, cfg.fixed, UtcMillis::new(0), positive(1)))
             }));
         }
         threads
@@ -454,7 +581,7 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
                 retry_after,
             } => {
                 assert_eq!(remaining, 0);
-                assert_eq!(retry_after, Duration::from_millis(period));
+                assert_eq!(retry_after, Duration::from_millis(cfg.period));
                 denied += 1;
             }
             RateLimitDecision::ImpossibleCost { .. }
@@ -466,26 +593,42 @@ fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn st
         }
     }
     allowed_remaining.sort_unstable();
-    assert_eq!(allowed_remaining, (0..capacity).collect::<Vec<_>>());
-    assert_eq!(denied, simultaneous - usize::try_from(capacity)?);
+    assert_eq!(allowed_remaining, (0..cfg.capacity).collect::<Vec<_>>());
+    assert_eq!(denied, cfg.simultaneous - usize::try_from(cfg.capacity)?);
+    Ok(())
+}
+
+#[test]
+/// Compares configured rate-limit histories against independent reference models.
+fn configured_rate_histories_match_independent_models() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_rate_config()?;
+    let started = Instant::now();
+    let mut decisions = [0_u64; 4];
+    let mut feedbacks = [0_u64; 2];
+    for seed in 0..cfg.seeds {
+        run_rate_seed(&cfg, seed, started, &mut decisions, &mut feedbacks)?;
+    }
+    verify_cancellation_and_contention(&cfg)?;
     assert!(decisions.into_iter().all(|count| count > 0));
     assert!(feedbacks.into_iter().all(|count| count > 0));
     campaign_report::completed(
         "persistence_rate",
-        json!({
-            "seeds": seeds, "transitions": transitions,
+        &json!({
+            "seeds": cfg.seeds, "transitions": cfg.transitions,
             "decisions": decisions, "feedbacks": feedbacks,
         }),
     )?;
     writeln!(
         std::io::stderr().lock(),
-        "rate model completed {seeds} seeds x {transitions} transitions; decisions={decisions:?}; feedbacks={feedbacks:?}"
+        "rate model completed {} seeds x {} transitions; decisions={decisions:?}; feedbacks={feedbacks:?}",
+        cfg.seeds,
+        cfg.transitions
     )?;
     Ok(())
 }
 
 /// Assigns a stable count index to each kind of rate-limit decision.
-fn decision_index(decision: RateLimitDecision) -> usize {
+const fn decision_index(decision: RateLimitDecision) -> usize {
     match decision {
         RateLimitDecision::Allowed { .. } => 0,
         RateLimitDecision::Denied { .. } => 1,

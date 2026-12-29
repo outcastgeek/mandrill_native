@@ -18,11 +18,13 @@ use crate::abi::MandrillStatus;
 use crate::effect_ops::parse_json_value;
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status};
+use crate::http_helpers::OtelTelemetryFrames;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::{
-    AtomicRef, Exit, JsonValue, JsonWriter, SchemaIssue, effect, effect_fail, effect_from_result,
-    effect_sync, memory_write,
+    AtomicRef, Exit, JsonValue, JsonWriter, LogLevel, SchemaIssue, effect, effect_fail,
+    effect_from_result, effect_sync, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_cms::CMSRequestContext;
 use effect_cms::commands::{
     CommandInput, InputBytes, MutationResult, ResourceCommandBindings, ResourceCommandExecutor,
@@ -380,7 +382,41 @@ pub fn cms_validate_action_multi(
         Exit::Success(
             PreparedActionValidationOutcome::Rejected { result, .. }
             | PreparedActionValidationOutcome::Stopped { result, .. },
-        ) => serialize_prepared_validation_result(&result, false),
+        ) => {
+            let issue_count = i64::try_from(result.issues().count()).unwrap_or(i64::MAX);
+            let mut fields_buf = StackFmt::<256>::new();
+            for (idx, field) in result
+                .issues()
+                .map(|i| if i.field.is_empty() { i.path } else { i.field })
+                .filter(|f| !f.is_empty())
+                .take(8)
+                .enumerate()
+            {
+                if idx > 0 {
+                    let _ = memory_write! { into: fields_buf, format: format_args!(","), };
+                }
+                let _ = memory_write! { into: fields_buf, format: format_args!("{field}"), };
+            }
+            rt.env.otel_emit_borrowed(
+                LogLevel::Info,
+                "effect_cms::validation",
+                "cms.validation.failed",
+                &[
+                    ("resource", SinkFieldValue::Str(kind)),
+                    ("action", SinkFieldValue::Str(action)),
+                    ("issues", SinkFieldValue::I64(issue_count)),
+                    ("fields", SinkFieldValue::Str(fields_buf.as_str())),
+                    ("status", SinkFieldValue::I64(422_i64)),
+                ],
+            );
+            OtelTelemetryFrames::record_counter(
+                &rt.env,
+                "cms_validation_failures_total",
+                1,
+                &[("resource", kind), ("action", action)],
+            );
+            serialize_prepared_validation_result(&result, false)
+        }
         Exit::Fail(PreparedActionValidationError::Memory(mem)) => Err((
             map_memory_status(mem),
             "REGION_CMS validation results pool refused",
@@ -467,6 +503,51 @@ fn make_counting_command_executor(
     })
 }
 
+fn emit_mutation_rejected_telemetry(
+    env: &Arc<MandrillRuntimeEnv>,
+    kind: &str,
+    action: &str,
+    issues: usize,
+    code: i64,
+) {
+    let issue_count = i64::try_from(issues).unwrap_or(i64::MAX);
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_cms::mutations",
+        "cms.mutation.rejected",
+        &[
+            ("resource", SinkFieldValue::Str(kind)),
+            ("action", SinkFieldValue::Str(action)),
+            ("issues", SinkFieldValue::I64(issue_count)),
+            ("status", SinkFieldValue::I64(code)),
+        ],
+    );
+}
+
+fn emit_mutation_failed_telemetry(env: &Arc<MandrillRuntimeEnv>, kind: &str, action: &str) {
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_cms::mutations",
+        "cms.mutation.failed",
+        &[
+            ("resource", SinkFieldValue::Str(kind)),
+            ("action", SinkFieldValue::Str(action)),
+            ("status", SinkFieldValue::I64(500_i64)),
+        ],
+    );
+}
+
+fn build_command_default_redirect(kind: &str, obj: &JsonValue) -> String {
+    j_str(obj, "redirect_route").map_or_else(
+        || {
+            let mut s = String::with_capacity(11 + kind.len());
+            let _ = memory_write! { into: s, format: format_args!("/admin/cms/{kind}"), };
+            s
+        },
+        ToOwned::to_owned,
+    )
+}
+
 /// Execute a CMS command strictly via W7 `effect_cms::mutations::execute_resource_mutation`,
 /// enforcing validation-before-mutation and pre-cancellation (0 command runs on error/cancel).
 pub fn cms_execute_command_checked(
@@ -481,14 +562,7 @@ pub fn cms_execute_command_checked(
     let obj =
         j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
     let record_id = j_str_or_ref(obj, "record_id", j_str_or_ref(obj, "id", ""));
-    let redirect = j_str(obj, "redirect_route").map_or_else(
-        || {
-            let mut s = String::with_capacity(11 + kind.len());
-            let _ = memory_write! { into: s, format: format_args!("/admin/cms/{kind}"), };
-            s
-        },
-        ToOwned::to_owned,
-    );
+    let redirect = build_command_default_redirect(kind, obj);
     let values_obj = obj.get("values").and_then(j_as_obj).or(Some(obj));
     let cancelled = j_bool(obj, "cancelled").unwrap_or(false);
     let req = build_form_post_request(kind, record_id, values_obj, cancelled)?;
@@ -543,9 +617,17 @@ pub fn cms_execute_command_checked(
             } else {
                 ("rejected", 422)
             };
+            emit_mutation_rejected_telemetry(
+                &rt.env,
+                kind,
+                action,
+                rej.validation().issues.len(),
+                code,
+            );
             serialize_command_outcome(label, code, calls, kind, action, "", rej.validation())
         }
         Exit::Fail(MutationFailure::Failed(failed)) => {
+            emit_mutation_failed_telemetry(&rt.env, kind, action);
             serialize_command_outcome("failed", 500, calls, kind, action, "", failed.validation())
         }
         Exit::Interrupted => {
@@ -1322,6 +1404,59 @@ fn build_form_validation_result(
     (issues, csrf_failed, val_result)
 }
 
+fn emit_form_validation_telemetry(
+    env: &Arc<MandrillRuntimeEnv>,
+    kind: &str,
+    action: &str,
+    issues: &[ValidationIssue],
+    csrf_failed: bool,
+) {
+    if csrf_failed {
+        env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::forms",
+            "cms.form.csrf_rejected",
+            &[
+                ("resource", SinkFieldValue::Str(kind)),
+                ("action", SinkFieldValue::Str(action)),
+            ],
+        );
+    } else if !issues.is_empty() {
+        let issue_count = i64::try_from(issues.len()).unwrap_or(i64::MAX);
+        let mut fields_buf = StackFmt::<256>::new();
+        for (idx, field) in issues
+            .iter()
+            .map(|i| i.path.as_str())
+            .filter(|f| !f.is_empty())
+            .take(8)
+            .enumerate()
+        {
+            if idx > 0 {
+                let _ = memory_write! { into: fields_buf, format: format_args!(","), };
+            }
+            let _ = memory_write! { into: fields_buf, format: format_args!("{field}"), };
+        }
+        env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_cms::validation",
+            "cms.validation.failed",
+            &[
+                ("resource", SinkFieldValue::Str(kind)),
+                ("action", SinkFieldValue::Str(action)),
+                ("issues", SinkFieldValue::I64(issue_count)),
+                ("fields", SinkFieldValue::Str(fields_buf.as_str())),
+                ("status", SinkFieldValue::I64(422_i64)),
+            ],
+        );
+        OtelTelemetryFrames::record_counter(
+            env,
+            "cms_validation_failures_total",
+            1,
+            &[("resource", kind), ("action", action)],
+        );
+    }
+}
+
 /// Evaluate a CMS form submission through `effect_cms::forms::Service::rehydrate`
 /// (with multi-issue field validation, optional CSRF verification, and optional HTML render).
 pub fn cms_form_evaluate(
@@ -1341,6 +1476,7 @@ pub fn cms_form_evaluate(
     let decision = decide_mode(&ResourceViewMode::new(mode_str));
     let (issues, csrf_failed, val_result) =
         build_form_validation_result(&rec, obj, values_obj, &decision.action);
+    emit_form_validation_telemetry(&rt.env, kind, decision.action.as_str(), &issues, csrf_failed);
 
     let cfg = rt.cms.platform_config();
     let services = build_definition_services(

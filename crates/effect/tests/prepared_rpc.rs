@@ -86,21 +86,17 @@ impl PreparedRpcHandler<bool, bool, bool> for Handler {
             "pending" => pending().await,
             "ok" => Ok(!value),
             "domain" => Err(value),
-            call => panic!("unexpected call {call}"),
+            call => std::panic::resume_unwind(Box::new(format!("unexpected call {call}"))),
         }
     }
 }
 
-#[test]
-/// Verify RPC reserves storage before codec execution and recovers capacity after cancellation.
-fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() -> Result<(), String>
-{
-    let plan = checked(memory! {
-        total: 256 KiB, mode: prepared, metadata: work, alignment: 16, partition work: 256 KiB,
-    })?;
-    let prepared = checked(plan.prepare())?;
+/// Prepare JSON writer, parser, and validation pools for the RPC fixture.
+fn prepare_rpc_wire(
+    prepared: &effect::memory::PreparedMemory<'static>,
+) -> Result<(Arc<PreparedJsonWriterPool>, impl Fn() -> PreparedRpcWire + use<>), String> {
     let writers = Arc::new(checked(PreparedJsonWriterPool::prepare(
-        &prepared,
+        prepared,
         WORK,
         PreparedJsonWriterCapacity {
             // Each endpoint preadmits two buffered writers and four
@@ -116,7 +112,7 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         checked(prepared.frames(WORK, 8, checked(Layout::from_size_align(4096, 16))?))?,
     ))?);
     let parser = Arc::new(checked(PreparedJsonParserPool::prepare(
-        &prepared,
+        prepared,
         WORK,
         PreparedJsonParserCapacity {
             documents: 8,
@@ -127,7 +123,7 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         Arc::clone(&writers),
     ))?);
     let validation = Arc::new(checked(PreparedJsonValidationPool::prepare(
-        &prepared,
+        prepared,
         WORK,
         PreparedJsonValidationCapacity {
             checks: 2,
@@ -135,13 +131,26 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         },
         Arc::clone(&writers),
     ))?);
-    let wire = || {
+    let writers_for_wire = Arc::clone(&writers);
+    let wire = move || {
         PreparedRpcWire::new(
-            Arc::clone(&writers),
+            Arc::clone(&writers_for_wire),
             Arc::clone(&parser),
             Arc::clone(&validation),
         )
     };
+    Ok((writers, wire))
+}
+
+#[test]
+/// Verify RPC reserves storage before codec execution and recovers capacity after cancellation.
+fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() -> Result<(), String>
+{
+    let plan = checked(memory! {
+        total: 256 KiB, mode: prepared, metadata: work, alignment: 16, partition work: 256 KiB,
+    })?;
+    let prepared = checked(plan.prepare())?;
+    let (_writers, wire) = prepare_rpc_wire(&prepared)?;
     let limits = ParseLimits {
         bytes: LIMIT,
         depth: DEPTH,
@@ -149,11 +158,11 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         collection: ONE.saturating_add(15),
         issues: ONE,
     };
-    let writes = Arc::new(AtomicUsize::new(0));
+    let encode_count = Arc::new(AtomicUsize::new(0));
     let operation = Arc::new(checked(rpc_operation! {
         id: checked(OperationId::new("prepare-test"))?,
         version: RpcVersion::new(NonZeroU32::MIN), limits: limits,
-        prepared_codec: Codec(Arc::clone(&writes)),
+        prepared_codec: Codec(Arc::clone(&encode_count)),
     })?);
     let policy = RpcEnvelopePolicy {
         frame: FramePolicy {
@@ -186,15 +195,15 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         {
             return Err(format!(
                 "first call finished after {} request codec invocation(s): {outcome:?}",
-                writes.load(Ordering::Relaxed)
+                encode_count.load(Ordering::Relaxed)
             ));
         }
-        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(encode_count.load(Ordering::Relaxed), 1);
         assert!(matches!(
             block_on(client.call(&channel, &true, &success_call, &metadata)),
             Err(PreparedRpcClientError::Memory(MemoryError::NoSlot))
         ));
-        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(encode_count.load(Ordering::Relaxed), 1);
     }
     assert!(!checked(block_on(client.call(
         &channel,
@@ -206,6 +215,6 @@ fn prepared_rpc_reserves_before_codec_and_recovers_after_cancelled_exchange() ->
         block_on(client.call(&channel, &true, &error_call, &metadata)),
         Err(PreparedRpcClientError::Call(RpcClientError::Domain(true)))
     ));
-    assert_eq!(writes.load(Ordering::Relaxed), 3);
+    assert_eq!(encode_count.load(Ordering::Relaxed), 3);
     Ok(())
 }

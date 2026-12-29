@@ -19,17 +19,17 @@ pub fn suspended<F: Future + ?Sized>(mut future: Pin<&mut F>) {
             let _ = self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&wakes));
+    let wake_count = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wake_count));
     let mut context = Context::from_waker(&waker);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let before = wakes.0.load(Ordering::SeqCst);
+        let before = wake_count.0.load(Ordering::SeqCst);
         assert!(
             future.as_mut().poll(&mut context).is_pending(),
             "expected a blocked native wait"
         );
-        if wakes.0.load(Ordering::SeqCst) == before {
+        if wake_count.0.load(Ordering::SeqCst) == before {
             return;
         }
         assert!(

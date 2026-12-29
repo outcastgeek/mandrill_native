@@ -236,7 +236,7 @@ fn allocator_provenance_survives_raw_parts_and_sealed_resize_refusal() -> Result
                 actual_allocator,
             )
         });
-        panic!("sealed allocation unexpectedly shrank");
+        std::panic::resume_unwind(Box::new("sealed allocation unexpectedly shrank"));
     }
     // SAFETY: the pointer, initialized length, capacity and allocator came
     // from the same consumed Vec, and a refused shrink leaves them intact.
@@ -354,16 +354,16 @@ impl Future for PinnedProbe {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<()> {
         let this = self.as_ref().get_ref();
         let address = std::ptr::from_ref(this).addr();
-        match this.address.replace(Some(address)) {
-            None => {
+        this.address.replace(Some(address)).map_or_else(
+            || {
                 ctx.waker().wake_by_ref();
                 Poll::Pending
-            }
-            Some(previous) => {
+            },
+            |previous| {
                 assert_eq!(previous, address);
                 Poll::Ready(())
-            }
-        }
+            },
+        )
     }
 }
 
@@ -423,14 +423,14 @@ fn guards_cover_error_unwind_and_never_polled_ownership() {
     let panic = catch_unwind(AssertUnwindSafe(|| {
         let _guard =
             effect_drop_guard! { value: 3, cleanup: |units| cleanup.set(cleanup.get() + units) };
-        panic!("guard unwind");
+        std::panic::resume_unwind(Box::new("guard unwind"));
     }));
     assert!(panic.is_err());
     let external =
         effect_drop_guard! { value: 5, cleanup: |units| cleanup.set(cleanup.get() + units) };
     let future = async move {
         let _guard = external;
-        pending::<()>().await
+        pending::<()>().await;
     };
     drop(future);
     let counter = &cleanup;
@@ -457,8 +457,9 @@ fn infallible_shrink_child() -> Result<(), MemoryError> {
     let mut data = memory.allocator(REGION)?.vector::<u64>(4)?;
     data.extend([17, 29]);
     let _sealed = memory.seal();
-    eprintln!("{SHRINK_MARKER}");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{SHRINK_MARKER}\n").as_bytes());
     data.shrink_to_fit();
+    assert_eq!(data.len(), 2);
     Ok(())
 }
 

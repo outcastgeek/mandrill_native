@@ -15,6 +15,40 @@
   (:export #:run-hello-smoke))
 (in-package #:mer-hello-smoke)
 
+(defun %recent-spans (app)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:String)
+                 (effect-otel:otel-recent-spans)))))
+
+(defun %filter-allows-debug-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogDebug)))))
+
+(defun %filter-allows-info-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogInfo)))))
+
+(defun %configure-tracing! (app filter trace-ring-p)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Unit)
+                 (effect-otel:otel-configure-tracing
+                  (coalton:lisp (coalton:-> coalton:String) () filter)
+                  (coalton:lisp (coalton:-> coalton:Boolean) () trace-ring-p))))))
+
 (def-smoke-suite run-hello-smoke ()
   (assert-disabled-partitions
    mer-hello:*hello-app* :sql :identity :cms :web :rayon)
@@ -43,7 +77,24 @@
       (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
               "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
       (assert (and (listp fibers) (plusp (length fibers))) ()
-              "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))
+              "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers))
+    (assert (not (%filter-allows-debug-p app "effect::fiber")) ()
+            "Quiet default must deny effect::fiber DEBUG")
+    (assert (%filter-allows-info-p app "mer_hello") ()
+            "Quiet default must allow mer_hello INFO")
+    (let ((spans (%recent-spans app)))
+      (assert (and (stringp spans) (search "mer_hello::hello" spans)) ()
+              "Expected mer_hello::hello span in otel-recent-spans, got: ~S" spans))
+    (%configure-tracing!
+     app "warn,effect::fiber=debug,mandrill_runtime::event_ring=debug,effect_ring::access=info,mer_hello=info" t)
+    (assert (%filter-allows-debug-p app "effect::fiber") ()
+            "Opt-in verbose filter must allow effect::fiber DEBUG")
+    (assert (%filter-allows-info-p app "effect_ring::access") ()
+            "Opt-in verbose filter must allow effect_ring::access INFO")
+    (expect-http (test-get! app '(:hello :name "ada")) :status 200 :body "Hello, ada!")
+    (let ((vlogs (test-recent-logs app)))
+      (assert (search "ring.access" vlogs) ()
+              "Expected structured ring.access log under opt-in filter, got: ~S" vlogs)))
   (format t "[PASS] examples_cl/mer_hello smoke verification succeeded (HTTP 200 + OTel + 0 leaks)~%")
   (finish-output)
   t)

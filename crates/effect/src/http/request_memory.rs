@@ -281,6 +281,58 @@ mod tests {
     #[test]
     fn request_payload_quotas_stage_atomically_and_follow_last_owner()
     -> Result<(), Box<dyn std::error::Error>> {
+        let (requests, headers, memory) = prepare_request_fixtures()?;
+        let _sealed = memory.seal();
+        let (_, positive) = counted_test_allocations(|| std::hint::black_box(Box::new(7usize)));
+        assert!(positive > 0, "allocation counter positive control");
+        let (result, allocations) =
+            counted_test_allocations(|| exercise_request_quotas(&requests, &headers));
+        let alias = result?;
+        assert_eq!(
+            allocations, 0,
+            "cold request copy/clone/partial refusal allocated globally"
+        );
+        // A real cross-thread final drop returns the same three regional slots.
+        let retirement_allocations =
+            std::thread::spawn(move || counted_test_allocations(|| drop(alias)).1)
+                .join()
+                .map_err(|_| "cross-thread request drop panicked")?;
+        assert_eq!(
+            retirement_allocations, 0,
+            "cross-thread final retirement allocated globally"
+        );
+        let (result, allocations) = counted_test_allocations(|| {
+            let request = requests.request(
+                "",
+                requests.extension_method("")?,
+                headers.try_clone()?,
+                Some(&[]),
+            )?;
+            assert!(request.url.is_empty());
+            assert!(
+                request
+                    .options
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.is_empty())
+            );
+            drop(request);
+            Ok::<_, MemoryError>(())
+        });
+        result?;
+        assert_eq!(allocations, 0);
+        assert_eq!(headers.get("key"), Some("old"));
+        Ok(())
+    }
+
+    fn prepare_request_fixtures() -> Result<
+        (
+            HttpRequestMemory,
+            super::super::HttpHeaders,
+            crate::memory::PreparedMemory<'static>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         let region = RegionId(0);
         let bytes = Bytes::new(1024 * 1024);
         let memory = MemoryPlan::new(
@@ -319,104 +371,78 @@ mod tests {
         let mut fields = headers.builder()?;
         fields.insert("key", "old")?;
         let headers = fields.finish()?;
-        let _sealed = memory.seal();
-        let (_, positive) = counted_test_allocations(|| std::hint::black_box(Box::new(7usize)));
-        assert!(positive > 0, "allocation counter positive control");
-        let (result, allocations) = counted_test_allocations(|| {
-            let method = requests.extension_method("é")?;
-            let body = requests.body(&[0, 255, 1])?;
-            // Independent method/body owners do not occupy URL capacity.
-            let url = requests.url("é/route")?;
-            assert_eq!(&*url, "é/route");
-            assert!(matches!(
-                requests.extension_method(""),
-                Err(MemoryError::NoSlot)
-            ));
-            assert!(matches!(requests.body(&[]), Err(MemoryError::NoSlot)));
-            drop(url);
-            let assembled = requests.url_parts(&["é", "/route"])?;
-            assert_eq!(&*assembled, "é/route");
-            drop(assembled);
-            assert!(matches!(requests.url_parts(&["12345", "6789"]),
-                Err(MemoryError::ValueTooLarge { requested, capacity })
-                    if requested == Bytes::new(9) && capacity == Bytes::new(8)));
-            let empty = requests.url_parts(&[])?;
-            assert!(empty.is_empty());
-            drop(empty);
-            // Body refusal retires the staged URL and the cloned header view.
-            assert!(matches!(
-                requests.request("staged", HttpMethod::Get, headers.try_clone()?, Some(&[])),
-                Err(MemoryError::NoSlot)
-            ));
-            assert_eq!(headers.get("key"), Some("old"));
-            let url = requests.url("")?;
-            assert!(url.is_empty());
-            drop(url);
-            drop(method);
-            drop(body);
-            assert!(matches!(
-                requests.url("123456789"),
-                Err(MemoryError::ValueTooLarge { .. })
-            ));
-            assert!(matches!(
-                requests.extension_method("12345"),
-                Err(MemoryError::ValueTooLarge { .. })
-            ));
-            assert!(matches!(
-                requests.body(&[1, 2, 3, 4]),
-                Err(MemoryError::ValueTooLarge { .. })
-            ));
-            let request = requests.request(
-                "url",
-                requests.extension_method("X")?,
-                headers.try_clone()?,
-                Some(&[]),
-            )?;
-            let alias = request.try_clone()?;
-            drop(request);
-            assert!(matches!(requests.url("url"), Err(MemoryError::NoSlot)));
-            assert!(matches!(
-                requests.extension_method("X"),
-                Err(MemoryError::NoSlot)
-            ));
-            assert!(matches!(requests.body(&[]), Err(MemoryError::NoSlot)));
-            Ok::<_, MemoryError>(alias)
-        });
-        let alias = result?;
-        assert_eq!(
-            allocations, 0,
-            "cold request copy/clone/partial refusal allocated globally"
-        );
-        // A real cross-thread final drop returns the same three regional slots.
-        let retirement_allocations =
-            std::thread::spawn(move || counted_test_allocations(|| drop(alias)).1)
-                .join()
-                .map_err(|_| "cross-thread request drop panicked")?;
-        assert_eq!(
-            retirement_allocations, 0,
-            "cross-thread final retirement allocated globally"
-        );
-        let (result, allocations) = counted_test_allocations(|| {
-            let request = requests.request(
-                "",
-                requests.extension_method("")?,
-                headers.try_clone()?,
-                Some(&[]),
-            )?;
-            assert!(request.url.is_empty());
-            assert!(
-                request
-                    .options
-                    .body
-                    .as_ref()
-                    .is_some_and(|body| body.is_empty())
-            );
-            drop(request);
-            Ok::<_, MemoryError>(())
-        });
-        result?;
-        assert_eq!(allocations, 0);
+        Ok((requests, headers, memory))
+    }
+
+    fn assert_quota_refusals(
+        requests: &HttpRequestMemory,
+        headers: &super::super::HttpHeaders,
+    ) -> Result<(), MemoryError> {
+        let method = requests.extension_method("é")?;
+        let body = requests.body(&[0, 255, 1])?;
+        // Independent method/body owners do not occupy URL capacity.
+        let url = requests.url("é/route")?;
+        assert_eq!(&*url, "é/route");
+        assert!(matches!(
+            requests.extension_method(""),
+            Err(MemoryError::NoSlot)
+        ));
+        assert!(matches!(requests.body(&[]), Err(MemoryError::NoSlot)));
+        drop(url);
+        let assembled = requests.url_parts(&["é", "/route"])?;
+        assert_eq!(&*assembled, "é/route");
+        drop(assembled);
+        assert!(matches!(requests.url_parts(&["12345", "6789"]),
+            Err(MemoryError::ValueTooLarge { requested, capacity })
+                if requested == Bytes::new(9) && capacity == Bytes::new(8)));
+        let empty = requests.url_parts(&[])?;
+        assert!(empty.is_empty());
+        drop(empty);
+        // Body refusal retires the staged URL and the cloned header view.
+        assert!(matches!(
+            requests.request("staged", HttpMethod::Get, headers.try_clone()?, Some(&[])),
+            Err(MemoryError::NoSlot)
+        ));
         assert_eq!(headers.get("key"), Some("old"));
+        let url = requests.url("")?;
+        assert!(url.is_empty());
+        drop(url);
+        drop(method);
+        drop(body);
         Ok(())
+    }
+
+    fn exercise_request_quotas(
+        requests: &HttpRequestMemory,
+        headers: &super::super::HttpHeaders,
+    ) -> Result<HttpRequest, MemoryError> {
+        assert_quota_refusals(requests, headers)?;
+        assert!(matches!(
+            requests.url("123456789"),
+            Err(MemoryError::ValueTooLarge { .. })
+        ));
+        assert!(matches!(
+            requests.extension_method("12345"),
+            Err(MemoryError::ValueTooLarge { .. })
+        ));
+        assert!(matches!(
+            requests.body(&[1, 2, 3, 4]),
+            Err(MemoryError::ValueTooLarge { .. })
+        ));
+        let request = requests.request(
+            "url",
+            requests.extension_method("X")?,
+            headers.try_clone()?,
+            Some(&[]),
+        )?;
+        let alias = request.try_clone()?;
+        drop(request);
+        assert!(matches!(requests.url("url"), Err(MemoryError::NoSlot)));
+        assert!(matches!(
+            requests.extension_method("X"),
+            Err(MemoryError::NoSlot)
+        ));
+        assert!(matches!(requests.body(&[]), Err(MemoryError::NoSlot)));
+        Ok(alias)
     }
 }

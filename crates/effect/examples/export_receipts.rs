@@ -23,9 +23,9 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
 fn export(
     inputs: Arc<[Arc<PathBuf>]>,
     output: PathBuf,
-    control: Arc<program_memory::ScopedExecution<Cafe, ExportError>>,
+    control: &Arc<program_memory::ScopedExecution<Cafe, ExportError>>,
 ) -> Effect<usize, ExportError, Cafe> {
-    let run_control = Arc::clone(&control);
+    let run_control = Arc::clone(control);
     effect! {
         storage: &control.storage;
         let control = Arc::clone(&run_control);
@@ -167,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "receipt-export",
         ExportError::Memory,
     )?);
-    let program = export(inputs, output.clone(), Arc::clone(&control));
+    let program = export(inputs, output.clone(), &control);
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );
@@ -176,7 +176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.message().to_owned())?;
     match result {
         Exit::Success(customers) => {
-            use std::io::Write;
             writeln!(
                 std::io::stdout().lock(),
                 "Exported {customers} customer totals to {}.",

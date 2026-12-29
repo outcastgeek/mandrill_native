@@ -28,8 +28,9 @@ mod prepared;
 /// Allocation and poll-scope restoration tests for tracing storage adapters.
 mod storage_tests;
 pub use filter::{
-    FilterLogSink, SharedDispatch, TargetFilter, TargetFilterError, clear_worker_dispatch,
-    install_worker_dispatch,
+    FilterLogSink, PreparedFilterLogSinkCapacity, PreparedFilterLogSinkDemand, SharedDispatch,
+    SinkEventRecord, SinkFieldValue, SinkSpanRecord, SinkTraceContext, TargetFilter,
+    TargetFilterError, clear_worker_dispatch, install_worker_dispatch,
 };
 
 /// Native `tracing` dispatch types accepted by [`TracingBackend`] and [`SharedDispatch`].
@@ -796,7 +797,20 @@ impl TracingBackend {
         admit: impl Fn() -> Result<Option<SpanAdmission>, Defect>,
         decorate: impl Fn(&tracing::Span, &SpanStart) -> Result<(), Defect>,
     ) -> Result<Option<SpanId>, Defect> {
-        self.start(info, &admit, &decorate)
+        match self.spans.value() {
+            Spans::Ordinary(_) => self.start(info, &admit, &decorate),
+            Spans::Prepared(_) => self.start_prepared(
+                info,
+                |_, _| Ok(()),
+                |_, ()| {
+                    Ok(StartData {
+                        value: (),
+                        retirement: admit()?,
+                    })
+                },
+                |span, _, ()| decorate(span, info),
+            ),
+        }
     }
 
     /// Finish and retire a tracked native span while invoking a native finish decorator under
@@ -939,12 +953,17 @@ impl TracingBackend {
             .as_ref()
             .and_then(SpanLoan::native)
             .and_then(tracing::Span::id);
+        let anns: &Annotations = &event.context.annotations;
+        let projected = ProjectedLogMeta::from_ordinary(anns);
+        let extra = OrdinaryAnnotationsDisplay(anns);
+        let extra_val = extra.has_entries().then(|| tracing::field::display(&extra));
         emit_log_in_dispatch(
             &self.dispatch,
             event.level,
             parent_id,
+            &projected,
             &event.message,
-            &event.context.annotations,
+            extra_val.as_ref(),
         );
         Ok(())
     }
@@ -965,12 +984,16 @@ impl TracingBackend {
             .as_ref()
             .and_then(SpanLoan::native)
             .and_then(tracing::Span::id);
+        let projected = ProjectedLogMeta::from_prepared(event.context);
+        let extra = PreparedAnnotationsDisplay(event.context);
+        let extra_val = extra.has_entries().then(|| tracing::field::display(&extra));
         emit_log_in_dispatch(
             &self.dispatch,
             event.level,
             parent_id,
+            &projected,
             event.message,
-            event.context,
+            extra_val.as_ref(),
         );
         Ok(())
     }
@@ -1288,27 +1311,213 @@ where
     move |info| finish.finish(info, &finish_native)
 }
 
-/// Emit one structured tracing event under `dispatch` with explicit parent linkage.
-fn emit_log_in_dispatch(
+/// Projected `effect.*` envelope metadata extracted from redacted log annotations.
+struct ProjectedLogMeta<'a> {
+    target: &'a str,
+    trace_id: Option<&'a str>,
+    span_id: Option<&'a str>,
+    parent_span_id: Option<&'a str>,
+    kind: Option<&'a str>,
+    event: Option<&'a str>,
+}
+
+impl<'a> ProjectedLogMeta<'a> {
+    fn from_ordinary(anns: &'a Annotations) -> Self {
+        let get = |k: &str| {
+            anns.get(k)
+                .map(Arc::as_ref)
+                .filter(|v: &&str| !v.is_empty())
+        };
+        Self {
+            target: get("effect.target").unwrap_or(module_path!()),
+            trace_id: get("effect.trace_id"),
+            span_id: get("effect.span_id"),
+            parent_span_id: get("effect.parent_span_id"),
+            kind: get("effect.kind"),
+            event: get("effect.event"),
+        }
+    }
+
+    fn from_prepared(ctx: &'a PreparedTraceContext) -> Self {
+        let get = |k: &str| ctx.get(k).filter(|v| !v.is_empty());
+        Self {
+            target: get("effect.target").unwrap_or(module_path!()),
+            trace_id: get("effect.trace_id"),
+            span_id: get("effect.span_id"),
+            parent_span_id: get("effect.parent_span_id"),
+            kind: get("effect.kind"),
+            event: get("effect.event"),
+        }
+    }
+}
+
+/// Return whether `key` is promoted into a dedicated `effect.*` tracing event field.
+fn is_projected_log_key(key: &str) -> bool {
+    matches!(
+        key,
+        "effect.target"
+            | "effect.trace_id"
+            | "effect.span_id"
+            | "effect.parent_span_id"
+            | "effect.kind"
+            | "effect.event"
+    )
+}
+
+/// Format redacted `(key, value)` annotation pairs as zero-allocation structured `k=v` text.
+fn fmt_structured_annotation_pairs<'a>(
+    f: &mut std::fmt::Formatter<'_>,
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> std::fmt::Result {
+    let mut first = true;
+    for (key, value) in pairs {
+        if key.is_empty() || is_projected_log_key(key) {
+            continue;
+        }
+        if first {
+            first = false;
+        } else {
+            f.write_str(" ")?;
+        }
+        for ch in key.chars() {
+            if ch.is_ascii_whitespace() || ch == '=' {
+                f.write_str("_")?;
+            } else {
+                std::fmt::Write::write_char(f, ch)?;
+            }
+        }
+        f.write_str("=")?;
+        let needs_quotes = value.is_empty()
+            || value
+                .bytes()
+                .any(|b| b <= b' ' || b == b'=' || b == b'"' || b == b'\\');
+        if needs_quotes {
+            f.write_str("\"")?;
+            for ch in value.chars() {
+                match ch {
+                    '"' => f.write_str("\\\"")?,
+                    '\\' => f.write_str("\\\\")?,
+                    '\n' => f.write_str("\\n")?,
+                    '\r' => f.write_str("\\r")?,
+                    '\t' => f.write_str("\\t")?,
+                    other => std::fmt::Write::write_char(f, other)?,
+                }
+            }
+            f.write_str("\"")?;
+        } else {
+            f.write_str(value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation structured formatter over redacted ordinary [`Annotations`].
+struct OrdinaryAnnotationsDisplay<'a>(&'a Annotations);
+
+impl OrdinaryAnnotationsDisplay<'_> {
+    fn has_entries(&self) -> bool {
+        self.0
+            .keys()
+            .any(|k| !k.is_empty() && !is_projected_log_key(k.as_ref()))
+    }
+}
+
+impl std::fmt::Display for OrdinaryAnnotationsDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_structured_annotation_pairs(
+            f,
+            self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
+        )
+    }
+}
+
+/// Zero-allocation structured formatter over redacted [`PreparedTraceContext`] annotations.
+struct PreparedAnnotationsDisplay<'a>(&'a PreparedTraceContext);
+
+impl PreparedAnnotationsDisplay<'_> {
+    fn has_entries(&self) -> bool {
+        self.0
+            .annotations()
+            .any(|(k, _)| !k.is_empty() && !is_projected_log_key(k))
+    }
+}
+
+impl std::fmt::Display for PreparedAnnotationsDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_structured_annotation_pairs(f, self.0.annotations())
+    }
+}
+
+/// Emit one static-callsite `"effect::log"` tracing event at the given compile-time level.
+macro_rules! emit_effect_log_event {
+    ($level:expr, $parent:expr, $meta:expr, $message:expr, $annotations:expr) => {
+        event!(
+            target: "effect::log",
+            parent: $parent,
+            $level,
+            effect.target = $meta.target,
+            effect.trace_id = $meta.trace_id,
+            effect.span_id = $meta.span_id,
+            effect.parent_span_id = $meta.parent_span_id,
+            effect.kind = $meta.kind,
+            effect.event = $meta.event,
+            message = %$message,
+            effect.annotations = $annotations,
+        )
+    };
+}
+
+fn emit_log_debug<D: std::fmt::Display>(
+    parent_id: Option<tracing::span::Id>,
+    meta: &ProjectedLogMeta<'_>,
+    message: &str,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
+) {
+    emit_effect_log_event!(tracing::Level::DEBUG, parent_id, meta, message, annotations);
+}
+
+fn emit_log_info<D: std::fmt::Display>(
+    parent_id: Option<tracing::span::Id>,
+    meta: &ProjectedLogMeta<'_>,
+    message: &str,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
+) {
+    emit_effect_log_event!(tracing::Level::INFO, parent_id, meta, message, annotations);
+}
+
+fn emit_log_warn<D: std::fmt::Display>(
+    parent_id: Option<tracing::span::Id>,
+    meta: &ProjectedLogMeta<'_>,
+    message: &str,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
+) {
+    emit_effect_log_event!(tracing::Level::WARN, parent_id, meta, message, annotations);
+}
+
+fn emit_log_error<D: std::fmt::Display>(
+    parent_id: Option<tracing::span::Id>,
+    meta: &ProjectedLogMeta<'_>,
+    message: &str,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
+) {
+    emit_effect_log_event!(tracing::Level::ERROR, parent_id, meta, message, annotations);
+}
+
+/// Emit one structured tracing event under `dispatch` with explicit parent linkage and
+/// projected `effect.target` + structured redacted annotations.
+fn emit_log_in_dispatch<D: std::fmt::Display>(
     dispatch: &tracing::Dispatch,
     level: LogLevel,
     parent_id: Option<tracing::span::Id>,
+    meta: &ProjectedLogMeta<'_>,
     message: &str,
-    annotations: &dyn std::fmt::Debug,
+    annotations: Option<&tracing::field::DisplayValue<D>>,
 ) {
     tracing::dispatcher::with_default(dispatch, || match level {
-        LogLevel::Debug => {
-            event!(parent: parent_id, tracing::Level::DEBUG, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Info => {
-            event!(parent: parent_id, tracing::Level::INFO, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Warn => {
-            event!(parent: parent_id, tracing::Level::WARN, message = %message, annotations = ?annotations);
-        }
-        LogLevel::Error => {
-            event!(parent: parent_id, tracing::Level::ERROR, message = %message, annotations = ?annotations);
-        }
+        LogLevel::Debug => emit_log_debug(parent_id, meta, message, annotations),
+        LogLevel::Info => emit_log_info(parent_id, meta, message, annotations),
+        LogLevel::Warn => emit_log_warn(parent_id, meta, message, annotations),
+        LogLevel::Error => emit_log_error(parent_id, meta, message, annotations),
     });
 }
 
@@ -1330,11 +1539,20 @@ fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
         }
     }
 
-    const FIELDS: &[&str] = &["message", "annotations"];
+    const FIELDS: &[&str] = &[
+        "effect.target",
+        "effect.trace_id",
+        "effect.span_id",
+        "effect.parent_span_id",
+        "effect.kind",
+        "effect.event",
+        "message",
+        "effect.annotations",
+    ];
     static DEBUG_SITE: StaticLogCallsite = StaticLogCallsite(&DEBUG_META);
     static DEBUG_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "effect_log_debug",
-        module_path!(),
+        "effect::log",
         tracing::Level::DEBUG,
         None,
         None,
@@ -1345,7 +1563,7 @@ fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
     static INFO_SITE: StaticLogCallsite = StaticLogCallsite(&INFO_META);
     static INFO_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "effect_log_info",
-        module_path!(),
+        "effect::log",
         tracing::Level::INFO,
         None,
         None,
@@ -1356,7 +1574,7 @@ fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
     static WARN_SITE: StaticLogCallsite = StaticLogCallsite(&WARN_META);
     static WARN_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "effect_log_warn",
-        module_path!(),
+        "effect::log",
         tracing::Level::WARN,
         None,
         None,
@@ -1367,7 +1585,7 @@ fn log_event_metadata(level: LogLevel) -> &'static tracing::Metadata<'static> {
     static ERROR_SITE: StaticLogCallsite = StaticLogCallsite(&ERROR_META);
     static ERROR_META: tracing::Metadata<'static> = tracing::Metadata::new(
         "effect_log_error",
-        module_path!(),
+        "effect::log",
         tracing::Level::ERROR,
         None,
         None,

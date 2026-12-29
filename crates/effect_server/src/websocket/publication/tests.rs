@@ -102,9 +102,19 @@ async fn read_handshake(client: &mut tokio::io::DuplexStream) -> Result<(), Test
     Ok(())
 }
 
-#[tokio::test]
-async fn native_callback_terminal_owner_survives_rejected_or_unpolled_delivery()
--> Result<(), TestError> {
+fn run_async<T>(
+    future: impl std::future::Future<Output = Result<T, TestError>>,
+) -> Result<T, TestError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(future)
+}
+
+#[test]
+fn native_callback_terminal_owner_survives_rejected_or_unpolled_delivery() -> Result<(), TestError>
+{
+    run_async(async {
     for discard_receiver in [true, false] {
         let region = RegionId::named("native-upgrade-owner-test");
         let bytes = Bytes::new(256 * 1024);
@@ -191,6 +201,7 @@ async fn native_callback_terminal_owner_survives_rejected_or_unpolled_delivery()
         drop(upgrades.aborts.reserve()?);
     }
     Ok(())
+    })
 }
 
 struct Environment {
@@ -204,10 +215,11 @@ impl effect::HasCancellation for Environment {
 
 /// Register the production release before starting acquisition, then retain both
 /// its primary error and a failure injected after the actual native disposal.
-#[tokio::test]
+#[test]
 #[allow(clippy::too_many_lines)]
-async fn native_registered_release_preserves_primary_and_activation_cancellation()
--> Result<(), TestError> {
+fn native_registered_release_preserves_primary_and_activation_cancellation() -> Result<(), TestError>
+{
+    run_async(async {
     use futures_util::FutureExt;
     for (cancel_activation, fail_primary, fail_cleanup) in [
         (false, false, false),
@@ -390,10 +402,12 @@ async fn native_registered_release_preserves_primary_and_activation_cancellation
         assert_eq!(scopes.active(), 0);
     }
     Ok(())
+    })
 }
 
-#[tokio::test]
-async fn native_failed_callback_retains_cause_after_rejected_delivery() -> Result<(), TestError> {
+#[test]
+fn native_failed_callback_retains_cause_after_rejected_delivery() -> Result<(), TestError> {
+    run_async(async {
     let region = RegionId::named("native-upgrade-rejection-test");
     let bytes = Bytes::new(256 * 1024);
     let memory = MemoryPlan::new(
@@ -455,4 +469,5 @@ async fn native_failed_callback_retains_cause_after_rejected_delivery() -> Resul
     drop((delivery, acknowledgement));
     drop(upgrades.aborts.reserve()?);
     Ok(())
+    })
 }

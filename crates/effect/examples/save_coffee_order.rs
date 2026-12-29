@@ -1,7 +1,7 @@
 //! Maya corrects an online coffee order, saves her draft, and reloads it later.
 //!
 //! Run: `cargo +1.100.0 run -p effect --example save_coffee_order`.
-//! CoffeeOrder, Drink, Milk, Size, and OrderProblem are application models.
+//! `CoffeeOrder`, Drink, Milk, Size, and `OrderProblem` are application models.
 //! Effect's schemas validate their wire shape; the café validates business rules.
 //! The draft store is local memory and does not survive restarting this example.
 //! Input: quantity 0, corrected to 2 oat lattes with an extra-hot note.
@@ -67,7 +67,7 @@ fn save_mayas_order() -> Effect<(), DraftProblem, CoffeeShop> {
             namespace: draft_namespace, request: String, key: String::as_str,
             success: draft_codec, error: feedback_codec, version: RecordPolicy::new(draft_version, limits())
         };
-        let saved_order = order.clone();
+        let saved_order = order;
         let write_draft = write(drafts.clone(), || "maya-morning-draft".to_owned(), move || StoredOutcome::Success(saved_order.clone()), None);
         effect_map_error! { program: write_draft, map: DraftProblem::Storage, }?;
         let saved = effect_map_error! { program: read(drafts, || "maya-morning-draft".to_owned(), effect::UtcMillis::new(0)), map: DraftProblem::Storage, }?;
@@ -78,7 +78,7 @@ fn save_mayas_order() -> Effect<(), DraftProblem, CoffeeShop> {
     }
 }
 /// Milk offered by this neighborhood café.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Milk {
     /// Cow's milk.
     Dairy,
@@ -86,7 +86,7 @@ pub enum Milk {
     Oat,
 }
 /// A customer's drink choice; variants intentionally have different payload shapes.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Drink {
     /// Espresso and water need no milk selection.
     Americano,
@@ -102,7 +102,7 @@ pub enum Drink {
     ),
 }
 /// Cup sizes printed on the café menu.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Size {
     /// The default 12-ounce cup.
     Regular,
@@ -110,7 +110,7 @@ pub enum Size {
     Large,
 }
 /// Owned draft; no Clone requirement is imposed on the customer's order.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CoffeeOrder {
     /// Name called when the drink is ready.
     customer: String,

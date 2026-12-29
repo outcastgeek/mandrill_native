@@ -39,10 +39,17 @@ impl HasWorkflowEngine for Environment {
     }
 }
 
-#[test]
-/// Checks that the handler persists a workflow result before acknowledging the queue claim.
-fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(), String> {
-    let limit = NonZeroUsize::MIN.saturating_add(127);
+type TestDurableQueue = effect::workflow::DurableQueue<i64, Domain>;
+
+type QueueWorkflowSetup = (
+    Arc<Environment>,
+    StableKey<Domain>,
+    DurableDeferred<i64>,
+    TestDurableQueue,
+);
+
+/// Registers the test workflow, starts one run, and builds the deferred signal and durable queue.
+fn setup_queue_workflow(limit: NonZeroUsize) -> Result<QueueWorkflowSetup, String> {
     let binary_limits = BinaryLimits {
         bytes: limit,
         depth: limit,
@@ -90,7 +97,6 @@ fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(),
         ),
         Exit::Success(_)
     ));
-
     let deferred = DurableDeferred {
         run,
         signal: WorkflowSignalId::from_stable(key("result")?),
@@ -109,6 +115,52 @@ fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(),
         maximum_attempts: NonZeroU32::MIN.saturating_add(1),
         acknowledged_retention: Duration::ZERO,
     },  }, };
+    Ok((environment, identity, deferred, queue))
+}
+
+/// Verifies a failing handler leaves the claim active and records no deferred signal value.
+fn assert_failed_handler_leaves_claim(
+    environment: &Arc<Environment>,
+    queue: &TestDurableQueue,
+    identity: &StableKey<Domain>,
+    deferred: &DurableDeferred<i64>,
+    claim: &effect::persistence::QueueClaim,
+) {
+    let failed_claim = effect::persistence::QueueClaim {
+        token: claim.token.clone(),
+        payload: Arc::clone(&claim.payload),
+        attempt: claim.attempt,
+        offered_at: claim.offered_at,
+        available_at: claim.available_at,
+        claimed_at: claim.claimed_at,
+        lease_until: claim.lease_until,
+    };
+    let failed = queue.handle_claim(
+        failed_claim,
+        deferred.clone(),
+        |_| { let __dsl_program: Effect < i64 , & 'static str , Environment > = effect_try_sync! { body: { let __dsl_error = || "handler failed"; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; __dsl_program },
+        UtcMillis::new(1),
+    );
+    assert!(matches!(
+        block_on(failed.run(Arc::clone(environment))),
+        Exit::Fail(effect::workflow::DurableQueueWorkerError::Handler(
+            "handler failed"
+        ))
+    ));
+    assert!(
+        matches!(block_on(queue.inspect(identity.clone()).run(Arc::clone(environment))), Exit::Success(Some(record)) if matches!(record.state, QueueRecordState::Claimed { .. }))
+    );
+    assert!(matches!(
+        block_on(deferred.inspect().run(Arc::clone(environment))),
+        Exit::Success(None)
+    ));
+}
+
+#[test]
+/// Checks that the handler persists a workflow result before acknowledging the queue claim.
+fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(), String> {
+    let limit = NonZeroUsize::MIN.saturating_add(127);
+    let (environment, identity, deferred, queue) = setup_queue_workflow(limit)?;
     let offered = queue.enqueue(
         identity.clone(),
         || 41,
@@ -133,34 +185,7 @@ fn queue_handler_records_deferred_result_then_acknowledges_claim() -> Result<(),
     };
     assert_eq!(claimed.len(), 1);
     let claim = claimed.into_iter().next().ok_or("missing queue claim")?;
-    let failed_claim = effect::persistence::QueueClaim {
-        token: claim.token.clone(),
-        payload: Arc::clone(&claim.payload),
-        attempt: claim.attempt,
-        offered_at: claim.offered_at,
-        available_at: claim.available_at,
-        claimed_at: claim.claimed_at,
-        lease_until: claim.lease_until,
-    };
-    let failed = queue.handle_claim(
-        failed_claim,
-        deferred.clone(),
-        |_| { let __dsl_program: Effect < i64 , & 'static str , Environment > = effect_try_sync! { body: { let __dsl_error = || "handler failed"; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; __dsl_program },
-        UtcMillis::new(1),
-    );
-    assert!(matches!(
-        block_on(failed.run(Arc::clone(&environment))),
-        Exit::Fail(effect::workflow::DurableQueueWorkerError::Handler(
-            "handler failed"
-        ))
-    ));
-    assert!(
-        matches!(block_on(queue.inspect(identity.clone()).run(Arc::clone(&environment))), Exit::Success(Some(record)) if matches!(record.state, QueueRecordState::Claimed { .. }))
-    );
-    assert!(matches!(
-        block_on(deferred.inspect().run(Arc::clone(&environment))),
-        Exit::Success(None)
-    ));
+    assert_failed_handler_leaves_claim(&environment, &queue, &identity, &deferred, &claim);
 
     let valid_token = claim.token.clone();
     let stale_token = effect::persistence::QueueClaimToken::new(

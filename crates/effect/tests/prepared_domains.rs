@@ -48,7 +48,7 @@ fn retained_stream_chunk_refuses_before_pull_and_fold_reuses_slots() -> Result<(
         on_capacity: std::convert::identity,
     };
     let Exit::Success(PreparedChunk::Values(retained)) = block_on(stream.pull()) else {
-        panic!("first chunk was not produced");
+        std::panic::resume_unwind(Box::new("first chunk was not produced"));
     };
     assert_eq!(retained.as_slice(), &[1, 2]);
     assert_eq!(read.load(Ordering::Relaxed), 2);
@@ -64,13 +64,13 @@ fn retained_stream_chunk_refuses_before_pull_and_fold_reuses_slots() -> Result<(
         on_capacity: std::convert::identity,
     };
     let Exit::Success(output) = block_on(fold) else {
-        panic!("fold failed")
+        std::panic::resume_unwind(Box::new("fold failed"));
     };
     assert_eq!(*output.value(), 22);
     assert_eq!(read.load(Ordering::Relaxed), 4);
     let skipped = sink! {
         fold_prepared; stream: &mut stream, memory: &accumulator,
-        initial: || panic!("exhausted output must not start fold"),
+        initial: || std::panic::resume_unwind(Box::new("exhausted output must not start fold")),
         step: |_, _| Ok(()), on_capacity: std::convert::identity,
     };
     assert!(matches!(block_on(skipped), Exit::Fail(MemoryError::NoSlot)));
@@ -99,7 +99,7 @@ fn prepared_store_replacement_refusal_preserves_revision_and_reader()
     let _sealed = prepared.seal();
     let first = store.put(b"order", b"open", None)?;
     let PreparedStoreRead::Found(retained) = store.get(b"order", UtcMillis::new(0))? else {
-        panic!("stored value missing");
+        std::panic::resume_unwind(Box::new("stored value missing"));
     };
     assert_eq!(retained.revision, first);
     let second = store.put(b"order", b"paid", None)?;
@@ -113,7 +113,7 @@ fn prepared_store_replacement_refusal_preserves_revision_and_reader()
         Err(PreparedStoreError::Memory(MemoryError::NoSlot))
     );
     let PreparedStoreRead::Found(active) = store.get(b"order", UtcMillis::new(0))? else {
-        panic!("refusal removed live value");
+        std::panic::resume_unwind(Box::new("refusal removed live value"));
     };
     assert_eq!(active.revision, second);
     assert_eq!(active.value.bytes(), b"paid");
@@ -152,7 +152,7 @@ fn prepared_clock_unlinks_waiters_and_awaits_last_tick() -> Result<(), PreparedC
     let mut advance = clock.advance(second * 2)?;
     assert!(Pin::new(&mut advance).poll(&mut context).is_pending());
     let Poll::Ready(Ok(tick)) = Pin::new(&mut wait).poll(&mut context) else {
-        panic!("due timer did not settle");
+        std::panic::resume_unwind(Box::new("due timer did not settle"));
     };
     assert_eq!(clock.now(), second);
     assert!(Pin::new(&mut advance).poll(&mut context).is_pending());
@@ -247,6 +247,13 @@ fn prepared_cron_page_matches_civil_resolution_and_refuses_reuse()
     Ok(())
 }
 
+struct InvalidFormatter;
+impl std::fmt::Display for InvalidFormatter {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::panic::resume_unwind(Box::new("full ring must reject before formatting"))
+    }
+}
+
 #[test]
 /// Verify retained diagnostic pages preserve messages and capacity refusal precedes formatting.
 fn prepared_diagnostic_pages_hold_messages_and_reject_before_formatting()
@@ -265,12 +272,6 @@ fn prepared_diagnostic_pages_hold_messages_and_reject_before_formatting()
     )?;
     let _sealed = prepared.seal();
     assert!(diagnostics.try_record(DefectKind::Custom, "first")?);
-    struct InvalidFormatter;
-    impl std::fmt::Display for InvalidFormatter {
-        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            panic!("full ring must reject before formatting")
-        }
-    }
     assert!(
         !diagnostics.try_record_format(DefectKind::Custom, format_args!("{InvalidFormatter}"))?
     );
@@ -279,13 +280,13 @@ fn prepared_diagnostic_pages_hold_messages_and_reject_before_formatting()
     assert!(diagnostics.try_record(DefectKind::Custom, "second")?);
     assert!(matches!(diagnostics.try_drain(), Err(MemoryError::NoSlot)));
     let [first] = page.entries() else {
-        panic!("wrong first page");
+        std::panic::resume_unwind(Box::new("wrong first page"));
     };
     assert_eq!(first.message(), "first");
     drop(page);
     let second = diagnostics.try_drain()?;
     let [entry] = second.entries() else {
-        panic!("refused drain lost its event");
+        std::panic::resume_unwind(Box::new("refused drain lost its event"));
     };
     assert_eq!(entry.message(), "second");
     Ok(())

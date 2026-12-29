@@ -45,169 +45,6 @@ pub enum DurableChildError<EngineError, BodyError> {
     Memory(crate::memory::MemoryError),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
-    use crate::workflow::{
-        MemoryWorkflowEngine, WorkflowDefinitionId, WorkflowRegistration, WorkflowVersion,
-    };
-    use crate::{
-        Exit, KeyDomain, KeyNamespace, KeySegment, ParseLimits, StableKey, json_string, workflow,
-        workflow_definition,
-    };
-    use futures_executor::block_on;
-    use std::alloc::Layout;
-    use std::num::{NonZeroU32, NonZeroUsize};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Domain;
-    impl KeyDomain for Domain {
-        const TAG: &'static str = "durable-child";
-    }
-
-    struct Environment(Arc<MemoryWorkflowEngine>);
-    impl HasWorkflowEngine for Environment {
-        type Engine = MemoryWorkflowEngine;
-
-        fn workflow_engine(&self) -> Arc<Self::Engine> {
-            Arc::clone(&self.0)
-        }
-    }
-
-    #[test]
-    fn durable_child_refusal_preserves_parent_and_admitted_input_moves_once() {
-        let namespace = KeyNamespace::<Domain>::new("child").unwrap();
-        let run = |id| {
-            WorkflowRunId::from_stable(
-                StableKey::new(&namespace, [KeySegment::Unsigned(id)]).unwrap(),
-            )
-        };
-        let parent = run(1);
-        let child = run(2);
-        let id = WorkflowDefinitionId::new("child").unwrap();
-        let version = WorkflowVersion::new(NonZeroU32::MIN);
-        let compatibility = Arc::from(&b"v1"[..]);
-        let engine = Arc::new(MemoryWorkflowEngine::new());
-        assert!(matches!(
-            block_on(
-                engine
-                    .register(WorkflowRegistration {
-                        id: id.clone(),
-                        version,
-                        compatibility: Arc::clone(&compatibility),
-                    })
-                    .run(Arc::new(()))
-            ),
-            Exit::Success(())
-        ));
-        assert!(matches!(
-            block_on(
-                engine
-                    .start(
-                        WorkflowHandle {
-                            run: parent.clone(),
-                            definition: id.clone(),
-                            version,
-                        },
-                        Arc::from(&b"\"parent\""[..])
-                    )
-                    .run(Arc::new(()))
-            ),
-            Exit::Success(_)
-        ));
-
-        let region = RegionId::named("durable-child");
-        let bytes = Bytes::new(2 * 1024 * 1024);
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )
-        .unwrap()
-        .metadata(region)
-        .unwrap()
-        .alignment(64)
-        .unwrap()
-        .prepare()
-        .unwrap();
-        let layout = Layout::from_size_align(8192, 64).unwrap();
-        let recipes = memory.frames(region, 32, layout).unwrap();
-        // Admitted child execution also retains the nested workflow interpreter
-        // continuations; 64 work frames saturated before the child could finish.
-        let frames = RunFrames::new(
-            memory.frames(region, 128, layout).unwrap(),
-            memory.frames(region, 16, layout).unwrap(),
-        )
-        .unwrap()
-        .with_cancellation(&memory, region, 16, 16)
-        .unwrap();
-        let storage =
-            effect! { construction; pool: &recipes, on_capacity: DurableChildError::Memory, }
-                .unwrap();
-        let _sealed = memory.seal();
-        let maximum = NonZeroUsize::new(128).unwrap();
-        let definition = workflow_definition! {
-            id: id, version: version, input: json_string(), success: json_string(), error: json_string(),
-            compatibility: compatibility,
-            limits: ParseLimits { bytes: maximum, depth: maximum, nodes: maximum, collection: maximum, issues: maximum },
-        };
-        let env = Arc::new(Environment(Arc::clone(&engine)));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let make_child = || {
-            let calls = Arc::clone(&calls);
-            workflow! {
-                child; storage: &storage, parent: parent.clone(), run: child.clone(),
-                definition: definition.clone(), input: String::from("supplied"),
-                body: move |input: String| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    workflow! { result; value: Ok::<_, ()>(Ok(input)), }
-                },
-            }
-            .into_effect()
-        };
-        let retained: Vec<_> = (0..32).map(|_| recipes.reserve::<()>().unwrap()).collect();
-        assert!(matches!(
-            block_on(make_child().run_with_frames(Arc::clone(&env), frames.try_clone().unwrap())),
-            Exit::Fail(DurableChildError::Memory(
-                crate::memory::MemoryError::NoSlot
-            ))
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(
-            matches!(block_on(engine.inspect(parent.clone()).run(Arc::new(()))),
-            Exit::Success(Some(snapshot)) if snapshot.children.is_empty())
-        );
-        drop(retained);
-
-        let operation = make_child();
-        match block_on(
-            operation
-                .clone()
-                .run_with_frames(Arc::clone(&env), frames.try_clone().unwrap()),
-        ) {
-            Exit::Success(WorkflowRunResult::Completed(Ok(value))) => assert_eq!(value, "supplied"),
-            Exit::Fail(error) => panic!("child run failed: {error:?}"),
-            Exit::Die(defect) => panic!(
-                "child run defect: {defect:?}; recipes: {:?}; run pools: {:?}",
-                recipes.usage(),
-                frames.usage()
-            ),
-            _ => panic!("child run did not complete successfully"),
-        }
-        assert!(matches!(
-            block_on(operation.run_with_frames(env, frames)),
-            Exit::Fail(DurableChildError::InputConsumed)
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(block_on(engine.inspect(parent).run(Arc::new(()))),
-            Exit::Success(Some(snapshot)) if matches!(snapshot.children.as_slice(), [record] if record.handle.run == child)));
-    }
-}
-
 /// Persist the parent-child relation before attempting the child. A repeated
 /// evaluation must present the same child identity, definition and input.
 pub struct DurableChild;
@@ -349,5 +186,197 @@ impl DurableChild {
                 }
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Bytes, FramePool, Memory, MemoryPlan, Partition, RegionId, RunFrames};
+    use crate::workflow::{
+        MemoryWorkflowEngine, WorkflowDefinitionId, WorkflowRegistration, WorkflowVersion,
+    };
+    use crate::{
+        Exit, KeyDomain, KeyNamespace, KeySegment, ParseLimits, StableKey, json_string, workflow,
+        workflow_definition,
+    };
+    use futures_executor::block_on;
+    use std::alloc::Layout;
+    use std::num::{NonZeroU32, NonZeroUsize};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Domain;
+    impl KeyDomain for Domain {
+        const TAG: &'static str = "durable-child";
+    }
+
+    struct Environment(Arc<MemoryWorkflowEngine>);
+    impl HasWorkflowEngine for Environment {
+        type Engine = MemoryWorkflowEngine;
+
+        fn workflow_engine(&self) -> Arc<Self::Engine> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    struct ChildPools {
+        _sealed: Memory<'static>,
+        recipes: FramePool<'static>,
+        frames: RunFrames,
+    }
+
+    fn prepare_child_pools() -> Result<ChildPools, Box<dyn std::error::Error>> {
+        let region = RegionId::named("durable-child");
+        let bytes = Bytes::new(2 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = Layout::from_size_align(8192, 64)?;
+        let recipes = memory.frames(region, 32, layout)?;
+        let frames = RunFrames::new(
+            memory.frames(region, 128, layout)?,
+            memory.frames(region, 16, layout)?,
+        )?
+        .with_cancellation(&memory, region, 16, 16)?;
+        Ok(ChildPools {
+            _sealed: memory.seal(),
+            recipes,
+            frames,
+        })
+    }
+
+    fn register_and_start_parent(
+        engine: &Arc<MemoryWorkflowEngine>,
+        parent: &WorkflowRunId,
+        id: &WorkflowDefinitionId,
+        version: WorkflowVersion,
+        compatibility: &Arc<[u8]>,
+    ) {
+        assert!(matches!(
+            block_on(
+                engine
+                    .register(WorkflowRegistration {
+                        id: id.clone(),
+                        version,
+                        compatibility: Arc::clone(compatibility),
+                    })
+                    .run(Arc::new(()))
+            ),
+            Exit::Success(())
+        ));
+        assert!(matches!(
+            block_on(
+                engine
+                    .start(
+                        WorkflowHandle {
+                            run: parent.clone(),
+                            definition: id.clone(),
+                            version,
+                        },
+                        Arc::from(&b"\"parent\""[..])
+                    )
+                    .run(Arc::new(()))
+            ),
+            Exit::Success(_)
+        ));
+    }
+
+    #[test]
+    fn durable_child_refusal_preserves_parent_and_admitted_input_moves_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let namespace = KeyNamespace::<Domain>::new("child")
+            .map_err(|error| format!("child namespace: {error:?}"))?;
+        let run = |id| -> Result<WorkflowRunId, Box<dyn std::error::Error>> {
+            Ok(WorkflowRunId::from_stable(
+                StableKey::new(&namespace, [KeySegment::Unsigned(id)])
+                    .map_err(|error| format!("child run key: {error:?}"))?,
+            ))
+        };
+        let parent = run(1)?;
+        let child = run(2)?;
+        let id = WorkflowDefinitionId::new("child")
+            .map_err(|error| format!("child definition id: {error:?}"))?;
+        let version = WorkflowVersion::new(NonZeroU32::MIN);
+        let compatibility = Arc::from(&b"v1"[..]);
+        let engine = Arc::new(MemoryWorkflowEngine::new());
+        register_and_start_parent(&engine, &parent, &id, version, &compatibility);
+
+        let pools = prepare_child_pools()?;
+        let storage = effect! {
+            construction;
+            pool: &pools.recipes,
+            on_capacity: DurableChildError::Memory,
+        }?;
+        let maximum = NonZeroUsize::new(128).ok_or("nonzero limit")?;
+        let definition = workflow_definition! {
+            id: id, version: version, input: json_string(), success: json_string(), error: json_string(),
+            compatibility: compatibility,
+            limits: ParseLimits { bytes: maximum, depth: maximum, nodes: maximum, collection: maximum, issues: maximum },
+        };
+        let env = Arc::new(Environment(Arc::clone(&engine)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make_child = || {
+            let calls = Arc::clone(&calls);
+            workflow! {
+                child; storage: &storage, parent: parent.clone(), run: child.clone(),
+                definition: definition.clone(), input: String::from("supplied"),
+                body: move |input: String| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    workflow! { result; value: Ok::<_, ()>(Ok(input)), }
+                },
+            }
+            .into_effect()
+        };
+        let mut retained = Vec::with_capacity(32);
+        for _ in 0..32 {
+            retained.push(pools.recipes.reserve::<()>()?);
+        }
+        assert!(matches!(
+            block_on(
+                make_child().run_with_frames(Arc::clone(&env), pools.frames.try_clone()?)
+            ),
+            Exit::Fail(DurableChildError::Memory(
+                crate::memory::MemoryError::NoSlot
+            ))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(block_on(engine.inspect(parent.clone()).run(Arc::new(()))),
+            Exit::Success(Some(snapshot)) if snapshot.children.is_empty())
+        );
+        drop(retained);
+
+        let operation = make_child();
+        match block_on(operation.run_with_frames(Arc::clone(&env), pools.frames.try_clone()?)) {
+            Exit::Success(WorkflowRunResult::Completed(Ok(value))) => assert_eq!(value, "supplied"),
+            Exit::Fail(error) => return Err(format!("child run failed: {error:?}").into()),
+            Exit::Die(defect) => {
+                return Err(format!(
+                    "child run defect: {defect:?}; recipes: {:?}; run pools: {:?}",
+                    pools.recipes.usage(),
+                    pools.frames.usage()
+                )
+                .into());
+            }
+            Exit::Success(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
+                return Err("child run did not complete successfully".into());
+            }
+        }
+        assert!(matches!(
+            block_on(operation.run_with_frames(env, pools.frames)),
+            Exit::Fail(DurableChildError::InputConsumed)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(block_on(engine.inspect(parent).run(Arc::new(()))),
+            Exit::Success(Some(snapshot)) if matches!(snapshot.children.as_slice(), [record] if record.handle.run == child)));
+        Ok(())
     }
 }

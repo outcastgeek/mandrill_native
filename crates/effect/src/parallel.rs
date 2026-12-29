@@ -101,51 +101,35 @@ mod selection_tests {
 
     #[test]
     fn pending_race_selection_wakes_without_allocating_and_unregisters_on_drop() {
-        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
+        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
         let mut context = Context::from_waker(&waker);
         let ((), allocations) = counted_test_allocations(|| {
             let selection = Selection::new();
             {
                 let mut abandoned = pin!(selection.winner());
                 assert!(abandoned.as_mut().poll(&mut context).is_pending());
-                assert_eq!(Arc::strong_count(&wakes), 3);
+                assert_eq!(Arc::strong_count(&wake_count), 3);
             }
-            assert_eq!(Arc::strong_count(&wakes), 2);
+            assert_eq!(Arc::strong_count(&wake_count), 2);
 
             let mut selected = pin!(selection.winner());
             assert!(selected.as_mut().poll(&mut context).is_pending());
             selection.choose(Side::Right);
             selection.choose(Side::Left);
-            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
             assert!(matches!(
                 selected.as_mut().poll(&mut context),
                 Poll::Ready(Side::Right)
             ));
-            assert_eq!(Arc::strong_count(&wakes), 2);
+            assert_eq!(Arc::strong_count(&wake_count), 2);
         });
         assert_eq!(allocations, 0);
     }
 
     #[test]
-    fn concurrent_results_reuse_the_ordered_output_allocation_and_drop_partial_values() {
-        let mut results = Results::new(10).unwrap();
-        let original = results.values.as_ptr().cast::<u32>();
-        for index in (0..10).rev() {
-            results.insert(index, index as u32).unwrap();
-        }
-        assert_eq!(results.insert(0, 42), Err(42));
-        let values = results.into_values().unwrap();
-        assert_eq!(values.as_ptr(), original);
-        assert!(values.into_iter().eq(0..10));
-
-        let observed = Arc::new(());
-        let mut partial = Results::new(10).unwrap();
-        partial.insert(9, Arc::clone(&observed)).unwrap();
-        partial.insert(4, Arc::clone(&observed)).unwrap();
-        assert!(partial.into_values().is_none());
-        assert_eq!(Arc::strong_count(&observed), 1);
-
+    fn concurrent_results_reuse_the_ordered_output_allocation_and_drop_partial_values()
+    -> Result<(), Box<dyn std::error::Error>> {
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         #[derive(Debug)]
         struct Empty;
@@ -154,11 +138,41 @@ mod selection_tests {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut partial = Results::new(3).unwrap();
-        partial.insert(2, Empty).unwrap();
-        partial.insert(0, Empty).unwrap();
+        let mut results = Results::new(10)?;
+        let original = results.values.as_ptr().cast::<u32>();
+        for index in (0..10u32).rev() {
+            results
+                .insert(usize::try_from(index)?, index)
+                .map_err(|_| "unexpected duplicate result slot")?;
+        }
+        assert_eq!(results.insert(0, 42), Err(42));
+        let values = results
+            .into_values()
+            .ok_or("complete results did not yield values")?;
+        assert_eq!(values.as_ptr(), original);
+        assert!(values.into_iter().eq(0..10));
+
+        let observed = Arc::new(());
+        let mut partial = Results::new(10)?;
+        partial
+            .insert(9, Arc::clone(&observed))
+            .map_err(|_| "unexpected duplicate slot 9")?;
+        partial
+            .insert(4, Arc::clone(&observed))
+            .map_err(|_| "unexpected duplicate slot 4")?;
+        assert!(partial.into_values().is_none());
+        assert_eq!(Arc::strong_count(&observed), 1);
+
+        let mut partial = Results::new(3)?;
+        partial
+            .insert(2, Empty)
+            .map_err(|_| "unexpected duplicate slot 2")?;
+        partial
+            .insert(0, Empty)
+            .map_err(|_| "unexpected duplicate slot 0")?;
         drop(partial);
         assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+        Ok(())
     }
 }
 
@@ -1685,7 +1699,7 @@ mod result_retirement_tests {
                     Some(order * 10 + self.index + 1)
                 });
             if self.index != 3 {
-                std::panic::panic_any("result destructor panic");
+                std::panic::resume_unwind(Box::new("result destructor panic"));
             }
         }
     }
@@ -1712,7 +1726,7 @@ mod result_retirement_tests {
             let outcome = catch_unwind(AssertUnwindSafe(move || {
                 if existing_unwind {
                     let _results = results;
-                    std::panic::panic_any("primary result unwind");
+                    std::panic::resume_unwind(Box::new("primary result unwind"));
                 }
                 drop(results);
             }));

@@ -3,7 +3,10 @@ use effect::memory::{
     Bytes, FramePool, Memory, MemoryError, MemoryPlan, Partition, RegionId, RunFrames,
 };
 use effect::*;
-use effect_tracing::{TracingBackend, TracingStorage};
+use effect_tracing::{
+    FilterLogSink, PreparedFilterLogSinkCapacity, SinkEventRecord, SinkFieldValue, SinkSpanRecord,
+    SinkTraceContext, TargetFilterError, TracingBackend, TracingStorage,
+};
 use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::{
@@ -501,5 +504,455 @@ fn with_span_in_uses_prepared_storage_and_prepared_poll_hook()
             .first()
             .is_some_and(|(_, fields)| fields.contains("framed-span"))
     );
+    Ok(())
+}
+
+/// Redaction predicate used across [`FilterLogSink`] integration tests.
+fn redact_sensitive(key: &str) -> bool {
+    matches!(key, "password" | "authorization" | "secret")
+}
+
+/// Minimal `tracing::Subscriber` forwarding events with attached [`SinkTraceContext`].
+struct ContextForwardSubscriber {
+    sink: Arc<FilterLogSink>,
+    trace_id: &'static str,
+    span_id: &'static str,
+    parent_span_id: &'static str,
+    kind: &'static str,
+    span_name: &'static str,
+    ids: AtomicU64,
+}
+
+impl tracing::Subscriber for ContextForwardSubscriber {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.is_span()
+            || meta.target() == "effect::log"
+            || self.sink.allows(meta.target(), *meta.level())
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(self.ids.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let ctx = SinkTraceContext {
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: self.parent_span_id,
+            kind: self.kind,
+            span_name: self.span_name,
+        };
+        self.sink.record_event_with_context(event, &ctx);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Verify an RFC 3339 UTC microsecond timestamp token (`YYYY-MM-DDTHH:MM:SS.uuuuuuZ`).
+fn assert_rfc3339_us_utc(ts: &str) {
+    assert_eq!(ts.len(), 27, "expected 27-byte RFC 3339 us timestamp: {ts}");
+    assert_eq!(ts.as_bytes().get(4), Some(&b'-'));
+    assert_eq!(ts.as_bytes().get(7), Some(&b'-'));
+    assert_eq!(ts.as_bytes().get(10), Some(&b'T'));
+    assert_eq!(ts.as_bytes().get(13), Some(&b':'));
+    assert_eq!(ts.as_bytes().get(16), Some(&b':'));
+    assert_eq!(ts.as_bytes().get(19), Some(&b'.'));
+    assert_eq!(ts.as_bytes().get(26), Some(&b'Z'));
+}
+
+#[test]
+/// Verify protected `ERROR`/`WARN` logs survive `DEBUG` bursts and only low-severity evictions
+/// increment `evicted_low_severity_count` (in both ordinary and prepared regional modes).
+fn filter_log_sink_protected_lane_survives_debug_bursts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let region = RegionId::named("sink-protected-lane");
+    let cap = PreparedFilterLogSinkCapacity {
+        max_logs: 3,
+        max_protected_logs: 2,
+        max_spans: 2,
+        line_bytes: Bytes::new(256),
+        max_rules: 4,
+    };
+    let demand = cap.partition_demand()?;
+    let memory = MemoryPlan::new(
+        demand.partition_bytes.checked_add(Bytes::new(64 * 1024))?,
+        &[
+            Partition {
+                id: RegionId::named("meta"),
+                capacity: Bytes::new(64 * 1024),
+            },
+            Partition {
+                id: region,
+                capacity: demand.partition_bytes,
+            },
+        ],
+    )?
+    .metadata(RegionId::named("meta"))?
+    .alignment(64)?
+    .prepare()?;
+    let prepared_sink = FilterLogSink::prepare_in(&memory, region, cap, redact_sensitive)?;
+    let sealed = memory.seal();
+    let ordinary_sink = FilterLogSink::new(3, redact_sensitive);
+
+    for sink in [&ordinary_sink, &prepared_sink] {
+        sink.set_directives_atomic("trace", false, false)?;
+        sink.record_structured_event(&SinkEventRecord {
+            level: tracing::Level::ERROR,
+            target: "effect_sql::pool",
+            event: "db.down",
+            message: "fatal-error-1",
+            ctx: SinkTraceContext::default(),
+            fields: &[],
+        });
+        sink.record_structured_event(&SinkEventRecord {
+            level: tracing::Level::WARN,
+            target: "effect_sql::pool",
+            event: "db.slow",
+            message: "warn-2",
+            ctx: SinkTraceContext::default(),
+            fields: &[],
+        });
+        for idx in 0_u64..8 {
+            sink.record_structured_event(&SinkEventRecord {
+                level: tracing::Level::DEBUG,
+                target: "effect_sql::pool",
+                event: "burst",
+                message: "debug-noise",
+                ctx: SinkTraceContext::default(),
+                fields: &[("seq", SinkFieldValue::U64(idx))],
+            });
+        }
+        assert_eq!(sink.protected_log_count(), 2);
+        assert_eq!(sink.evicted_low_severity_count(), 5);
+
+        let logs = sink.read_recent_logs();
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 5, "2 protected + 3 newest low-severity:\n{logs}");
+        assert!(lines.first().is_some_and(|l| l.contains("fatal-error-1")));
+        assert!(lines.get(1).is_some_and(|l| l.contains("warn-2")));
+        assert!(logs.contains("seq=5"));
+        assert!(logs.contains("seq=6"));
+        assert!(logs.contains("seq=7"));
+        assert!(!logs.contains("seq=0"));
+        assert!(!logs.contains("seq=4"));
+
+        sink.clear_logs();
+        assert_eq!(sink.protected_log_count(), 0);
+        assert_eq!(sink.read_recent_logs(), "");
+    }
+
+    drop(prepared_sink);
+    sealed.close();
+    Ok(())
+}
+
+#[test]
+/// Verify first-class typed JSON output (string/i64/u64/f64/bool, RFC 3339 UTC `ts`, trace/span
+/// correlation, redaction, and duplicate-key protection) for both structured and `tracing::Event` inputs.
+fn filter_log_sink_typed_json_sre_envelope_and_redaction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sink = Arc::new(FilterLogSink::new(16, redact_sensitive));
+    sink.set_directives_atomic("trace", false, true)?;
+
+    let dispatch = tracing::Dispatch::new(ContextForwardSubscriber {
+        sink: Arc::clone(&sink),
+        trace_id: "0123456789abcdef0123456789abcdef",
+        span_id: "0123456789abcdef",
+        parent_span_id: "fedcba9876543210",
+        kind: "server",
+        span_name: "http.request",
+        ids: AtomicU64::new(0),
+    });
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::event!(
+            target: "effect_server::http",
+            tracing::Level::INFO,
+            effect.event = "request.complete",
+            route = "/api/items",
+            delta = -7_i64,
+            status_code = 200_u64,
+            ratio = 1.25_f64,
+            ok = true,
+            password = "do-not-leak-password",
+            level = "shadow-duplicate-key",
+            "handled request"
+        );
+    });
+
+    let logs = sink.read_recent_logs();
+    let line = logs.lines().next().ok_or("missing json log line")?;
+    assert!(line.starts_with("{\"ts\":\""));
+    let ts = line
+        .strip_prefix("{\"ts\":\"")
+        .and_then(|rest| rest.get(..27))
+        .ok_or("missing ts prefix")?;
+    assert_rfc3339_us_utc(ts);
+    assert!(line.contains("\"level\":\"INFO\""));
+    assert!(line.contains("\"target\":\"effect_server::http\""));
+    assert!(line.contains("\"trace_id\":\"0123456789abcdef0123456789abcdef\""));
+    assert!(line.contains("\"span_id\":\"0123456789abcdef\""));
+    assert!(line.contains("\"parent_span_id\":\"fedcba9876543210\""));
+    assert!(line.contains("\"kind\":\"server\""));
+    assert!(line.contains("\"span\":\"http.request\""));
+    assert!(line.contains("\"event\":\"request.complete\""));
+    assert!(line.contains("\"message\":\"handled request\""));
+    assert!(line.contains("\"route\":\"/api/items\""));
+    assert!(line.contains("\"delta\":-7"));
+    assert!(line.contains("\"status_code\":200"));
+    assert!(line.contains("\"ratio\":1.25"));
+    assert!(line.contains("\"ok\":true"));
+    assert!(!line.contains("do-not-leak-password"));
+    assert!(!line.contains("shadow-duplicate-key"));
+    Ok(())
+}
+
+#[test]
+/// Verify span waterfall lifecycle (`open`/`record`/`event`/`close`), TSV + JSON formatting,
+/// span attribute redaction, and `read_recent_spans()` / `clear_spans()`.
+fn filter_log_sink_span_waterfall_lifecycle_and_clear()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sink = FilterLogSink::new(16, redact_sensitive);
+    sink.set_directives_atomic("info", false, true)?;
+
+    let ctx = SinkTraceContext {
+        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        span_id: "1111111111111111",
+        parent_span_id: "0000000000000001",
+        kind: "server",
+        span_name: "GET /health",
+    };
+    sink.record_span_open(
+        tracing::Level::INFO,
+        "effect_server::http",
+        &ctx,
+        &[
+            ("http.method", SinkFieldValue::Str("GET")),
+            ("authorization", SinkFieldValue::Str("Bearer hidden")),
+        ],
+    );
+    sink.record_span_record(
+        tracing::Level::INFO,
+        "effect_server::http",
+        "1111111111111111",
+        &[("http.status", SinkFieldValue::U64(200))],
+    );
+    sink.record_span_event(
+        tracing::Level::INFO,
+        "effect_server::http",
+        "cache.hit",
+        &ctx,
+        &[("ttl_s", SinkFieldValue::I64(60)), ("fresh", SinkFieldValue::Bool(true))],
+    );
+    sink.record_span_close(&SinkSpanRecord {
+        level: tracing::Level::INFO,
+        target: "effect_server::http",
+        name: "GET /health",
+        kind: "server",
+        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        span_id: "1111111111111111",
+        parent_span_id: "0000000000000001",
+        dur_ms: 12.5,
+        status: "ok",
+        fields: &[
+            ("bytes_out", SinkFieldValue::U64(128)),
+            ("secret", SinkFieldValue::Str("never-emit")),
+        ],
+    });
+
+    assert_eq!(sink.read_recent_logs(), "");
+    let spans = sink.read_recent_spans();
+    let lines: Vec<&str> = spans.lines().collect();
+    assert_eq!(lines.len(), 4, "expected 4 waterfall lifecycle lines:\n{spans}");
+    assert!(lines.first().is_some_and(|l| l.contains("\"event\":\"span.open\"") && l.contains("\"http.method\":\"GET\"")));
+    assert!(lines.get(1).is_some_and(|l| l.contains("\"event\":\"span.record\"") && l.contains("\"http.status\":200")));
+    assert!(lines.get(2).is_some_and(|l| l.contains("\"event\":\"cache.hit\"") && l.contains("\"ttl_s\":60") && l.contains("\"fresh\":true")));
+    assert!(lines.get(3).is_some_and(|l| l.contains("\"event\":\"span.close\"") && l.contains("\"dur_ms\":12.5") && l.contains("\"status\":\"ok\"") && l.contains("\"bytes_out\":128")));
+    assert!(!spans.contains("Bearer hidden"));
+    assert!(!spans.contains("never-emit"));
+
+    // Verify 9-column TSV text format as well.
+    sink.clear_spans();
+    assert_eq!(sink.read_recent_spans(), "");
+    sink.set_directives_atomic("info", false, false)?;
+    sink.record_span_close(&SinkSpanRecord {
+        level: tracing::Level::INFO,
+        target: "effect_server::http",
+        name: "GET /health",
+        kind: "server",
+        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        span_id: "1111111111111111",
+        parent_span_id: "",
+        dur_ms: 3.25,
+        status: "ok",
+        fields: &[("bytes_out", SinkFieldValue::U64(64))],
+    });
+    let tsv = sink.read_recent_spans();
+    let cols: Vec<&str> = tsv.split('\t').collect();
+    assert_eq!(cols.len(), 9, "expected 9-column SRE TSV envelope: {tsv}");
+    assert_rfc3339_us_utc(cols.first().copied().unwrap_or(""));
+    assert_eq!(cols.get(1), Some(&"INFO"));
+    assert_eq!(cols.get(2), Some(&"effect_server::http"));
+    assert_eq!(cols.get(3), Some(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert_eq!(cols.get(4), Some(&"1111111111111111"));
+    assert_eq!(cols.get(5), Some(&"-"));
+    assert_eq!(cols.get(6), Some(&"server"));
+    assert_eq!(cols.get(7), Some(&"span.close"));
+    assert!(cols.get(8).is_some_and(|kv| kv.contains("dur_ms=3.25") && kv.contains("status=ok") && kv.contains("bytes_out=64")));
+    Ok(())
+}
+
+#[test]
+/// Verify hot-reload increments `generation()` strictly on valid updates and performs atomic
+/// rollback leaving prior rules and `generation()` untouched on invalid directives or rule overflow.
+fn filter_log_sink_hot_reload_generation_and_atomic_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let region = RegionId::named("sink-hot-reload");
+    let cap = PreparedFilterLogSinkCapacity {
+        max_logs: 4,
+        max_protected_logs: 2,
+        max_spans: 2,
+        line_bytes: Bytes::new(256),
+        max_rules: 1,
+    };
+    let demand = cap.partition_demand()?;
+    let memory = MemoryPlan::new(
+        demand.partition_bytes.checked_add(Bytes::new(64 * 1024))?,
+        &[
+            Partition {
+                id: RegionId::named("meta"),
+                capacity: Bytes::new(64 * 1024),
+            },
+            Partition {
+                id: region,
+                capacity: demand.partition_bytes,
+            },
+        ],
+    )?
+    .metadata(RegionId::named("meta"))?
+    .alignment(64)?
+    .prepare()?;
+    let sink = FilterLogSink::prepare_in(&memory, region, cap, redact_sensitive)?;
+    let sealed = memory.seal();
+
+    assert_eq!(sink.generation(), 0);
+    assert!(!sink.allows("effect_sql::pool", tracing::Level::ERROR));
+
+    sink.set_directives_atomic("info,effect_sql=debug", false, false)?;
+    assert_eq!(sink.generation(), 1);
+    assert!(sink.allows("effect_sql::pool", tracing::Level::DEBUG));
+    assert!(!sink.allows("other::mod", tracing::Level::DEBUG));
+    assert!(sink.allows("other::mod", tracing::Level::INFO));
+
+    // Invalid syntax and rule-capacity overflow must leave rules and generation untouched.
+    assert_eq!(
+        sink.set_directives_atomic("info,,debug", false, false),
+        Err(TargetFilterError::EmptyDirective)
+    );
+    assert_eq!(
+        sink.set_directives_atomic("bad target=info", false, false),
+        Err(TargetFilterError::InvalidTarget)
+    );
+    assert_eq!(
+        sink.set_directives_atomic("effect_sql=bogus", false, false),
+        Err(TargetFilterError::InvalidLevel)
+    );
+    assert_eq!(
+        sink.set_directives_atomic("a=info,b=debug", false, false),
+        Err(TargetFilterError::CapacityExceeded)
+    );
+    assert_eq!(sink.generation(), 1);
+    assert!(sink.allows("effect_sql::pool", tracing::Level::DEBUG));
+    assert!(sink.allows("other::mod", tracing::Level::INFO));
+
+    // Valid tightening reload increments generation and lowers fast-path level.
+    sink.set_directives_atomic("warn", false, false)?;
+    assert_eq!(sink.generation(), 2);
+    assert!(!sink.allows("effect_sql::pool", tracing::Level::INFO));
+    assert!(sink.allows("effect_sql::pool", tracing::Level::WARN));
+
+    drop(sink);
+    sealed.close();
+    Ok(())
+}
+
+#[test]
+/// Verify injected `effect::Console` mirroring (`with_console` / `set_console`), bounded console
+/// capture truncation, and zero-alloc `read_recent_logs_into` / `read_recent_spans_into`.
+fn filter_log_sink_injected_console_and_borrowed_reads() -> Result<(), Box<dyn std::error::Error>> {
+    struct CaptureConsole {
+        lines: Mutex<Vec<(ConsoleChannel, String)>>,
+    }
+
+    impl Console for CaptureConsole {
+        fn write(&self, channel: ConsoleChannel, message: &str) -> Result<(), Defect> {
+            self.lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((channel, message.to_owned()));
+            Ok(())
+        }
+    }
+
+    let console = Arc::new(CaptureConsole {
+        lines: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(
+        FilterLogSink::new(8, redact_sensitive)
+            .with_console(Arc::clone(&console) as Arc<dyn Console>),
+    );
+    sink.set_directives_atomic("info", true, false)?;
+
+    let oversized = "é".repeat(3000);
+    sink.record_structured_event(&SinkEventRecord {
+        level: tracing::Level::INFO,
+        target: "app::console",
+        event: "console.echo",
+        message: &oversized,
+        ctx: SinkTraceContext::default(),
+        fields: &[],
+    });
+
+    let captured = console
+        .lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured.first().map(|(c, _)| *c), Some(ConsoleChannel::Error));
+    assert!(captured.first().is_some_and(|(_, line)| line.len() <= 4096));
+
+    sink.set_console(None);
+    sink.record_span_close(&SinkSpanRecord {
+        level: tracing::Level::INFO,
+        target: "app::console",
+        name: "work",
+        kind: "internal",
+        trace_id: "0123456789abcdef0123456789abcdef",
+        span_id: "0123456789abcdef",
+        parent_span_id: "",
+        dur_ms: 1.5,
+        status: "ok",
+        fields: &[],
+    });
+    assert_eq!(
+        console
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    let expected_spans = sink.read_recent_spans();
+    let mut small = [0_u8; 8];
+    assert_eq!(sink.read_recent_spans_into(&mut small), Err(expected_spans.len()));
+    let mut exact = vec![0_u8; expected_spans.len()];
+    assert_eq!(sink.read_recent_spans_into(&mut exact), Ok(expected_spans.len()));
+    assert_eq!(core::str::from_utf8(&exact)?, expected_spans);
+
+    let expected_logs = sink.read_recent_logs();
+    let mut log_buf = vec![0_u8; expected_logs.len()];
+    assert_eq!(sink.read_recent_logs_into(&mut log_buf), Ok(expected_logs.len()));
+    assert_eq!(core::str::from_utf8(&log_buf)?, expected_logs);
     Ok(())
 }

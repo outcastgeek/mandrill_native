@@ -35,8 +35,10 @@ fn policy() -> ParsePolicy {
     }
 }
 /// Drives an effect with the default environment and returns its full exit.
-fn run<A: Send + 'static, E: Send + 'static>(effect: Effect<A, E>) -> Exit<A, E> {
-    block_on(effect.run(Arc::new(())))
+fn run<A: Send + 'static, E: Send + 'static>(
+    effect: impl std::borrow::Borrow<Effect<A, E>>,
+) -> Exit<A, E> {
+    block_on(effect.borrow().run(Arc::new(())))
 }
 /// Extracts the success value or converts a non-success exit into a fixture failure.
 fn success<A, E>(exit: Exit<A, E>) -> Result<A, &'static str> {
@@ -62,7 +64,7 @@ fn native_defaults_are_owned_validated_once_and_absence_only()
         .into_effect::<(), ()>();
     let codec = schema! {struct Record { #[schema(default_with = move ||{let calls=Arc::clone(&calls);effect_sync! { body: move ||{calls.fetch_add(1,Ordering::SeqCst);7i64}, }})] value:field } policy:policy(),representation:JsonRepresentation,unknown_fields:UnknownFields::Reject}?;
     assert_eq!(
-        success(run(codec.decode_once(JsonValue::Object(Default::default()))))?.value,
+        success(run(codec.decode_once(JsonValue::Object(serde_json::Map::default()))))?.value,
         7
     );
     assert_eq!(witness.load(Ordering::SeqCst), 1);
@@ -166,7 +168,7 @@ fn domain_composites_preserve_nonclone_errors_and_owned_values()
     assert_eq!(
         success(run(domain
             .clone()
-            .nullable(|value| value.is_null(), || JsonValue::Null)
+            .nullable(fx::JsonValue::is_null, || JsonValue::Null)
             .encode_once(None)))?,
         JsonValue::Null
     );
@@ -178,7 +180,7 @@ fn domain_composites_preserve_nonclone_errors_and_owned_values()
     );
     assert_eq!(
         success(run(map.decode_once(JsonValue::Object(
-            [("a".into(), 3.into())].into_iter().collect()
+            std::iter::once(("a".into(), 3.into())).collect()
         ))))?,
         BTreeMap::from([("a".to_owned(), 3)])
     );
@@ -412,7 +414,7 @@ fn binary_adapter_reuses_the_existing_format_and_owned_channels()
         },
     );
     let codec = binary
-        .effect_codec(pure.clone().into_effect::<(), ()>())
+        .effect_codec(pure.into_effect::<(), ()>())
         .map_err(|error| format!("binary codec: {error:?}"))?;
     let bytes = success(run(codec.encode_once(123)))?;
     assert_eq!(
@@ -424,29 +426,20 @@ fn binary_adapter_reuses_the_existing_format_and_owned_channels()
     assert_eq!(success(run(codec.decode_once(bytes)))?, 123);
     Ok(())
 }
-#[test]
-/// Verify callback publication reports full and closed states without executor assistance.
-fn callback_publication_reports_full_and_closed_without_an_executor()
--> Result<(), Box<dyn std::error::Error>> {
-    use effect::memory::{Bytes, FramePool, MemoryPlan, Partition, RegionId};
-    struct PublicationEnvironment {
-        recipes: FramePool<'static>,
-        cleanup: PreparedCleanupConfig<PubSubError>,
-        subscriptions: PubSubSubscriptionStorage<i32>,
-        publications: PubSubPublicationStorage<i32>,
-        shutdown: effect::PubSubShutdownStorage<i32>,
-    }
+type CallbackPubFixture = (
+    effect::memory::Memory<'static>,
+    CallbackPubSub<i32>,
+    Arc<effect::EffectConstruction<CallbackPubEnv, PubSubError>>,
+    Arc<CallbackPubEnv>,
+);
+
+fn prepare_callback_publication() -> Result<CallbackPubFixture, Box<dyn std::error::Error>> {
+    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
     let region = RegionId(0);
     let bytes = Bytes::new(1024 * 1024);
-    let memory = MemoryPlan::new(
-        bytes,
-        &[Partition {
-            id: region,
-            capacity: bytes,
-        }],
-    )?
-    .metadata(region)?
-    .prepare()?;
+    let memory = MemoryPlan::new(bytes, &[Partition { id: region, capacity: bytes }])?
+        .metadata(region)?
+        .prepare()?;
     let hub = CallbackPubSub::new_with_memory(
         CallbackPubSubOptions {
             capacity: nz(1),
@@ -466,43 +459,37 @@ fn callback_publication_reports_full_and_closed_without_an_executor()
     let layout = std::alloc::Layout::from_size_align(4096, 8)?;
     let cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::prepare(&memory, region, 4, 1)?,
-        memory.frames(
-            region,
-            8,
-            PreparedCleanupPool::<PubSubError>::frame_layout(),
-        )?,
+        memory.frames(region, 8, PreparedCleanupPool::<PubSubError>::frame_layout())?,
     );
-    let environment = Arc::new(PublicationEnvironment {
+    let environment = Arc::new(CallbackPubEnv {
         recipes: memory.frames(region, 16, layout)?,
         cleanup,
         subscriptions: hub.prepare_subscriptions(&memory, region, 1)?,
-        shutdown: hub.prepare_shutdown(
-            &memory,
-            region,
-            effect::PubSubShutdownCapacity {
-                operations: 1,
-                subscribers: 1,
-                retired_values: 1,
-            },
-        )?,
-        publications: hub.prepare_publications(
-            &memory,
-            region,
-            effect::PubSubPublicationCapacity {
-                publishers: 1,
-                subscribers: 1,
-                retained_values: 2,
-            },
-        )?,
+        shutdown: hub.prepare_shutdown(&memory, region, effect::PubSubShutdownCapacity { operations: 1, subscribers: 1, retired_values: 1 })?,
+        publications: hub.prepare_publications(&memory, region, effect::PubSubPublicationCapacity { publishers: 1, subscribers: 1, retained_values: 2 })?,
     });
-    let storage = Arc::new(
-        effect! {construction;environment: &*environment,select: |environment|&environment.recipes,on_capacity: PubSubError::Memory,}?,
-    );
+    let storage = Arc::new(effect! {construction;environment: &*environment,select: |environment|&environment.recipes,on_capacity: PubSubError::Memory,}?);
+    Ok((memory.seal(), hub, storage, environment))
+}
+
+struct CallbackPubEnv {
+    recipes: effect::memory::FramePool<'static>,
+    cleanup: PreparedCleanupConfig<PubSubError>,
+    subscriptions: PubSubSubscriptionStorage<i32>,
+    publications: PubSubPublicationStorage<i32>,
+    shutdown: effect::PubSubShutdownStorage<i32>,
+}
+
+#[test]
+/// Verify callback publication reports full and closed states without executor assistance.
+fn callback_publication_reports_full_and_closed_without_an_executor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_sealed, hub, storage, environment) = prepare_callback_publication()?;
     let selected = environment.clone();
     let pub_hub = hub.try_clone()?;
     let funding = scope_memory::ScopeMemory::prepare(8, 4)?;
     let outer = funding.construction(PubSubError::Memory)?;
-    let program: Effect<(), PubSubError, PublicationEnvironment> = effect_scope! {
+    let program: Effect<(), PubSubError, CallbackPubEnv> = effect_scope! {
         storage: &outer, execution: &funding.execution,
     body: move |scope| {
             let hub = match pub_hub.try_clone() {
@@ -515,14 +502,8 @@ fn callback_publication_reports_full_and_closed_without_an_executor()
      bind;
      program: hub.subscribe_scoped(&scope,&storage,&selected.cleanup,&selected.subscriptions),
      body: move |subscription| {
-                assert!(matches!(
-                    hub.try_publish_with_storage(&selected.publications,1),
-                    Ok(CallbackPublish::Accepted(_))
-                ));
-                assert!(matches!(
-                    hub.try_publish_with_storage(&selected.publications,2),
-                    Ok(CallbackPublish::Dropped(_))
-                ));
+                assert!(matches!(hub.try_publish_with_storage(&selected.publications,1), Ok(CallbackPublish::Accepted(_))));
+                assert!(matches!(hub.try_publish_with_storage(&selected.publications,2), Ok(CallbackPublish::Dropped(_))));
                 let take = match subscription.with(|subscription| subscription.take_with_storage(&storage)) {
                     Ok(take) => take,
                     Err(defect) => return effect::effect_die! {defect: defect,},
@@ -533,9 +514,7 @@ fn callback_publication_reports_full_and_closed_without_an_executor()
                 };
                 let shutdown = hub.shutdown_with_storage(&storage,&selected.shutdown,PubSubShutdown::Discard);
                 effect! {
-                    let take = take.clone();
-                    let pull = pull.clone();
-                    let shutdown = shutdown.clone();
+                    let take = take.clone(); let pull = pull.clone(); let shutdown = shutdown.clone();
                     let event = take?;
                     assert!(matches!(event, effect::SubscriptionEvent::Lagged(dropped) if dropped.get() == 1));
                     let chunk = pull?;
@@ -549,15 +528,11 @@ fn callback_publication_reports_full_and_closed_without_an_executor()
     let final_publications = environment.publications.try_clone()?;
     match block_on(program.run_with_frames(environment, funding.frames)) {
         Exit::Success(()) => {}
-        outcome => {
+        outcome @ (Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_)) => {
             return Err(format!("callback publication did not complete: {outcome:?}").into());
         }
     }
-    assert_eq!(
-        hub.try_publish_with_storage(&final_publications, 3)
-            .map_err(|error| format!("callback publication: {error:?}"))?,
-        CallbackPublish::Closed
-    );
+    assert_eq!(hub.try_publish_with_storage(&final_publications, 3).map_err(|error| format!("callback publication: {error:?}"))?, CallbackPublish::Closed);
     Ok(())
 }
 #[test]
@@ -605,6 +580,7 @@ fn effectful_stream_acquires_fresh_sources_and_awaits_disposal()
     }
     assert_eq!(witness.load(Ordering::SeqCst), 2);
     assert_eq!(cleanup.load(Ordering::SeqCst), 2);
+    assert_eq!(memory.scopes.active(), 0);
     Ok(())
 }
 struct TestDomain;
@@ -954,8 +930,11 @@ fn late_entity_acquisition_is_released_before_stale_ownership_is_reported()
         },
     );
     let funding = scope_memory::ScopeMemory::prepare(8, 4)?;
-    let storage =
-        funding.construction(|error| panic!("entity resource fixture storage: {error}"))?;
+    let storage = funding.construction(|error| {
+        std::panic::resume_unwind(Box::new(format!(
+            "entity resource fixture storage: {error}"
+        )))
+    })?;
     let result = block_on(
         effect_scope! {
             storage: &storage, execution: &funding.execution,
@@ -1033,45 +1012,26 @@ fn object_patterns_apply_all_matches_and_allof_rejects_conflicting_encodings()
 /// Checks that old reactive generations and their cleanup cannot mutate a replacement source.
 fn reactive_generations_and_old_source_cleanup_cannot_reach_a_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
+    struct Owned(String);
     use effect::reactivity::*;
-    let registry = AtomRegistry::new(PubSubOptions {
-        capacity: nz(4),
-        overflow: PubSubOverflow::DropOldest,
-        replay: ReplayPolicy::None,
-    })
-    .map_err(|error| format!("registry: {error:?}"))?;
+    let registry = AtomRegistry::new(PubSubOptions { capacity: nz(4), overflow: PubSubOverflow::DropOldest, replay: ReplayPolicy::None }).map_err(|error| format!("registry: {error:?}"))?;
     let derived = AtomId::from_stable(key("derived")?);
-    registry
-        .register(derived.clone(), AtomKind::Derived)
-        .map_err(|error| format!("first derived registration: {error:?}"))?;
-    let first = registry
-        .begin_evaluation(&derived)
-        .map_err(|error| format!("first evaluation: {error:?}"))?;
+    registry.register(derived.clone(), AtomKind::Derived).map_err(|error| format!("first derived registration: {error:?}"))?;
+    let first = registry.begin_evaluation(&derived).map_err(|error| format!("first evaluation: {error:?}"))?;
     assert!(success(run(registry.remove(derived.clone())))?);
-    registry
-        .register(derived.clone(), AtomKind::Derived)
-        .map_err(|error| format!("replacement registration: {error:?}"))?;
-    let second = registry
-        .begin_evaluation(&derived)
-        .map_err(|error| format!("second evaluation: {error:?}"))?;
+    registry.register(derived.clone(), AtomKind::Derived).map_err(|error| format!("replacement registration: {error:?}"))?;
+    let second = registry.begin_evaluation(&derived).map_err(|error| format!("second evaluation: {error:?}"))?;
     assert_ne!(first, second);
     assert!(!registry.is_current(&derived, first));
     assert!(registry.is_current(&derived, second));
-    struct Owned(String);
     let source = AtomId::from_stable(key("source")?);
-    let old = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("old".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
-    .map_err(|error| format!("old source: {error:?}"))?;
+    let old = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("old".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }.map_err(|error| format!("old source: {error:?}"))?;
     assert!(success(run(registry.remove(source.clone())))?);
-    let new = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("new".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }
-    .map_err(|error| format!("new source: {error:?}"))?;
+    let new = reactive_source! { registry: registry.try_clone()?, id: source.clone(), initial: Owned("new".into()), capacity: nz(4), overflow: PubSubOverflow::DropOldest,  }.map_err(|error| format!("new source: {error:?}"))?;
     let rejected = run(old.set(Owned("stale".into())));
-    assert!(matches!(
-        rejected,
-        Exit::Fail(AtomRefError::Registry(AtomRegistryError::StaleOwner(_)))
-    ));
+    assert!(matches!(rejected, Exit::Fail(AtomRefError::Registry(AtomRegistryError::StaleOwner(_)))));
     let stale_source = old.try_clone()?;
-    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("old-handle-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read(&stale_source), map: |_| (), },  }; __dsl_program }
-    .map_err(|error| format!("old handle reader: {error:?}"))?;
+    let reader = { let __dsl_program: ::core::result::Result<Atom < () , AtomRefError , () >, effect::reactivity::AtomRegistryError> = reactive_derived! { registry: registry.try_clone()?, id: AtomId::from_stable(key("old-handle-reader")?), capacity: nz(4), overflow: PubSubOverflow::DropOldest, evaluate: move |context| effect_map! { program: context.read(&stale_source), map: |_| (), },  }; __dsl_program }.map_err(|error| format!("old handle reader: {error:?}"))?;
     success(run(reader.refresh()))?;
     let status = success(run(reader.read()))?;
     let AsyncResult::Settled {
@@ -1279,11 +1239,11 @@ fn issue_budget_counts_nested_children_and_stops_before_later_alternatives()
 fn writer_witness_must_write_one_value_and_keep_the_owned_writer()
 -> Result<(), Box<dyn std::error::Error>> {
     let zero =
-        codec! { pure; decode: |_: &JsonValue| Ok(()), encode: |_: &()| Ok(JsonValue::Null), }
-            .with_writer(|_, _| Ok(()));
+        codec! { pure; decode: |_: &JsonValue| Ok(()), encode: |(): &()| Ok(JsonValue::Null), }
+            .with_writer(|(), _| Ok(()));
     let two =
-        codec! { pure; decode: |_: &JsonValue| Ok(()), encode: |_: &()| Ok(JsonValue::Null), }
-            .with_writer(|_, writer| {
+        codec! { pure; decode: |_: &JsonValue| Ok(()), encode: |(): &()| Ok(JsonValue::Null), }
+            .with_writer(|(), writer| {
                 writer.i64(1)?;
                 writer.i64(2)
             });
@@ -1296,8 +1256,8 @@ fn writer_witness_must_write_one_value_and_keep_the_owned_writer()
     writer.begin_array()?;
     assert!(two.write_into(&(), &mut writer).is_err());
     assert!(writer.finish().is_err());
-    let replaced = codec! { decode: |_: JsonValue| { let __dsl_program: Effect < _ , SchemaIssue > = effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, }; __dsl_program }, encode: |_: ()| effect_sync! { body: { let __dsl_value = JsonValue::Null; move || __dsl_value.clone() }, }, }
-    .with_writer(move |_, _| {
+    let replaced = codec! { decode: |_: JsonValue| { let __dsl_program: Effect < _ , SchemaIssue > = effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, }; __dsl_program }, encode: |(): ()| effect_sync! { body: { let __dsl_value = JsonValue::Null; move || __dsl_value.clone() }, }, }
+    .with_writer(move |(), _| {
         let mut replacement = JsonWriter::new(bounds);
         effect_try_sync! { once; body: { let __dsl_result = replacement.i64(1).map(|()| replacement); move || __dsl_result }, on_error: ::core::convert::identity, }
     });
@@ -1402,8 +1362,7 @@ fn derived_first_build_tracks_source_changes_before_dependency_installation()
         registry
             .dependencies_of(atom.id())
             .map_err(|error| format!("dependencies: {error:?}"))?,
-        [source.id().clone()]
-            .into_iter()
+        std::iter::once(source.id().clone())
             .collect::<std::collections::BTreeSet<_>>()
     );
     let status = success(run(atom.read()))?;
@@ -1435,7 +1394,7 @@ fn derived_first_build_tracks_source_changes_before_dependency_installation()
 /// Checks that suspended recursive runs retain their own fresh contexts without cloning values.
 fn suspended_effectful_recursive_runs_keep_fresh_contexts_without_cloning_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
-    struct Tree(Vec<Tree>);
+    struct Tree(Vec<Self>);
     let codec = {
         let __dsl_program: Result<Codec<Tree, JsonValue, (), ()>, SchemaIssue> = codec! { recursive; name: "owned-tree", shape: |reference| SchemaShape::Sequence {
             element: SchemaAst::new(SchemaShape::Reference(reference)),

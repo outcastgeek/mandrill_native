@@ -5,7 +5,7 @@ use crate::abi::MandrillStatus;
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, RegionalHandleTable, map_defect_status, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc};
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, status_name};
 use effect::encoding::{
     BinaryError, BinaryIdentity, BinaryLimits, BlankLinePolicy, FRAME_HEADER_LENGTH, FinalLinePolicy,
     FrameDecoder, FrameError, FramePolicy, NdjsonDecoder, NdjsonError, NdjsonPolicy, NewlinePolicy,
@@ -19,21 +19,21 @@ use effect::{
     CivilDateTime, ConfigError, ConfigPath, Cron, CronEvalError, CronSearchBudget, DayMatch,
     Decimal, DuplicateFields, Effect, Exit, FixedOffsetZone, GapPolicy, GaugeValue,
     JsonExactNumber, JsonValue, JsonWriter, JsonWriterPolicy, KeyDomain, KeyError, KeyNamespace,
-    KeySegmentRef, LocalResolution, MetricAggregate, MetricDescriptor, MetricDomain, MetricError,
-    MetricKind, MetricLabels, MetricName, MetricSample, MetricValue, MissedOccurrencePolicy,
-    OccurrencePhase, OverlapPolicy, ParseLimits, ParsePolicy, PatternPolicy,
-    PreparedConfig, PreparedIssueMemory, PreparedIssueMemoryCapacity, PreparedJsonArrayCapacity,
-    PreparedJsonKind, PreparedJsonParserCapacity, PreparedJsonParserPool,
-    PreparedJsonValidationCapacity, PreparedJsonValidationPool, PreparedJsonValue,
-    PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedKeyError, PreparedKeyPool,
-    PreparedMemoryConfigCapacity, PreparedMemoryConfigSource, PreparedMetricCapacity,
-    PreparedMetricError, PreparedMetricRecorder, PreparedParseContextCapacity,
-    PreparedParseContextPool, PrimitiveShape,
-    RepresentationError, RepresentationLimits, SchemaAst, SchemaErrorMode, SchemaIssue,
-    SchemaIssueKind, SchemaPolicy, SchemaProperty, SchemaShape, SharedPreparedJsonValue, StableKey,
-    StringLengthUnit, StringPattern, UnknownFields, UtcMillis, codec, export_json_schema,
-    memory_write,
+    KeySegmentRef, LocalResolution, LogLevel, MetricAggregate, MetricDescriptor, MetricDomain,
+    MetricError, MetricKind, MetricLabels, MetricName, MetricSample, MetricValue,
+    MissedOccurrencePolicy, OccurrencePhase, OverlapPolicy, ParseLimits, ParsePolicy,
+    PatternPolicy, PreparedConfig, PreparedIssueMemory, PreparedIssueMemoryCapacity,
+    PreparedJsonArrayCapacity, PreparedJsonKind, PreparedJsonParserCapacity,
+    PreparedJsonParserPool, PreparedJsonValidationCapacity, PreparedJsonValidationPool,
+    PreparedJsonValue, PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedKeyError,
+    PreparedKeyPool, PreparedMemoryConfigCapacity, PreparedMemoryConfigSource,
+    PreparedMetricCapacity, PreparedMetricError, PreparedMetricRecorder,
+    PreparedParseContextCapacity, PreparedParseContextPool, PrimitiveShape, RepresentationError,
+    RepresentationLimits, SchemaAst, SchemaErrorMode, SchemaIssue, SchemaIssueKind, SchemaPolicy,
+    SchemaProperty, SchemaShape, SharedPreparedJsonValue, StableKey, StringLengthUnit,
+    StringPattern, UnknownFields, UtcMillis, codec, export_json_schema, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::{PartitionDemand, frame_pool_demand};
 use std::alloc::Layout;
 use std::cmp::Ordering;
@@ -578,6 +578,7 @@ impl ManagedConfigStore {
 
 /// Owned regional `PreparedMemoryConfigSource` stores.
 pub struct ConfigStoreTable {
+    env: Arc<MandrillRuntimeEnv>,
     alloc: RegionAllocator<'static>,
     handle_capacity: usize,
     next_id: AtomicU64,
@@ -586,8 +587,13 @@ pub struct ConfigStoreTable {
 
 impl ConfigStoreTable {
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> Self {
+    pub const fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: RegionAllocator<'static>,
+        handle_capacity: usize,
+    ) -> Self {
         Self {
+            env,
             alloc,
             handle_capacity,
             next_id: AtomicU64::new(1),
@@ -639,10 +645,19 @@ impl ConfigStoreTable {
         let policy = ManagedConfigStore::parse_policy()?;
         self.stores
             .get_with(&id, |store| {
-                let doc = store
-                    .parser
-                    .parse(json, policy)
-                    .map_err(|e| map_schema_issue(&e))?;
+                let doc = store.parser.parse(json, policy).map_err(|e| {
+                    let mapped = map_schema_issue(&e);
+                    self.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect::schema",
+                        "schema.decode.failed",
+                        &[
+                            ("status", SinkFieldValue::Str(status_name(mapped.0))),
+                            ("reason", SinkFieldValue::Str(mapped.1)),
+                        ],
+                    );
+                    mapped
+                })?;
                 match store.source.try_set(&path, doc.share()) {
                     Ok(prev) => {
                         drop(prev);
@@ -724,9 +739,31 @@ impl ConfigStoreTable {
                         (MandrillStatus::NotFound, "config path missing")
                     }
                     ConfigError::Source { error, .. } => {
-                        (map_memory_status(error), "config store source error")
+                        let st = map_memory_status(error);
+                        self.env.otel_emit_borrowed(
+                            LogLevel::Warn,
+                            "effect::config",
+                            "config.lookup.invalid",
+                            &[
+                                ("source", SinkFieldValue::Str("memory_store")),
+                                ("status", SinkFieldValue::Str(status_name(st))),
+                            ],
+                        );
+                        (st, "config store source error")
                     }
-                    ConfigError::Invalid { issue, .. } => map_schema_issue(&issue),
+                    ConfigError::Invalid { issue, .. } => {
+                        let mapped = map_schema_issue(&issue);
+                        self.env.otel_emit_borrowed(
+                            LogLevel::Warn,
+                            "effect::config",
+                            "config.lookup.invalid",
+                            &[
+                                ("source", SinkFieldValue::Str("memory_store")),
+                                ("status", SinkFieldValue::Str(status_name(mapped.0))),
+                            ],
+                        );
+                        mapped
+                    }
                 })
             })
             .ok_or((MandrillStatus::NotFound, "config store handle not found"))?

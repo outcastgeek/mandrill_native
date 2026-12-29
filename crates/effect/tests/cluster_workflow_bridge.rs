@@ -6,6 +6,7 @@ use effect::workflow::{
     WorkflowRegistration, WorkflowReply, WorkflowRunId, WorkflowStatus, WorkflowVersion,
     WorkflowWait, WorkflowWakeReason,
 };
+use effect::memory::{Bytes, FixedVector, MemoryError, MemoryPlan, Partition, RegionId};
 use effect::{Exit, KeyDomain, KeyNamespace, KeySegment, StableKey, UtcMillis};
 use futures_executor::block_on;
 use std::num::NonZeroU32;
@@ -16,18 +17,107 @@ impl KeyDomain for Domain {
     const TAG: &'static str = "cluster-workflow-test";
 }
 
-#[test]
-/// Verify deadline rescheduling fences stale wakeups and recovers at the recorded boundary.
-fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Result<(), String> {
+/// Verifies snapshot restoration wakes only deadlines due at the restore boundary.
+fn assert_deadline_restoration(
+    engine: &MemoryWorkflowEngine,
+    run: WorkflowRunId,
+    another_due: WorkflowRunId,
+    still_waiting: WorkflowRunId,
+    second: RecordedDeadline,
+    later: RecordedDeadline,
+) -> Result<(), String> {
+    let region = RegionId::named("workflow-restore-output");
+    let bytes = Bytes::new(16 * 1024);
+    let memory = MemoryPlan::new(
+        bytes,
+        &[Partition {
+            id: region,
+            capacity: bytes,
+        }],
+    )
+    .and_then(|plan| plan.metadata(region))
+    .and_then(MemoryPlan::prepare)
+    .map_err(|error| error.to_string())?;
+    let allocator = || memory.allocator(region).map_err(|error| error.to_string());
+    let mut short = FixedVector::prepare(allocator()?, 2).map_err(|error| error.to_string())?;
+    assert_eq!(engine.snapshot_all(&mut short), Err(MemoryError::NoSlot));
+    assert!(short.is_empty());
+    let mut definitions =
+        FixedVector::prepare(allocator()?, 1).map_err(|error| error.to_string())?;
+    engine
+        .definitions(&mut definitions)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        engine.definitions(&mut definitions),
+        Err(MemoryError::NoSlot)
+    );
+    assert_eq!(definitions.len(), 1);
+    let mut snapshots = FixedVector::prepare(allocator()?, 3).map_err(|error| error.to_string())?;
+    engine
+        .snapshot_all(&mut snapshots)
+        .map_err(|error| error.to_string())?;
+    let early = MemoryWorkflowEngine::restore_at(
+        definitions.as_slice().iter().cloned(),
+        snapshots.as_slice().iter().cloned(),
+        UtcMillis::new(19),
+    )
+    .map_err(|error| format!("early restoration: {error:?}"))?;
+    assert!(matches!(
+        block_on(early.inspect(run.clone()).run(Arc::new(()))),
+        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
+    ));
+    let due = Arc::new(
+        MemoryWorkflowEngine::restore_at(
+            definitions.into_items(),
+            snapshots.into_items(),
+            UtcMillis::new(20),
+        )
+        .map_err(|error| format!("due restoration: {error:?}"))?,
+    );
+    assert!(matches!(
+        block_on(due.inspect(run.clone()).run(Arc::new(()))),
+        Exit::Success(Some(snapshot))
+            if snapshot.status == WorkflowStatus::Ready
+                && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone()))
+    ));
+    assert!(
+        matches!(block_on(due.inspect(another_due).run(Arc::new(()))),
+        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Ready
+            && snapshot.waiting_on.is_none()
+            && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone())))
+    );
+    assert!(
+        matches!(block_on(due.inspect(still_waiting).run(Arc::new(()))),
+        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
+            && snapshot.waiting_on == Some(WorkflowWait::Deadline(later)))
+    );
+    assert!(matches!(
+        block_on(
+            DurableClock::clear(run, second).run(Arc::new(Environment::new(Arc::clone(&due))?))
+        ),
+        Exit::Success(DeadlineClear::Cleared(snapshot)) if snapshot.deadline.is_none()
+    ));
+    Ok(())
+}
+
+type DeadlineSetup = (
+    Arc<MemoryWorkflowEngine>,
+    Arc<Environment>,
+    WorkflowRunId,
+    WorkflowHandle,
+    KeyNamespace<Domain>,
+);
+
+/// Registers the deadline test workflow and returns its engine, environment, key helper, and handles.
+fn setup_deadline_runs() -> Result<DeadlineSetup, String> {
     let engine = Arc::new(MemoryWorkflowEngine::new());
     let environment = Arc::new(Environment::new(Arc::clone(&engine))?);
     let namespace = KeyNamespace::<Domain>::new("deadline-runs")
         .map_err(|error| format!("deadline namespace: {error:?}"))?;
-    let key = |name: &'static str| {
-        StableKey::new(&namespace, [KeySegment::Text(Arc::from(name))])
-            .map_err(|error| format!("{name} identity: {error:?}"))
-    };
-    let run = WorkflowRunId::from_stable(key("run")?);
+    let run = WorkflowRunId::from_stable(
+        StableKey::new(&namespace, [KeySegment::Text(Arc::from("run"))])
+            .map_err(|error| format!("run identity: {error:?}"))?,
+    );
     let definition = WorkflowDefinitionId::new("deadline-workflow")
         .map_err(|error| format!("deadline workflow: {error:?}"))?;
     let version = WorkflowVersion::new(NonZeroU32::MIN);
@@ -56,6 +146,17 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
         ),
         Exit::Success(_)
     ));
+    Ok((engine, environment, run, handle, namespace))
+}
+
+#[test]
+/// Verify deadline rescheduling fences stale wakeups and recovers at the recorded boundary.
+fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Result<(), String> {
+    let (engine, environment, run, handle, namespace) = setup_deadline_runs()?;
+    let key = |name: &'static str| {
+        StableKey::new(&namespace, [KeySegment::Text(Arc::from(name))])
+            .map_err(|error| format!("{name} identity: {error:?}"))
+    };
     let first = RecordedDeadline {
         identity: WorkflowDeadlineId::from_stable(key("first")?),
         at: UtcMillis::new(10),
@@ -131,79 +232,7 @@ fn named_deadline_reschedule_fences_stale_wake_and_recovers_at_boundary() -> Res
         Exit::Success(DeadlineClear::Unchanged(snapshot))
             if snapshot.waiting_on == Some(WorkflowWait::Deadline(second.clone()))
     ));
-    use effect::memory::{Bytes, FixedVector, MemoryError, MemoryPlan, Partition, RegionId};
-    let region = RegionId::named("workflow-restore-output");
-    let bytes = Bytes::new(16 * 1024);
-    let memory = MemoryPlan::new(
-        bytes,
-        &[Partition {
-            id: region,
-            capacity: bytes,
-        }],
-    )
-    .and_then(|plan| plan.metadata(region))
-    .and_then(|plan| plan.prepare())
-    .map_err(|error| error.to_string())?;
-    let allocator = || memory.allocator(region).map_err(|error| error.to_string());
-    let mut short = FixedVector::prepare(allocator()?, 2).map_err(|error| error.to_string())?;
-    assert_eq!(engine.snapshot_all(&mut short), Err(MemoryError::NoSlot));
-    assert!(short.is_empty());
-    let mut definitions =
-        FixedVector::prepare(allocator()?, 1).map_err(|error| error.to_string())?;
-    engine
-        .definitions(&mut definitions)
-        .map_err(|error| error.to_string())?;
-    assert_eq!(
-        engine.definitions(&mut definitions),
-        Err(MemoryError::NoSlot)
-    );
-    assert_eq!(definitions.len(), 1);
-    let mut snapshots = FixedVector::prepare(allocator()?, 3).map_err(|error| error.to_string())?;
-    engine
-        .snapshot_all(&mut snapshots)
-        .map_err(|error| error.to_string())?;
-    let early = MemoryWorkflowEngine::restore_at(
-        definitions.as_slice().iter().cloned(),
-        snapshots.as_slice().iter().cloned(),
-        UtcMillis::new(19),
-    )
-    .map_err(|error| format!("early restoration: {error:?}"))?;
-    assert!(matches!(
-        block_on(early.inspect(run.clone()).run(Arc::new(()))),
-        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
-    ));
-    let due = Arc::new(
-        MemoryWorkflowEngine::restore_at(
-            definitions.into_items(),
-            snapshots.into_items(),
-            UtcMillis::new(20),
-        )
-        .map_err(|error| format!("due restoration: {error:?}"))?,
-    );
-    assert!(matches!(
-        block_on(due.inspect(run.clone()).run(Arc::new(()))),
-        Exit::Success(Some(snapshot))
-            if snapshot.status == WorkflowStatus::Ready
-                && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone()))
-    ));
-    assert!(
-        matches!(block_on(due.inspect(another_due).run(Arc::new(()))),
-        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Ready
-            && snapshot.waiting_on.is_none()
-            && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(second.clone())))
-    );
-    assert!(
-        matches!(block_on(due.inspect(still_waiting).run(Arc::new(()))),
-        Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Suspended
-            && snapshot.waiting_on == Some(WorkflowWait::Deadline(later)))
-    );
-    assert!(matches!(
-        block_on(
-            DurableClock::clear(run, second).run(Arc::new(Environment::new(Arc::clone(&due))?))
-        ),
-        Exit::Success(DeadlineClear::Cleared(snapshot)) if snapshot.deadline.is_none()
-    ));
-    Ok(())
+    assert_deadline_restoration(&engine, run, another_due, still_waiting, second, later)
 }
 
 struct Environment(
@@ -212,7 +241,6 @@ struct Environment(
 );
 impl Environment {
     fn new(engine: Arc<MemoryWorkflowEngine>) -> Result<Self, String> {
-        use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
         let region = RegionId::named("workflow-replies");
         let bytes = Bytes::new(64 * 1024);
         let memory = MemoryPlan::new(
@@ -223,7 +251,7 @@ impl Environment {
             }],
         )
         .and_then(|plan| plan.metadata(region))
-        .and_then(|plan| plan.prepare())
+        .and_then(MemoryPlan::prepare)
         .map_err(|error| format!("workflow reply memory: {error:?}"))?;
         let replies = memory
             .frames(
@@ -245,6 +273,60 @@ impl HasWorkflowEngine for Environment {
     fn workflow_engine(&self) -> Arc<Self::Engine> {
         Arc::clone(&self.0)
     }
+}
+
+/// Verifies cluster deadline commands update and clear the shared workflow engine record.
+fn assert_cluster_deadline_commands(
+    environment: &Arc<Environment>,
+    namespace: &KeyNamespace<Domain>,
+    run: &WorkflowRunId,
+) -> Result<(), String> {
+    let deadline = RecordedDeadline {
+        identity: WorkflowDeadlineId::from_stable(
+            StableKey::new(
+                namespace,
+                [KeySegment::Text(Arc::from("cluster-deadline"))],
+            )
+            .map_err(|error| format!("cluster deadline: {error:?}"))?,
+        ),
+        at: UtcMillis::new(10),
+    };
+    assert!(matches!(
+        block_on(
+            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::WaitDeadline {
+                run: run.clone(),
+                deadline: deadline.clone(),
+                now: UtcMillis::new(0),
+            })
+            .run(Arc::clone(environment))
+        ),
+        Exit::Success(WorkflowReply::DeadlineWait(DeadlineWait::Waiting))
+    ));
+    assert!(matches!(
+        block_on(
+            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::WakeDue {
+                run: run.clone(),
+                expected: deadline.clone(),
+                now: deadline.at,
+            })
+            .run(Arc::clone(environment))
+        ),
+        Exit::Success(WorkflowReply::Snapshot(Some(snapshot)))
+            if snapshot.status == WorkflowStatus::Ready
+                && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(deadline.clone()))
+    ));
+    assert!(matches!(
+        block_on(
+            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::ClearDeadline {
+                run: run.clone(),
+                expected: deadline,
+            })
+            .run(Arc::clone(environment))
+        ),
+        Exit::Success(WorkflowReply::DeadlineClear(outcome))
+            if matches!(outcome.as_ref(), DeadlineClear::Cleared(snapshot) if snapshot.deadline.is_none())
+    ));
+    Ok(())
 }
 
 #[test]
@@ -303,51 +385,7 @@ fn cluster_workflow_commands_use_the_same_engine_records() -> Result<(), String>
     assert!(
         matches!(block_on(engine.inspect(run.clone()).run(Arc::new(()))), Exit::Success(Some(snapshot)) if snapshot.status == WorkflowStatus::Ready)
     );
-    let deadline = RecordedDeadline {
-        identity: WorkflowDeadlineId::from_stable(
-            StableKey::new(
-                &namespace,
-                [KeySegment::Text(Arc::from("cluster-deadline"))],
-            )
-            .map_err(|error| format!("cluster deadline: {error:?}"))?,
-        ),
-        at: UtcMillis::new(10),
-    };
-    assert!(matches!(
-        block_on(
-            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::WaitDeadline {
-                run: run.clone(),
-                deadline: deadline.clone(),
-                now: UtcMillis::new(0),
-            })
-            .run(Arc::clone(&environment))
-        ),
-        Exit::Success(WorkflowReply::DeadlineWait(DeadlineWait::Waiting))
-    ));
-    assert!(matches!(
-        block_on(
-            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::WakeDue {
-                run: run.clone(),
-                expected: deadline.clone(),
-                now: deadline.at,
-            })
-            .run(Arc::clone(&environment))
-        ),
-        Exit::Success(WorkflowReply::Snapshot(Some(snapshot)))
-            if snapshot.status == WorkflowStatus::Ready
-                && snapshot.wake_reason == Some(WorkflowWakeReason::Deadline(deadline.clone()))
-    ));
-    assert!(matches!(
-        block_on(
-            ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::ClearDeadline {
-                run: run.clone(),
-                expected: deadline.clone(),
-            })
-            .run(Arc::clone(&environment))
-        ),
-        Exit::Success(WorkflowReply::DeadlineClear(outcome))
-            if matches!(outcome.as_ref(), DeadlineClear::Cleared(snapshot) if snapshot.deadline.is_none())
-    ));
+    assert_cluster_deadline_commands(&environment, &namespace, &run)?;
     let outcome = EncodedWorkflowOutcome {
         kind: WorkflowOutcomeKind::Succeeded,
         payload: Arc::from(&b"result"[..]),
@@ -457,7 +495,7 @@ fn cluster_resume_retries_only_the_supplied_execution_checkpoint_and_acknowledge
         Exit::Success(_)
     ));
     assert!(
-        matches!(block_on(ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::Resume{run,checkpoint:Some(first.checkpoint())}).run(env)),Exit::Success(WorkflowReply::Snapshot(Some(snapshot))) if snapshot.status==WorkflowStatus::Completed(outcome.clone()))
+        matches!(block_on(ClusterWorkflowEngine::dispatch::<Environment>(WorkflowCommand::Resume{run,checkpoint:Some(first.checkpoint())}).run(env)),Exit::Success(WorkflowReply::Snapshot(Some(snapshot))) if snapshot.status==WorkflowStatus::Completed(outcome))
     );
     Ok(())
 }

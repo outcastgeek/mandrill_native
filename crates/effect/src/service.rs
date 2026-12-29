@@ -355,7 +355,7 @@ where
                 let frames = frames.ok_or(MemoryError::MissingRuntimeStorage)?;
                 let terminal =
                     crate::internal::runtime::PreparedNestedReservation::<(), P>::reserve(frames)?;
-                let target = crate::PreparedExitMapper::admit(cleanup)?;
+                let target = crate::effect_future! { exit_mapper_admit; cleanup: cleanup, }?;
                 // One additional shared control frame holds the existing release
                 // bundle plus its two execution-time context aliases. Its actual
                 // inferred layout is admitted from the caller's selected pool.
@@ -426,7 +426,7 @@ where
                         {
                             return outcome.map_error(transform);
                         }
-                        target.map(outcome, transform)
+                        crate::effect_future! { exit_mapper_map; mapper: target, outcome: outcome, on_error: |error| (mapper.value())(error), }
                     }
                 },
             };
@@ -769,6 +769,48 @@ mod storage_tests {
         assert_eq!(Arc::strong_count(&label), 2);
     }
 
+    fn build_service_body_case(
+        storage: &crate::EffectConstruction<(), MemoryError>,
+        scopes: &crate::PreparedScopePool<MemoryError>,
+        selections: &Arc<AtomicUsize>,
+        mappings: &Arc<AtomicUsize>,
+        provider_fails: bool,
+        native_future: bool,
+    ) -> Effect<(), MemoryError> {
+        let selections = Arc::clone(selections);
+        let mappings = Arc::clone(mappings);
+        crate::service! {
+            storage: storage, scopes: scopes,
+            select: move |&(): &()| {
+                selections.fetch_add(1, Ordering::SeqCst);
+                7u8
+            },
+            on_error: move |error: u8| {
+                assert_eq!(error, 7);
+                mappings.fetch_add(1, Ordering::SeqCst);
+                MemoryError::InvalidLayout
+            },
+            run |selected| {
+                assert_eq!(*selected, 7);
+                if provider_fails && native_future {
+                    let operation = crate::service! {
+                        future: |receiver: &u8| {
+                            let error = *receiver - 1;
+                            async move { Err::<(), _>(error) }
+                        },
+                        on_error: |error| error + 1,
+                    };
+                    operation?;
+                } else if provider_fails {
+                    let operation = crate::service! { sync: |receiver: &u8| Err::<(), _>(*receiver), };
+                    operation?;
+                }
+                let application: Effect<(), MemoryError> = crate::effect_fail! { error: MemoryError::OwnerLimit, };
+                application?
+            },
+        }
+    }
+
     #[test]
     fn generated_service_body_admits_before_selection_and_maps_only_provider_errors()
     -> Result<(), MemoryError> {
@@ -809,49 +851,14 @@ mod storage_tests {
             crate::effect! { construction; pool: &limited, on_capacity: std::convert::identity, }?;
         let selections = Arc::new(AtomicUsize::new(0));
         let mappings = Arc::new(AtomicUsize::new(0));
-        let build = |storage: &crate::EffectConstruction<(), MemoryError>,
-                     provider_fails: bool,
-                     native_future: bool| {
-            let selections = Arc::clone(&selections);
-            let mappings = Arc::clone(&mappings);
-            crate::service! {
-                storage: storage, scopes: &scopes,
-                select: move |_: &()| {
-                    selections.fetch_add(1, Ordering::SeqCst);
-                    7u8
-                },
-                on_error: move |error: u8| {
-                    assert_eq!(error, 7);
-                    mappings.fetch_add(1, Ordering::SeqCst);
-                    MemoryError::InvalidLayout
-                },
-                run |selected| {
-                    assert_eq!(*selected, 7);
-                    if provider_fails && native_future {
-                        let operation = crate::service! {
-                            future: |receiver: &u8| {
-                                let error = *receiver - 1;
-                                async move { Err::<(), _>(error) }
-                            },
-                            on_error: |error| error + 1,
-                        };
-                        operation?;
-                    } else if provider_fails {
-                        let operation = crate::service! { sync: |receiver: &u8| Err::<(), _>(*receiver), };
-                        operation?;
-                    }
-                    let application: Effect<(), MemoryError> = crate::effect_fail! { error: MemoryError::OwnerLimit, };
-                    application?
-                },
-            }
-        };
         let run = |program: Effect<(), MemoryError>| -> Result<_, MemoryError> {
             Ok(futures_executor::block_on(
                 program.run_with_frames(Arc::new(()), frames.try_clone()?),
             ))
         };
-        let (refused, allocations) =
-            crate::telemetry::counted_test_allocations(|| build(&constrained, true, false));
+        let (refused, allocations) = crate::telemetry::counted_test_allocations(|| {
+            build_service_body_case(&constrained, &scopes, &selections, &mappings, true, false)
+        });
         assert_eq!(allocations, 0);
         assert_eq!(run(refused)?, Exit::Fail(MemoryError::NoSlot));
         assert_eq!(selections.load(Ordering::SeqCst), 0);
@@ -863,7 +870,14 @@ mod storage_tests {
             (false, false, MemoryError::OwnerLimit),
         ] {
             let (program, allocations) = crate::telemetry::counted_test_allocations(|| {
-                build(&storage, provider_fails, native_future)
+                build_service_body_case(
+                    &storage,
+                    &scopes,
+                    &selections,
+                    &mappings,
+                    provider_fails,
+                    native_future,
+                )
             });
             assert_eq!(allocations, 0);
             assert_eq!(run(program)?, Exit::Fail(expected));

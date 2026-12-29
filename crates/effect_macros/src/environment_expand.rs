@@ -72,6 +72,58 @@ impl Selection {
     }
 }
 
+/// Return the identifier when `ty` is an unqualified single-segment type path.
+fn plain_type_ident(ty: &Type) -> Option<&Ident> {
+    if let Type::Path(type_path) = ty
+        && type_path.qself.is_none()
+    {
+        type_path.path.get_ident()
+    } else {
+        None
+    }
+}
+
+/// Merge an explicit `requires(...)` bound onto an existing type parameter or `where` predicate
+/// when possible so generated impl headers avoid `clippy::type_repetition_in_bounds`.
+fn merge_where_predicate(generics: &mut syn::Generics, predicate: WherePredicate) {
+    if let WherePredicate::Type(tp) = predicate {
+        if tp.lifetimes.is_none()
+            && tp.attrs.is_empty()
+            && let Some(ident) = plain_type_ident(&tp.bounded_ty)
+        {
+            if let Some(where_clause) = generics.where_clause.as_mut()
+                && let Some(existing) = where_clause.predicates.iter_mut().find_map(|existing| {
+                    if let WherePredicate::Type(existing_tp) = existing
+                        && existing_tp.lifetimes.is_none()
+                        && plain_type_ident(&existing_tp.bounded_ty) == Some(ident)
+                    {
+                        Some(existing_tp)
+                    } else {
+                        None
+                    }
+                })
+            {
+                existing.bounds.extend(tp.bounds);
+                return;
+            }
+            if let Some(param) = generics
+                .type_params_mut()
+                .find(|param| param.ident == *ident)
+            {
+                param.colon_token.get_or_insert(tp.colon_token);
+                param.bounds.extend(tp.bounds);
+                return;
+            }
+        }
+        generics
+            .make_where_clause()
+            .predicates
+            .push(WherePredicate::Type(tp));
+    } else {
+        generics.make_where_clause().predicates.push(predicate);
+    }
+}
+
 /// Keep original generics and any expressly selected bounds on this implementation.
 fn capability_impl(
     input: &DeriveInput,
@@ -81,8 +133,8 @@ fn capability_impl(
 ) -> TokenStream {
     let name = &input.ident;
     let mut generics = input.generics.clone();
-    if !requires.is_empty() {
-        generics.make_where_clause().predicates.extend(requires);
+    for predicate in requires {
+        merge_where_predicate(&mut generics, predicate);
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {

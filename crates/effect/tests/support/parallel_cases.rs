@@ -15,7 +15,7 @@ struct Input(String); // Shared immutable input, without Clone.
 )]
 /// Run bounded parallel composition scenarios using local fixture backing.
 pub async fn parallel_cases() -> Result<(), fx::memory::MemoryError> {
-    exercise(super::tasks::scope_memory::ScopeMemory::prepare_parallel(8, 4).unwrap()).await
+    exercise(super::tasks::scope_memory::ScopeMemory::prepare_parallel(8, 4)?).await
 }
 
 #[allow(
@@ -26,16 +26,14 @@ pub async fn parallel_cases() -> Result<(), fx::memory::MemoryError> {
 pub async fn parallel_cases_in(
     backing: &'static fx::memory::RegionAllocator<'static>,
 ) -> Result<(), fx::memory::MemoryError> {
-    exercise(super::tasks::scope_memory::ScopeMemory::prepare_in(8, 4, true, backing).unwrap())
-        .await
+    exercise(super::tasks::scope_memory::ScopeMemory::prepare_in(8, 4, true, backing)?).await
 }
 
 async fn exercise(
     scope_memory: super::tasks::scope_memory::ScopeMemory<Payload>,
 ) -> Result<(), fx::memory::MemoryError> {
-    let scope_storage = scope_memory
-        .construction(|_| Payload(Cell::new(Marker::Error)))
-        .unwrap();
+    let scope_storage =
+        scope_memory.construction(|_| Payload(Cell::new(Marker::Error)))?;
     let env = Arc::new(Environment::try_default()?);
     let descriptions: Arc<[_]> = vec![
         {
@@ -56,7 +54,7 @@ async fn exercise(
     for _ in 0..2 {
         // Repeat runs create fresh payloads while sharing descriptions.
         assert_eq!(
-            all.run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone().unwrap())
+            all.run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone()?)
                 .await,
             Exit::Success(
                 (0..count)
@@ -83,7 +81,7 @@ async fn exercise(
     }, };
     assert_eq!(
         values
-            .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone().unwrap())
+            .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone()?)
             .await,
         Exit::Success(
             expected
@@ -103,7 +101,7 @@ async fn exercise(
     }, };
     assert_eq!(
         effect_race! { storage:&scope_storage,execution:&scope_memory.execution,program: left, right: right, }
-            .run_with_frames(Arc::clone(&env),scope_memory.frames.try_clone().unwrap())
+            .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone()?)
             .await,
         Exit::Success(Payload(Cell::new(Marker::Value)))
     );

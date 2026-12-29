@@ -11,7 +11,9 @@ use crate::ffi::{BridgeResult, RegionalHandleTable, map_defect_status, map_memor
 use crate::memory::{
     BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
 };
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, race_futures};
+use crate::runtime::{
+    MandrillRuntimeEnv, MandrillRuntimeInner, race_futures, status_name, u64_to_i64_sat,
+};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{
     Bytes, Memory, MemoryError, MemoryPolicy, PreparedMemory, RegionAllocator, RegionId, RunFrames,
@@ -19,7 +21,7 @@ use effect::memory::{
 use effect::{
     CallbackContention, CallbackDrop, CallbackOverflow, CallbackPubSubOptions, CallbackPublish,
     Cancellation, Deferred, DynamicRunContract, Effect, EffectConstruction, Exit, LibraryDefect,
-    PanicMessageOverflow, Pool, PoolEndStatus, PoolLease, PreparedAtomicRef,
+    LogLevel, PanicMessageOverflow, Pool, PoolEndStatus, PoolLease, PreparedAtomicRef,
     PreparedCallbackPubSub, PreparedCancellation, PreparedChunkPool, PreparedCleanupConfig,
     PreparedCleanupPool, PreparedDeferred, PreparedDeferredError, PreparedFoldPool, PreparedGate,
     PreparedLatch, PreparedPanicConfig, PreparedPanicPool, PreparedPartitionedSemaphore,
@@ -33,6 +35,7 @@ use effect::{
     effect_fail, effect_future, effect_prepare, effect_scope, effect_sync, effect_try_future, pool,
     sink, stream,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::{
     PartitionDemand, frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand,
     prepared_panic_pool_demand, prepared_queue_demand, run_frames_demand,
@@ -43,7 +46,7 @@ use std::mem::align_of;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -126,34 +129,9 @@ fn prepare_cleanup<E: Send + 'static>(
     Ok(PreparedCleanupConfig::new(pool, frames))
 }
 
-struct FlagWaker(AtomicBool);
-
-impl std::task::Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 fn poll_while_woken<F: Future>(mut fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&flag));
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..256 {
-        flag.0.store(false, Ordering::Release);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return Poll::Ready(out),
-            Poll::Pending => {
-                if !flag.0.load(Ordering::Acquire) {
-                    return Poll::Pending;
-                }
-            }
-        }
-    }
-    Poll::Pending
+    let mut cx = Context::from_waker(Waker::noop());
+    fut.as_mut().poll(&mut cx)
 }
 
 fn run_framed_with_optional_timeout<F, T>(
@@ -843,17 +821,50 @@ impl EffectConcurrencyState {
                     .map_err(|e| (map_memory_status(e), "PreparedQueue clone refused"))
             })
             .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))??;
-        let offer = queue
-            .offer_native(move || bytes)
-            .map_err(|(e, _)| (map_memory_status(e), "PreparedQueue offer admission refused"))?;
-        let exit = run_framed_with_optional_timeout(&rt.env, timeout_ms, offer)
-            .map_err(|st| (st, "PreparedQueue offer timed out"))?;
+        let offer = queue.offer_native(move || bytes).map_err(|(e, _)| {
+            let st = map_memory_status(e);
+            if st == MandrillStatus::NoSlot {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::concurrency",
+                    "concurrency.queue.full",
+                    &[
+                        ("queue_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                        ("status", SinkFieldValue::Str(status_name(st))),
+                    ],
+                );
+            }
+            (st, "PreparedQueue offer admission refused")
+        })?;
+        let exit = run_framed_with_optional_timeout(&rt.env, timeout_ms, offer).map_err(|st| {
+            if matches!(st, MandrillStatus::Timeout | MandrillStatus::NoSlot) {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::concurrency",
+                    "concurrency.queue.full",
+                    &[
+                        ("queue_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                        ("status", SinkFieldValue::Str(status_name(st))),
+                    ],
+                );
+            }
+            (st, "PreparedQueue offer timed out")
+        })?;
         match exit {
             Exit::Success(()) => Ok(()),
             Exit::Fail(QueueError::Shutdown) => Err((MandrillStatus::Closed, "PreparedQueue shut down")),
             Exit::Interrupted => Err((MandrillStatus::Cancelled, "PreparedQueue offer interrupted")),
             Exit::Die(d) => Err((map_defect_status(&d), "PreparedQueue offer defect")),
             Exit::FinalizationFailed(_) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Error,
+                    "effect::scope",
+                    "scope.cleanup_failed",
+                    &[
+                        ("op", SinkFieldValue::Str("queue_offer")),
+                        ("resource_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                    ],
+                );
                 Err((MandrillStatus::InternalDefect, "PreparedQueue offer finalization failed"))
             }
         }
@@ -2409,6 +2420,15 @@ impl EffectConcurrencyState {
             Exit::Interrupted => return Err((MandrillStatus::Cancelled, "Pool acquire interrupted")),
             Exit::Die(d) => return Err((map_defect_status(&d), "Pool acquire defect")),
             Exit::FinalizationFailed(_) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Error,
+                    "effect::scope",
+                    "scope.cleanup_failed",
+                    &[
+                        ("op", SinkFieldValue::Str("pool_acquire")),
+                        ("resource_id", SinkFieldValue::I64(u64_to_i64_sat(id))),
+                    ],
+                );
                 return Err((MandrillStatus::InternalDefect, "Pool acquire finalization failed"));
             }
         };
@@ -2910,9 +2930,12 @@ where
             environment: run_env,
         }
         .map_err(|e| (map_memory_status(e), "PreparedAtomicRef swap admission refused"))?;
-        let output =
-            run_framed_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
-                .map_err(|st| (st, "PreparedAtomicRef swap stalled"))?;
+        let output = run_framed_with_optional_timeout(
+            env,
+            u64::from(env.policy.teardown_drain_timeout_ms),
+            effect_prepare! { run; invocation: inv, },
+        )
+        .map_err(|st| (st, "PreparedAtomicRef swap stalled"))?;
         let leased = output
             .map(|exit| extract_graph_exit(exit, "PreparedAtomicRef swap failed"))
             .map_err(|_| {
@@ -3172,9 +3195,12 @@ where
             environment: Arc::new(SubRefReadEnv { reference }),
         }
         .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef read refused"))?;
-        let output =
-            run_framed_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
-                .map_err(|st| (st, "PreparedSubscriptionRef read stalled"))?;
+        let output = run_framed_with_optional_timeout(
+            env,
+            u64::from(env.policy.teardown_drain_timeout_ms),
+            effect_prepare! { run; invocation: inv, },
+        )
+        .map_err(|st| (st, "PreparedSubscriptionRef read stalled"))?;
         let leased = output
             .map(|exit| extract_graph_exit(exit, "PreparedSubscriptionRef read failed"))
             .map_err(|_| {
@@ -3736,7 +3762,7 @@ fn spawn_managed_pool(
     let finish_fn: fn(DoneDrop) = |(env, d)| {
         let _ = env.complete_deferred_now(&d, Exit::Success(()));
     };
-    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(&rt.env),
         crate::event_ring::InFlightMeta {
@@ -3766,7 +3792,19 @@ fn spawn_managed_pool(
             Exit::Fail(st) => st,
             Exit::Interrupted => MandrillStatus::Cancelled,
             Exit::Die(d) => map_defect_status(&d),
-            Exit::FinalizationFailed(_) | Exit::Success(()) => MandrillStatus::Closed,
+            Exit::FinalizationFailed(_) => {
+                env_for_err.otel_emit_borrowed(
+                    LogLevel::Error,
+                    "effect::scope",
+                    "scope.cleanup_failed",
+                    &[
+                        ("op", SinkFieldValue::Str("pool_scope_exit")),
+                        ("resource_id", SinkFieldValue::I64(0)),
+                    ],
+                );
+                MandrillStatus::Closed
+            }
+            Exit::Success(()) => MandrillStatus::Closed,
         };
         let _ = env_for_err.complete_deferred_now(&ready_err, Exit::Fail(err_st));
     });

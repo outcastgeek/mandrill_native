@@ -87,54 +87,66 @@ fn validated_content_type_retains_wire_values_and_singleton_validation()
     ));
     Ok(())
 }
+/// Drive an asynchronous contract test on an explicit current-thread Tokio reactor.
+fn run_async<T>(
+    future: impl std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(future)
+}
+
 /// Typed fields reject duplicates, malformed percent escapes and incompatible body owners.
-#[tokio::test]
-async fn typed_input_and_native_escape_ownership() -> Result<(), Box<dyn std::error::Error>> {
-    let scalar = Scalar::new(
-        |raw| {
-            raw.parse::<u64>()
-                .map_err(|_| ServerError::Invalid("number".into()))
-        },
-        |value: &u64| Ok(value.to_string()),
-    );
-    let field = Field::new(FieldSource::Query, "id", bounds(), scalar);
-    let repeated = request(http::Method::GET, "/?id=7&id=8", &[], Body::empty())?;
-    assert!(matches!(
-        field.required(&repeated, None),
-        Err(ServerError::Duplicate(_))
-    ));
-    let malformed = request(http::Method::GET, "/?id=%GG", &[], Body::empty())?;
-    assert!(field.required(&malformed, None).is_err());
-    let native = request(http::Method::POST, "/", &[], Body::from("coffee"))?;
-    let moved = native
-        .with_native_body(|body| async move {
-            body.collect()
-                .await
-                .map(http_body_util::Collected::to_bytes)
-                .map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))
-        })
-        .await?;
-    assert_eq!(moved, bytes::Bytes::from_static(b"coffee"));
-    assert!(matches!(
-        native
-            .read_bytes(BodyLimit::new(NonZeroUsize::MIN.saturating_add(15)))
-            .await,
-        Err(ServerError::BodyClaimed)
-    ));
-    let limited = request(http::Method::POST, "/", &[], Body::from("coffee"))?;
-    assert!(matches!(
-        limited
-            .read_bytes(BodyLimit::new(NonZeroUsize::MIN.saturating_add(1)))
-            .await,
-        Err(ServerError::Limit(_))
-    ));
-    Ok(())
+#[test]
+fn typed_input_and_native_escape_ownership() -> Result<(), Box<dyn std::error::Error>> {
+    run_async(async {
+        let scalar = Scalar::new(
+            |raw| {
+                raw.parse::<u64>()
+                    .map_err(|_| ServerError::Invalid("number".into()))
+            },
+            |value: &u64| Ok(value.to_string()),
+        );
+        let field = Field::new(FieldSource::Query, "id", bounds(), scalar);
+        let repeated = request(http::Method::GET, "/?id=7&id=8", &[], Body::empty())?;
+        assert!(matches!(
+            field.required(&repeated, None),
+            Err(ServerError::Duplicate(_))
+        ));
+        let malformed = request(http::Method::GET, "/?id=%GG", &[], Body::empty())?;
+        assert!(field.required(&malformed, None).is_err());
+        let native = request(http::Method::POST, "/", &[], Body::from("coffee"))?;
+        let moved = native
+            .with_native_body(|body| async move {
+                body.collect()
+                    .await
+                    .map(http_body_util::Collected::to_bytes)
+                    .map_err(|error| ServerError::Transport(effect::Defect::new(error.to_string())))
+            })
+            .await?;
+        assert_eq!(moved, bytes::Bytes::from_static(b"coffee"));
+        assert!(matches!(
+            native
+                .read_bytes(BodyLimit::new(NonZeroUsize::MIN.saturating_add(15)))
+                .await,
+            Err(ServerError::BodyClaimed)
+        ));
+        let limited = request(http::Method::POST, "/", &[], Body::from("coffee"))?;
+        assert!(matches!(
+            limited
+                .read_bytes(BodyLimit::new(NonZeroUsize::MIN.saturating_add(1)))
+                .await,
+            Err(ServerError::Limit(_))
+        ));
+        Ok(())
+    })
 }
 /// Negotiation exclusions and conditional HEAD avoid invoking lazy renderers.
-#[tokio::test]
+#[test]
 #[allow(clippy::too_many_lines)]
-async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn std::error::Error>>
-{
+fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    run_async(async {
     let calls = Arc::new(AtomicUsize::new(0));
     let rendered = calls.clone();
     let head = request(
@@ -289,10 +301,12 @@ async fn negotiation_and_preconditions_before_rendering() -> Result<(), Box<dyn 
         matches!(prepared,Exit::Success(ref prepared) if prepared.response.status()==http::StatusCode::NOT_ACCEPTABLE)
     );
     Ok(())
+    })
 }
 /// A writer cannot advance before pull; dropping its committed native body signals disconnect.
-#[tokio::test]
-async fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::error::Error>> {
+    run_async(async {
     let request = request(http::Method::GET, "/", &[], Body::empty())?;
     let completion = crate::BodyCompletion::new(request.cancellation().try_clone()?);
     let (mut body, writer, _) = crate::body::channel::<ServerError, ()>(
@@ -372,6 +386,7 @@ async fn first_byte_backpressure_and_disconnect() -> Result<(), Box<dyn std::err
     assert!(request.cancellation().is_requested());
     assert_eq!(cleaned.load(Ordering::SeqCst), 1);
     Ok(())
+    })
 }
 /// SSE framing and resume cursor limits use the same explicit native field policy.
 #[test]

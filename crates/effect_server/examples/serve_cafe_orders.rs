@@ -12,7 +12,6 @@
 //! The supplied record catalog projects `R = ()` and `Infallible` explicitly into the café's
 //! request environment/error channel; absence and authorization remain separate domain failures.
 
-#[allow(clippy::redundant_pub_crate)]
 #[path = "../../effect/examples/support/program_memory.rs"]
 mod program_memory;
 
@@ -194,8 +193,7 @@ fn health_endpoint() -> Endpoint<CafeError, Cafe> {
     endpoint! {effect(health_reply())}
 }
 /// Record safe method metadata in the selected request span before endpoint work.
-#[allow(clippy::needless_pass_by_value)]
-fn begin_request(request: Request) -> Effect<(), CafeError, Cafe> {
+fn begin_request(request: &Request) -> Effect<(), CafeError, Cafe> {
     otel! {
         event; name: "cafe.request.started",
         attributes: vec![effect_otel::KeyValue::new(
@@ -205,10 +203,8 @@ fn begin_request(request: Request) -> Effect<(), CafeError, Cafe> {
     }
 }
 /// Borrow the original outcome only while selecting owned telemetry; release remains awaited.
-#[allow(clippy::needless_pass_by_value)]
 fn record_request_outcome(
-    _request: Request,
-    outcome: effect::PrimaryOutcomeRef<'_, CafeError>,
+    outcome: &effect::PrimaryOutcomeRef<'_, CafeError>,
 ) -> effect::Release<CafeError, Cafe> {
     let status = match outcome {
         effect::PrimaryOutcomeRef::Succeeded => "succeeded",
@@ -231,7 +227,7 @@ pub(crate) fn describe(
     host: HostPolicy,
 ) -> Result<Server<CafeError, Cafe>, ServerError> {
     let health = registered! { endpoint:health_endpoint(), name:"cafe-health", summary:"Can the café accept requests?", allow_anonymous:true };
-    let policy = pipeline! { set_header(http::HeaderName::from_static("x-cafe"),http::HeaderValue::from_static("neighborhood")); before |request| {begin_request(request)?;} on_exit(record_request_outcome); };
+    let policy = pipeline! { set_header(http::HeaderName::from_static("x-cafe"),http::HeaderValue::from_static("neighborhood")); before |request| {begin_request(&request)?;} on_exit(|_request, outcome| record_request_outcome(&outcome)); };
     let orders = router! {pipe_through:policy, on_error(error_reply); get(order_route()?,get_order); get("/health",health);};
     let cafe_routes = routes! {include(orders);};
     let binding = server! {

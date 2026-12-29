@@ -1780,6 +1780,59 @@ mod preflight_tests {
     #[test]
     fn publication_preflight_missing_link_refuses_before_commit_and_preserves_hub()
     -> Result<(), String> {
+        let (_memory, _panics, hub) = prepare_preflight_hub()?;
+        let mut subscription = checked(hub.subscribe())?;
+        let seeded = checked(checked(hub.admit_publication())?.publish_committed(8, |_| ()))?;
+        assert_eq!(seeded.delivered, 1);
+        assert_eq!(seeded.dropped, 0);
+        let original = checked(hub.current())?;
+        assert_eq!(hub.hub.publishers.active(), 0);
+
+        let mut publication = checked(hub.admit_publication())?;
+        assert_eq!(publication.scratch.get().links.len(), 3);
+        let removed = publication
+            .scratch
+            .get()
+            .links
+            .pop()
+            .ok_or_else(|| "required preclaimed link is missing from the fixture".to_owned())?;
+        drop(removed);
+        let callbacks = AtomicUsize::new(0);
+        let result = publication.publish_committed(9, |_| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            result,
+            Err(PubSubError::Memory(MemoryError::UnsupportedRunContract))
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(hub.hub.publishers.active(), 0);
+        assert_preflight_hub_preserved(&hub, &subscription, &original);
+        // The original committed payload occupies one of three physical cells.
+        // Both remaining cells must be available again after refused publication.
+        let first = checked(hub.hub.payloads.reserve())?;
+        let second = checked(hub.hub.payloads.reserve())?;
+        assert!(matches!(
+            hub.hub.payloads.reserve(),
+            Err(MemoryError::NoSlot)
+        ));
+        drop(first);
+        drop(second);
+        assert!(subscription.close_now());
+        drop(subscription);
+        drop(original);
+        drop(hub);
+        Ok(())
+    }
+
+    fn prepare_preflight_hub() -> Result<
+        (
+            crate::memory::PreparedMemory<'static>,
+            crate::PreparedPanicPool,
+            PreparedPubSub<u8>,
+        ),
+        String,
+    > {
         let region = RegionId(0);
         let bytes = Bytes::new(256 * 1024);
         let partitions = [Partition {
@@ -1814,83 +1867,52 @@ mod preflight_tests {
             &panics,
             7_u8,
         ))?;
-        let mut subscription = checked(hub.subscribe())?;
-        let seeded = checked(checked(hub.admit_publication())?.publish_committed(8, |_| ()))?;
-        assert_eq!(seeded.delivered, 1);
-        assert_eq!(seeded.dropped, 0);
-        let original = checked(hub.current())?;
-        assert_eq!(hub.hub.publishers.active(), 0);
+        Ok((memory, panics, hub))
+    }
 
-        let mut publication = checked(hub.admit_publication())?;
-        assert_eq!(publication.scratch.get().links.len(), 3);
-        let removed = publication
-            .scratch
-            .get()
-            .links
-            .pop()
-            .ok_or_else(|| "required preclaimed link is missing from the fixture".to_owned())?;
-        drop(removed);
-        let callbacks = AtomicUsize::new(0);
-        let result = publication.publish_committed(9, |_| {
-            callbacks.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(
-            result,
-            Err(PubSubError::Memory(MemoryError::UnsupportedRunContract))
+    fn assert_preflight_hub_preserved(
+        hub: &PreparedPubSub<u8>,
+        subscription: &PreparedSubscription<u8>,
+        original: &PreparedPayloadView<u8>,
+    ) {
+        let state = hub
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.closed);
+        assert!(
+            state
+                .current
+                .as_ref()
+                .is_some_and(|value| value.same_payload(original))
         );
-        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-        assert_eq!(hub.hub.publishers.active(), 0);
-        {
-            let state = hub
-                .hub
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(!state.closed);
-            assert!(
-                state
-                    .current
-                    .as_ref()
-                    .is_some_and(|value| value.same_payload(&original))
-            );
-            assert_eq!(state.history.len(), 1);
-            assert!(
-                state
-                    .history
-                    .iter()
-                    .all(|value| value.same_payload(&original))
-            );
-            assert_eq!(state.subscribers.len(), 1);
-            assert!(
-                state
-                    .subscribers
-                    .as_slice()
-                    .iter()
-                    .all(|entry| entry.dropped == 0)
-            );
-            let buffer = subscription
-                .subscriber
-                .buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(buffer.len(), 1);
-            assert!(buffer.iter().all(|value| value.same_payload(&original)));
-        }
-        // The original committed payload occupies one of three physical cells.
-        // Both remaining cells must be available again after refused publication.
-        let first = checked(hub.hub.payloads.reserve())?;
-        let second = checked(hub.hub.payloads.reserve())?;
-        assert!(matches!(
-            hub.hub.payloads.reserve(),
-            Err(MemoryError::NoSlot)
-        ));
-        drop(first);
-        drop(second);
-        assert!(subscription.close_now());
-        drop(subscription);
-        drop(original);
-        drop(hub);
-        Ok(())
+        assert_eq!(state.history.len(), 1);
+        assert!(
+            state
+                .history
+                .iter()
+                .all(|value| value.same_payload(original))
+        );
+        assert_eq!(state.subscribers.len(), 1);
+        assert!(
+            state
+                .subscribers
+                .as_slice()
+                .iter()
+                .all(|entry| entry.dropped == 0)
+        );
+        drop(state);
+        let buffer = subscription
+            .subscriber
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let len = buffer.len();
+        let all_match = buffer.iter().all(|value| value.same_payload(original));
+        drop(buffer);
+        assert_eq!(len, 1);
+        assert!(all_match);
     }
 
     /// Test value that panics when publication retires it.
@@ -2110,12 +2132,12 @@ mod preflight_tests {
         }));
         assert!(
             space
-                .poll(&mut std::task::Context::from_waker(&space_waker))
+                .poll(&std::task::Context::from_waker(&space_waker))
                 .is_pending()
         );
         assert!(
             changed
-                .poll(&mut std::task::Context::from_waker(&changed_waker))
+                .poll(&std::task::Context::from_waker(&changed_waker))
                 .is_pending()
         );
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

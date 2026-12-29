@@ -1491,6 +1491,6 @@ impl<A: Send + 'static, E: Send + 'static, R: HasTracer + HasClock + Send + Sync
 mod prepared_log_tests;
 
 #[cfg(test)]
-pub(crate) fn counted_test_allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
+pub fn counted_test_allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
     prepared_log_tests::counted_allocations(run)
 }

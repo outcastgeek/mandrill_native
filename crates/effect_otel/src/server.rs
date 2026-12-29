@@ -8,16 +8,20 @@
 //! This module neither consumes a request body nor constructs an axum/Effect runtime.
 
 use crate::signals::SharedSignalRecord;
-use crate::{HasOtel, NativeError, Otel, OtelContext, Propagation};
+use crate::{HasOtel, NativeError, Otel, OtelBackend, OtelContext, Propagation};
 use crate::{effect_future, effect_sync, effect_try_sync, otel};
-use effect::memory::{ErasedSharedFrame, FramePool, MemoryError};
-use effect::{Clock, Effect, EffectConstruction, Exit, PrimaryOutcomeRef, SpanOutcome};
+use effect::memory::{ErasedSharedFrame, FramePool, MemoryError, MetadataLock};
+use effect::{
+    Clock, Effect, EffectConstruction, Exit, PrimaryOutcomeRef, SpanOutcome, TraceContext,
+};
 use effect::{effect, service};
 use effect_server::server;
 use effect_server::{BodyOutcome, Request, RequestCompletion, Server};
+use opentelemetry::KeyValue;
 use opentelemetry::propagation::{Extractor, Injector};
 use std::alloc::Layout;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Borrowed native HTTP carrier; no request/header payload is duplicated.
@@ -111,6 +115,353 @@ struct IncomingContext {
     /// Detached native propagation identity produced by the selected parser.
     context: OtelContext,
 }
+
+/// Structured HTTP request lifecycle phase for framed child-span instrumentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestPhase {
+    /// Request ingress, routing, and header validation.
+    Ingress,
+    /// Authentication, session verification, and authorization.
+    Auth,
+    /// Endpoint handler execution.
+    Handler,
+    /// Response body streaming and flush delivery.
+    BodyStream,
+}
+
+impl RequestPhase {
+    /// Canonical lowercase phase label recorded on `http.request.phase` without allocation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Auth => "auth",
+            Self::Handler => "handler",
+            Self::BodyStream => "body_stream",
+        }
+    }
+
+    /// Canonical child span name for this phase without heap `String` allocation.
+    #[must_use]
+    pub const fn span_name(self) -> &'static str {
+        match self {
+            Self::Ingress => "http.phase.ingress",
+            Self::Auth => "http.phase.auth",
+            Self::Handler => "http.phase.handler",
+            Self::BodyStream => "http.phase.body_stream",
+        }
+    }
+}
+
+/// OpenTelemetry HTTP semantic convention and request-phase attribute key constants.
+pub mod phase_attr {
+    /// Request phase identifier (`"ingress"`, `"auth"`, `"handler"`, `"body_stream"`).
+    pub const PHASE: &str = "http.request.phase";
+    /// Matched HTTP route template (e.g. `"/users/:id"`).
+    pub const HTTP_ROUTE: &str = "http.route";
+    /// HTTP response status code (`i64`, e.g. `200`, `404`, `500`).
+    pub const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
+    /// Encoded response body size in bytes (`i64`).
+    pub const HTTP_RESPONSE_BODY_SIZE: &str = "http.response.body.size";
+    /// Time-to-first-byte duration in milliseconds (`f64`).
+    pub const HTTP_RESPONSE_TTFB_MS: &str = "http.response.ttfb_ms";
+    /// Whether the client disconnected before response body completion (`bool`).
+    pub const HTTP_CLIENT_DISCONNECTED: &str = "http.client.disconnected";
+    /// Final body delivery state (`"open"`, `"completed"`, `"disconnected"`, `"failed"`).
+    pub const HTTP_BODY_OUTCOME: &str = "http.response.body.outcome";
+}
+
+/// Static or shared route template label avoiding per-request heap `String` allocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteLabel {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl RouteLabel {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    fn to_key_value(&self) -> KeyValue {
+        match self {
+            Self::Static(s) => KeyValue::new(phase_attr::HTTP_ROUTE, *s),
+            Self::Shared(s) => KeyValue::new(phase_attr::HTTP_ROUTE, s.as_ref().to_owned()),
+        }
+    }
+}
+
+/// Atomic per-request HTTP response metadata stored lazily as a `Request` extension.
+#[derive(Clone)]
+struct RequestTelemetrySlot {
+    inner: Arc<RequestTelemetryData>,
+}
+
+struct RequestTelemetryData {
+    route: MetadataLock<Option<RouteLabel>>,
+    status_code: AtomicU16,
+    encoded_body_bytes: AtomicU64,
+    has_body_bytes: AtomicBool,
+    ttfb_nanos: AtomicU64,
+    has_ttfb: AtomicBool,
+    client_disconnected: AtomicBool,
+}
+
+impl RequestTelemetrySlot {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(RequestTelemetryData {
+                route: MetadataLock::new(None),
+                status_code: AtomicU16::new(0),
+                encoded_body_bytes: AtomicU64::new(0),
+                has_body_bytes: AtomicBool::new(false),
+                ttfb_nanos: AtomicU64::new(0),
+                has_ttfb: AtomicBool::new(false),
+                client_disconnected: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> RequestTelemetrySnapshot {
+        let route = self.inner.route.with(|slot| slot.clone());
+        let raw_status = self.inner.status_code.load(Ordering::Acquire);
+        let status_code = (raw_status != 0).then_some(raw_status);
+        let encoded_body_bytes = self
+            .inner
+            .has_body_bytes
+            .load(Ordering::Acquire)
+            .then(|| self.inner.encoded_body_bytes.load(Ordering::Acquire));
+        let ttfb = self
+            .inner
+            .has_ttfb
+            .load(Ordering::Acquire)
+            .then(|| Duration::from_nanos(self.inner.ttfb_nanos.load(Ordering::Acquire)));
+        let client_disconnected = self.inner.client_disconnected.load(Ordering::Acquire);
+        RequestTelemetrySnapshot {
+            route,
+            status_code,
+            encoded_body_bytes,
+            ttfb,
+            client_disconnected,
+        }
+    }
+}
+
+/// Snapshot of recorded per-request HTTP response telemetry.
+#[derive(Clone, Default)]
+struct RequestTelemetrySnapshot {
+    route: Option<RouteLabel>,
+    status_code: Option<u16>,
+    encoded_body_bytes: Option<u64>,
+    ttfb: Option<Duration>,
+    client_disconnected: bool,
+}
+
+/// Lazily obtain or install the atomic per-request telemetry extension on `request`.
+fn request_telemetry_slot(request: &Request) -> RequestTelemetrySlot {
+    if let Some(existing) =
+        request.with_extensions(|ext| ext.get::<RequestTelemetrySlot>().cloned())
+    {
+        return existing;
+    }
+    let created = RequestTelemetrySlot::new();
+    match request.try_insert_extension(created.clone()) {
+        Ok(()) => created,
+        Err(_) => request
+            .with_extensions(|ext| ext.get::<RequestTelemetrySlot>().cloned())
+            .unwrap_or(created),
+    }
+}
+
+/// Record a static matched `http.route` pattern on `request` with zero heap `String` allocation.
+pub fn record_http_route(request: &Request, route: &'static str) {
+    let slot = request_telemetry_slot(request);
+    slot.inner.route.with(|r| *r = Some(RouteLabel::Static(route)));
+}
+
+/// Record a shared matched `http.route` pattern on `request`.
+pub fn record_http_route_shared(request: &Request, route: Arc<str>) {
+    let slot = request_telemetry_slot(request);
+    slot.inner.route.with(|r| *r = Some(RouteLabel::Shared(route)));
+}
+
+/// Record `http.response.status_code` on `request` via a lock-free atomic store.
+pub fn record_response_status(request: &Request, status_code: u16) {
+    let slot = request_telemetry_slot(request);
+    slot.inner.status_code.store(status_code, Ordering::Release);
+}
+
+/// Record encoded response body size in bytes on `request` via lock-free atomic stores.
+pub fn record_encoded_body_size(request: &Request, bytes: u64) {
+    let slot = request_telemetry_slot(request);
+    slot.inner.encoded_body_bytes.store(bytes, Ordering::Release);
+    slot.inner.has_body_bytes.store(true, Ordering::Release);
+}
+
+/// Record response time-to-first-byte (`TTFB`) duration on `request` via lock-free atomic stores.
+pub fn record_ttfb(request: &Request, ttfb: Duration) {
+    let slot = request_telemetry_slot(request);
+    let nanos = u64::try_from(ttfb.as_nanos()).unwrap_or(u64::MAX);
+    slot.inner.ttfb_nanos.store(nanos, Ordering::Release);
+    slot.inner.has_ttfb.store(true, Ordering::Release);
+}
+
+/// Mark that the HTTP client disconnected before response delivery completed.
+pub fn record_client_disconnect(request: &Request) {
+    let slot = request_telemetry_slot(request);
+    slot.inner.client_disconnected.store(true, Ordering::Release);
+}
+
+/// Framed lazy Effect recording `http.response.status_code`, optional encoded body size,
+/// and optional TTFB both on `request` extensions and directly onto the active request span.
+pub fn record_response_metadata_in<E, R>(
+    storage: &EffectConstruction<R, E>,
+    request: Request,
+    status_code: u16,
+    encoded_body_bytes: Option<u64>,
+    ttfb: Option<Duration>,
+) -> Effect<(), E, R>
+where
+    E: Send + 'static,
+    R: HasOtel + Send + Sync + 'static,
+{
+    effect_future! {
+        exit_with_context;
+        storage: storage,
+        body: move |env: Arc<R>, native| {
+            record_response_status(&request, status_code);
+            if let Some(bytes) = encoded_body_bytes {
+                record_encoded_body_size(&request, bytes);
+            }
+            if let Some(dur) = ttfb {
+                record_ttfb(&request, dur);
+            }
+            if let Ok(trace) = native.trace() {
+                flush_request_telemetry_to_span(env.otel(), trace, &request);
+            }
+            std::future::ready(Exit::Success(()))
+        },
+    }
+}
+
+/// Wrap an HTTP request lifecycle phase (`ingress`, `auth`, `handler`, `body_stream`) in a
+/// framed child span carrying `http.request.phase` and automatic `Exit` classification.
+pub fn phase_span_in<A, E, R>(
+    storage: &EffectConstruction<R, E>,
+    phase: RequestPhase,
+    target: &'static str,
+    attributes: impl Into<Arc<[KeyValue]>>,
+    program: Effect<A, E, R>,
+) -> Effect<A, E, R>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+    R: HasOtel + Send + Sync + 'static,
+{
+    let extra: Arc<[KeyValue]> = attributes.into();
+    let phase_kv = KeyValue::new(phase_attr::PHASE, phase.as_str());
+    let attrs: Arc<[KeyValue]> = match extra.as_ref() {
+        [] => Arc::from([phase_kv]),
+        [k0] => Arc::from([phase_kv, k0.clone()]),
+        [k0, k1] => Arc::from([phase_kv, k0.clone(), k1.clone()]),
+        [k0, k1, k2] => Arc::from([phase_kv, k0.clone(), k1.clone(), k2.clone()]),
+        [k0, k1, k2, k3] => Arc::from([phase_kv, k0.clone(), k1.clone(), k2.clone(), k3.clone()]),
+        [k0, k1, k2, k3, k4] => Arc::from([
+            phase_kv,
+            k0.clone(),
+            k1.clone(),
+            k2.clone(),
+            k3.clone(),
+            k4.clone(),
+        ]),
+        [k0, k1, k2, k3, k4, k5] => Arc::from([
+            phase_kv,
+            k0.clone(),
+            k1.clone(),
+            k2.clone(),
+            k3.clone(),
+            k4.clone(),
+            k5.clone(),
+        ]),
+        [k0, k1, k2, k3, k4, k5, k6] => Arc::from([
+            phase_kv,
+            k0.clone(),
+            k1.clone(),
+            k2.clone(),
+            k3.clone(),
+            k4.clone(),
+            k5.clone(),
+            k6.clone(),
+        ]),
+        [k0, k1, k2, k3, k4, k5, k6, k7] => Arc::from([
+            phase_kv,
+            k0.clone(),
+            k1.clone(),
+            k2.clone(),
+            k3.clone(),
+            k4.clone(),
+            k5.clone(),
+            k6.clone(),
+            k7.clone(),
+        ]),
+        many => Arc::from_iter(core::iter::once(phase_kv).chain(many.iter().cloned())),
+    };
+    otel! {
+        child_span;
+        storage: storage,
+        name: phase.span_name(),
+        target: target,
+        kind: opentelemetry::trace::SpanKind::Internal,
+        attributes: attrs,
+        effect: program,
+    }
+}
+
+/// Flush recorded per-request HTTP response metadata onto the live server span before close.
+fn flush_request_telemetry_to_span(backend: &OtelBackend, trace: &TraceContext, request: &Request) {
+    let Some(span_id) = trace.span.as_ref() else {
+        return;
+    };
+    let Some(slot) = request.with_extensions(|ext| ext.get::<RequestTelemetrySlot>().cloned())
+    else {
+        return;
+    };
+    let snap = slot.snapshot();
+    if let Some(route) = snap.route.as_ref() {
+        let _ = backend.set_span_attribute(span_id, &route.to_key_value());
+    }
+    if let Some(code) = snap.status_code {
+        let _ = backend.set_span_attribute(
+            span_id,
+            &KeyValue::new(phase_attr::HTTP_RESPONSE_STATUS_CODE, i64::from(code)),
+        );
+    }
+    if let Some(bytes) = snap.encoded_body_bytes {
+        let _ = backend.set_span_attribute(
+            span_id,
+            &KeyValue::new(
+                phase_attr::HTTP_RESPONSE_BODY_SIZE,
+                i64::try_from(bytes).unwrap_or(i64::MAX),
+            ),
+        );
+    }
+    if let Some(ttfb) = snap.ttfb {
+        let _ = backend.set_span_attribute(
+            span_id,
+            &KeyValue::new(phase_attr::HTTP_RESPONSE_TTFB_MS, ttfb.as_secs_f64() * 1000.0),
+        );
+    }
+    if snap.client_disconnected {
+        let _ = backend.set_span_attribute(
+            span_id,
+            &KeyValue::new(phase_attr::HTTP_CLIENT_DISCONNECTED, true),
+        );
+    }
+}
+
 /// Private per-request span observation, retained beyond native body completion.
 #[derive(Clone)]
 struct ActiveRequest {
@@ -414,6 +765,21 @@ impl<E: Send + 'static, R: HasOtel + Send + Sync + 'static> RequestHooks<E, R> {
         })
     }
 
+    /// Wrap an HTTP request lifecycle phase (`ingress`, `auth`, `handler`, `body_stream`) in a
+    /// framed child span using these hooks' retained `EffectConstruction` storage.
+    pub fn phase_span<A>(
+        &self,
+        phase: RequestPhase,
+        target: &'static str,
+        attributes: impl Into<Arc<[KeyValue]>>,
+        program: Effect<A, E, R>,
+    ) -> Effect<A, E, R>
+    where
+        A: Send + 'static,
+    {
+        phase_span_in(&self.storage, phase, target, attributes, program)
+    }
+
     /// Map a checked composition refusal through the same selected request policy.
     #[must_use]
     pub fn map_error(&self, error: NativeError) -> E {
@@ -686,7 +1052,22 @@ where
     trace_request_with_parent_in(storage, request, parent, name, attributes, complete_request)
 }
 
-/// Capture active span context and clock origin into `request` extensions, framed in `storage`.
+/// Sample the environment clock and its service identity for elapsed-duration accounting.
+fn capture_clock<R: HasOtel>(env: &R) -> (Option<Duration>, Option<usize>) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let clock = env.clock();
+        (clock.now(), clock_origin(clock))
+    })) {
+        Ok((now, origin)) => (Some(now), Some(origin)),
+        Err(panic) => {
+            env.otel().record_failure(effect::Defect::from_panic(panic));
+            (None, None)
+        }
+    }
+}
+
+/// Capture active span context and clock origin into `request` extensions, execute
+/// `complete_request`, and flush recorded HTTP telemetry onto the live server span before close.
 fn capture_active_request_in<E, R>(
     storage: &EffectConstruction<R, E>,
     request: Request,
@@ -696,50 +1077,44 @@ where
     E: Send + 'static,
     R: HasOtel + Send + Sync + 'static,
 {
-    let inner_storage = match storage.try_clone() {
-        Ok(storage) => storage,
-        Err(error) => return Effect::construction_refused(storage, error),
-    };
-    let capture = effect_future! {
+    effect_future! {
         exit_with_context;
         storage: storage,
         body: move |env: Arc<R>, native| {
-            let exit = match native.trace() {
-                Ok(trace) => match env.otel().current_otel_context(trace) {
-                    Ok(context) => {
-                        let (started, clock_origin) = match std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| {
-                                let clock = env.clock();
-                                (clock.now(), clock_origin(clock))
-                            }),
-                        ) {
-                            Ok((now, origin)) => (Some(now), Some(origin)),
-                            Err(panic) => {
-                                env.otel().record_failure(effect::Defect::from_panic(panic));
-                                (None, None)
+            let cloned_complete = complete_request.try_clone_recipe();
+            let cloned_request = request.try_clone();
+            async move {
+                let complete = match cloned_complete {
+                    Ok(complete) => complete,
+                    Err(error) => return Exit::Die(effect::Defect::from(error)),
+                };
+                let req = match cloned_request {
+                    Ok(req) => req,
+                    Err(error) => return Exit::Die(effect::Defect::from(error)),
+                };
+                let trace_snapshot = match native.trace() {
+                    Ok(trace) => {
+                        match env.otel().current_otel_context(trace) {
+                            Ok(context) => {
+                                let (started, clock_origin) = capture_clock(env.as_ref());
+                                req.insert_extension(ActiveRequest {
+                                    context,
+                                    started,
+                                    clock_origin,
+                                });
                             }
-                        };
-                        request.insert_extension(ActiveRequest {
-                            context,
-                            started,
-                            clock_origin,
-                        });
-                        Exit::Success(())
+                            Err(defect) => return Exit::Die(defect),
+                        }
+                        trace.try_clone().ok()
                     }
-                    Err(defect) => Exit::Die(defect),
-                },
-                Err(error) => Exit::Die(effect::Defect::from(error)),
-            };
-            std::future::ready(exit)
-        },
-    };
-    effect! {
-        bind;
-        storage: storage,
-        program: capture,
-        body: move |()| match complete_request.try_clone_recipe() {
-            Ok(complete) => complete,
-            Err(error) => Effect::construction_refused(&inner_storage, error),
+                    Err(error) => return Exit::Die(effect::Defect::from(error)),
+                };
+                let exit = native.run(complete, Arc::clone(&env)).await;
+                if let Some(trace) = trace_snapshot {
+                    flush_request_telemetry_to_span(env.otel(), &trace, &req);
+                }
+                exit
+            }
         },
     }
 }
@@ -873,17 +1248,51 @@ pub struct RequestObservation {
     pub body: BodyOutcome,
     /// Whether the native response headers were committed.
     pub committed: bool,
+    /// Optional matched HTTP route template (`http.route`).
+    route: Option<RouteLabel>,
+    /// Recorded HTTP response status code (`http.response.status_code`).
+    pub status_code: Option<u16>,
+    /// Recorded encoded response body size in bytes (`http.response.body.size`).
+    pub encoded_body_bytes: Option<u64>,
+    /// Recorded response time-to-first-byte (`TTFB`).
+    pub ttfb: Option<Duration>,
+    /// Whether the client disconnected before response body completion.
+    pub client_disconnected: bool,
+}
+
+impl RequestObservation {
+    /// Borrow the recorded matched HTTP route template (`http.route`), if set.
+    #[must_use]
+    pub fn http_route(&self) -> Option<&str> {
+        self.route.as_ref().map(RouteLabel::as_str)
+    }
+
+    /// Return the recorded time-to-first-byte in milliseconds, if captured.
+    #[must_use]
+    pub fn ttfb_ms(&self) -> Option<f64> {
+        self.ttfb.map(|dur| dur.as_secs_f64() * 1000.0)
+    }
+
+    /// Canonical static label for [`Self::body`] (`"open"`, `"completed"`, `"disconnected"`, `"failed"`).
+    #[must_use]
+    pub const fn body_outcome_str(&self) -> &'static str {
+        match self.body {
+            BodyOutcome::Open => "open",
+            BodyOutcome::Completed => "completed",
+            BodyOutcome::Disconnected => "disconnected",
+            BodyOutcome::Failed => "failed",
+        }
+    }
 }
 
 /// Compute `RequestObservation` on `env`'s clock, routing anomalies into `OtelBackend::record_failure`.
 fn build_request_observation<R: HasOtel>(
     env: &R,
     active: &ActiveRequest,
-    primary: SpanOutcome,
-    cleanup_failed: bool,
-    body: BodyOutcome,
-    committed: bool,
+    telemetry: &RequestTelemetrySnapshot,
+    summary: (SpanOutcome, bool, BodyOutcome, bool),
 ) -> RequestObservation {
+    let (primary, cleanup_failed, body, committed) = summary;
     let elapsed = active.started.and_then(|started| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let clock = env.clock();
@@ -917,7 +1326,20 @@ fn build_request_observation<R: HasOtel>(
         cleanup_failed,
         body,
         committed,
+        route: telemetry.route.clone(),
+        status_code: telemetry.status_code,
+        encoded_body_bytes: telemetry.encoded_body_bytes,
+        ttfb: telemetry.ttfb,
+        client_disconnected: telemetry.client_disconnected
+            || matches!(body, BodyOutcome::Disconnected),
     }
+}
+
+/// Snapshot optional per-request telemetry extensions without retaining locks.
+fn snapshot_request_telemetry(request: &Request) -> RequestTelemetrySnapshot {
+    request
+        .with_extensions(|extensions| extensions.get::<RequestTelemetrySlot>().cloned())
+        .map_or_else(RequestTelemetrySnapshot::default, |slot| slot.snapshot())
 }
 
 /// Extract structural completion fields without retaining borrowed errors.
@@ -954,7 +1376,8 @@ where
     else {
         return effect_sync! { storage: &hooks.storage, body: || (), };
     };
-    let (primary, cleanup_failed, body, committed) = completion_summary(completion);
+    let completion_fields = completion_summary(completion);
+    let telemetry = snapshot_request_telemetry(request);
     let inner_hooks = match hooks.try_clone() {
         Ok(hooks) => hooks,
         Err(error) => {
@@ -969,7 +1392,7 @@ where
     let summary = service! {
         storage: &hooks.storage,
         env: move |env: &R| {
-            build_request_observation(env, &active, primary, cleanup_failed, body, committed)
+            build_request_observation(env, &active, &telemetry, completion_fields)
         },
     };
     effect! {
@@ -1009,13 +1432,14 @@ where
     else {
         return effect_sync! { body: || (), };
     };
-    let (primary, cleanup_failed, body, committed) = completion_summary(completion);
+    let completion_fields = completion_summary(completion);
+    let telemetry = snapshot_request_telemetry(request);
     let observe = Arc::new(observe);
     effect! {
         bind;
         program: service! {
             env: move |env: &R| {
-                build_request_observation(env, &active, primary, cleanup_failed, body, committed)
+                build_request_observation(env, &active, &telemetry, completion_fields)
             },
         },
         body: move |summary| {
@@ -1045,7 +1469,8 @@ where
     else {
         return effect_sync! { storage: storage, body: || (), };
     };
-    let (primary, cleanup_failed, body, committed) = completion_summary(completion);
+    let completion_fields = completion_summary(completion);
+    let telemetry = snapshot_request_telemetry(request);
     let inner_storage = match storage.try_clone() {
         Ok(storage) => storage,
         Err(error) => return Effect::construction_refused(storage, error),
@@ -1053,7 +1478,7 @@ where
     let summary = service! {
         storage: storage,
         env: move |env: &R| {
-            build_request_observation(env, &active, primary, cleanup_failed, body, committed)
+            build_request_observation(env, &active, &telemetry, completion_fields)
         },
     };
     effect! {

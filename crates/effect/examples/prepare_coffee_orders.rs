@@ -17,6 +17,7 @@ use effect::workflow::{
     WorkflowRunResult, WorkflowVersion,
 };
 use effect::{Effect, Exit, activity, activity_definition, effect, workflow};
+use std::io::Write;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -57,7 +58,6 @@ fn prepare_and_replay() -> Effect<
                             number: ticket.number.clone(), customer: ticket.customer.clone(),
                             cups: ticket.cups,
                         };
-                        use std::io::Write;
                         match writeln!(std::io::stdout().lock(), "Issue {} pickup labels: {} / ticket {}.",
                             pickup.cups, pickup.customer, pickup.number) {
                             Ok(()) => Exit::Success(Ok(pickup)),
@@ -91,7 +91,6 @@ fn prepare_and_replay() -> Effect<
 fn show_pickup(result: WorkflowRunResult<Pickup, TicketError>) -> Result<(), effect::Defect> {
     match result {
         WorkflowRunResult::Completed(Ok(pickup)) => {
-            use std::io::Write;
             writeln!(
                 std::io::stdout().lock(),
                 "Pickup: {} cups for {}, ticket {}.",

@@ -170,11 +170,11 @@ fn zero_waiter_bounds_refuse_without_consuming_buffered_publication()
             .values()
             .next()
             .ok_or(MemoryError::NoSlot)?;
-        assert_eq!(subscriber.buffered.len(), 1);
-        assert_eq!(
-            subscriber.buffered.iter().next().map(|value| **value),
-            Some(1)
-        );
+        let len = subscriber.buffered.len();
+        let first = subscriber.buffered.iter().next().map(|value| **value);
+        drop(state);
+        assert_eq!(len, 1);
+        assert_eq!(first, Some(1));
     }
     // A ready item requires no pending-listener slot, even at a zero bound.
     let mut taking = pin!(subscription.inner.take(cancellation, false));
@@ -242,7 +242,9 @@ fn prepared_notification_wakes_consumer_from_another_thread()
                         drop(discarded);
                         Ok(())
                     }
-                    _ => Err(PubSubError::Contended),
+                    PublishAttempt::Wait(_) | PublishAttempt::Failed(_) => {
+                        Err(PubSubError::Contended)
+                    }
                 }
             })
             .join()

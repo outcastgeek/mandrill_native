@@ -9,6 +9,7 @@ use effect::transactional::{
 };
 use effect::{Exit, JsonValue};
 use futures_executor::block_on;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::{
@@ -31,7 +32,7 @@ impl HasTransactionDomain for Environment {
 }
 
 /// Advances the seeded xorshift generator used to select transactions.
-fn next(state: &mut u64) -> u64 {
+const fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -52,7 +53,7 @@ fn configured_number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
 
 /// Drives the transaction with the selected fixture environment and transaction policy.
 fn run<A: Send + 'static>(
-    operation: Transaction<A, &'static str>,
+    operation: &Transaction<A, &'static str>,
     environment: &Arc<Environment>,
     policy: TransactionPolicy,
 ) -> Exit<A, TransactionError<&'static str>> {
@@ -123,6 +124,9 @@ fn clear_if_guard_positive(
                 );
                 if let Ok(mut trace) = trace_guard {
                     trace.push(format!("{label}-read:{value}"));
+                    drop(trace);
+                } else {
+                    drop(trace_guard);
                 }
                 if !entered.swap(true, Ordering::SeqCst) {
                     first_read.wait();
@@ -137,14 +141,118 @@ fn clear_if_guard_positive(
     }
 }
 
+/// Runs one overlapping write-skew round and returns the observed serial order index.
+fn run_overlap_round(
+    round: u64,
+    policy: TransactionPolicy,
+    deadline: Duration,
+    started: Instant,
+    schedule_trace: &mut String,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let domain = Arc::new(TransactionDomain::new(
+        NonZeroUsize::MIN.saturating_add(MODEL_CELLS - 1),
+    ));
+    let environment = Arc::new(Environment(Arc::clone(&domain)));
+    let left = domain
+        .reference(1_i64)
+        .map_err(|error| format!("left cell: {error:?}"))?;
+    let right = domain
+        .reference(1_i64)
+        .map_err(|error| format!("right cell: {error:?}"))?;
+    let first_read = Arc::new(Barrier::new(MODEL_CELLS));
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let clear_left = clear_if_guard_positive(
+        &right,
+        &left,
+        Arc::clone(&first_read),
+        "left",
+        Arc::clone(&trace),
+    );
+    let clear_right =
+        clear_if_guard_positive(&left, &right, first_read, "right", Arc::clone(&trace));
+    let (send, receive) = mpsc::channel();
+    let first_env = Arc::clone(&environment);
+    let first_send = send.clone();
+    let first_trace = Arc::clone(&trace);
+    let first = std::thread::spawn(move || -> Result<(), String> {
+        let outcome = run(&clear_left, &first_env, policy);
+        let traced = first_trace
+            .lock()
+            .map(|mut trace| trace.push(String::from("left-settled")))
+            .map_err(|error| format!("trace lock: {error}"));
+        first_send
+            .send(outcome)
+            .map_err(|error| format!("left outcome: {error}"))?;
+        traced
+    });
+    let second_trace = Arc::clone(&trace);
+    let second = std::thread::spawn(move || -> Result<(), String> {
+        let outcome = run(&clear_right, &environment, policy);
+        let traced = second_trace
+            .lock()
+            .map(|mut trace| trace.push(String::from("right-settled")))
+            .map_err(|error| format!("trace lock: {error}"));
+        send.send(outcome)
+            .map_err(|error| format!("right outcome: {error}"))?;
+        traced
+    });
+    for _ in 0..MODEL_CELLS {
+        let remaining = deadline
+            .checked_sub(started.elapsed())
+            .ok_or("native transaction campaign exceeded its time budget")?;
+        assert!(
+            matches!(receive.recv_timeout(remaining), Ok(Exit::Success(()))),
+            "overlapping transaction failed or stalled at round {round}"
+        );
+    }
+    first.join().map_err(|panic| {
+        format!(
+            "first transaction thread: {:?}",
+            effect::Defect::from_panic(panic)
+        )
+    })??;
+    second.join().map_err(|panic| {
+        format!(
+            "second transaction thread: {:?}",
+            effect::Defect::from_panic(panic)
+        )
+    })??;
+
+    let environment = Arc::new(Environment(Arc::clone(&domain)));
+    let Exit::Success(actual) = run(&snapshot(&left, &right), &environment, policy) else {
+        return Err(format!("committed snapshot failed at round {round}").into());
+    };
+    let order = if actual == (0_i64, 1_i64) {
+        0
+    } else if actual == (1_i64, 0_i64) {
+        1
+    } else {
+        return Err(format!(
+            "write skew or partial commit at round {round}: {actual:?}; trace {:?}",
+            trace
+                .lock()
+                .map_err(|error| format!("trace lock: {error}"))?
+        )
+        .into());
+    };
+    let _ = writeln!(
+        schedule_trace,
+        "{round}: {} => {actual:?}",
+        trace
+            .lock()
+            .map_err(|error| format!("trace lock: {error}"))?
+            .join(", ")
+    );
+    Ok(order)
+}
+
 #[test]
 /// Verify overlapping transaction attempts with disjoint writes admit a valid serial ordering.
 fn overlapping_disjoint_writes_match_a_serial_order() -> Result<(), Box<dyn std::error::Error>> {
-    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json")
-        });
+    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json"),
+        std::path::PathBuf::from,
+    );
     let config: JsonValue = std::fs::read_to_string(configured)?.parse()?;
     let rounds = configured_number(&config, &["campaigns", "transaction", "seeds"])?;
     let deadline = Duration::from_secs(configured_number(&config, &["budgets", "seconds"])?);
@@ -156,115 +264,10 @@ fn overlapping_disjoint_writes_match_a_serial_order() -> Result<(), Box<dyn std:
     let mut schedule_trace = String::new();
 
     for round in 0..rounds {
-        let domain = Arc::new(TransactionDomain::new(
-            NonZeroUsize::MIN.saturating_add(MODEL_CELLS - 1),
-        ));
-        let environment = Arc::new(Environment(Arc::clone(&domain)));
-        let left = domain
-            .reference(1_i64)
-            .map_err(|error| format!("left cell: {error:?}"))?;
-        let right = domain
-            .reference(1_i64)
-            .map_err(|error| format!("right cell: {error:?}"))?;
-        let first_read = Arc::new(Barrier::new(MODEL_CELLS));
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let clear_left = clear_if_guard_positive(
-            &right,
-            &left,
-            Arc::clone(&first_read),
-            "left",
-            Arc::clone(&trace),
-        );
-        let clear_right =
-            clear_if_guard_positive(&left, &right, first_read, "right", Arc::clone(&trace));
-        let (send, receive) = mpsc::channel();
-        let first_env = Arc::clone(&environment);
-        let first_send = send.clone();
-        let first_trace = Arc::clone(&trace);
-        let first = std::thread::spawn(move || -> Result<(), String> {
-            let outcome = run(clear_left, &first_env, policy);
-            let traced = first_trace
-                .lock()
-                .map(|mut trace| trace.push(String::from("left-settled")))
-                .map_err(|error| format!("trace lock: {error}"));
-            first_send
-                .send(outcome)
-                .map_err(|error| format!("left outcome: {error}"))?;
-            traced
-        });
-        let second_trace = Arc::clone(&trace);
-        let second = std::thread::spawn(move || -> Result<(), String> {
-            let outcome = run(clear_right, &environment, policy);
-            let traced = second_trace
-                .lock()
-                .map(|mut trace| trace.push(String::from("right-settled")))
-                .map_err(|error| format!("trace lock: {error}"));
-            send.send(outcome)
-                .map_err(|error| format!("right outcome: {error}"))?;
-            traced
-        });
-        for _ in 0..MODEL_CELLS {
-            let remaining = deadline
-                .checked_sub(started.elapsed())
-                .ok_or("native transaction campaign exceeded its time budget")?;
-            assert!(
-                matches!(receive.recv_timeout(remaining), Ok(Exit::Success(()))),
-                "overlapping transaction failed or stalled at round {round}"
-            );
-        }
-        let first = first.join();
-        let second = second.join();
-        first.map_err(|panic| {
-            format!(
-                "first transaction thread: {:?}",
-                effect::Defect::from_panic(panic)
-            )
-        })??;
-        second.map_err(|panic| {
-            format!(
-                "second transaction thread: {:?}",
-                effect::Defect::from_panic(panic)
-            )
-        })??;
-
-        let environment = Arc::new(Environment(Arc::clone(&domain)));
-        let Exit::Success(actual) = run(snapshot(&left, &right), &environment, policy) else {
-            return Err(format!("committed snapshot failed at round {round}").into());
-        };
-        let mut first_then_second = (1_i64, 1_i64);
-        if first_then_second.1 > 0 {
-            first_then_second.0 = 0;
-        }
-        if first_then_second.0 > 0 {
-            first_then_second.1 = 0;
-        }
-        let mut second_then_first = (1_i64, 1_i64);
-        if second_then_first.0 > 0 {
-            second_then_first.1 = 0;
-        }
-        if second_then_first.1 > 0 {
-            second_then_first.0 = 0;
-        }
-        if actual == first_then_second {
-            observed_serial_orders[0] += 1;
-        } else if actual == second_then_first {
-            observed_serial_orders[1] += 1;
-        } else {
-            return Err(format!(
-                "write skew or partial commit at round {round}: {actual:?}; trace {:?}",
-                trace
-                    .lock()
-                    .map_err(|error| format!("trace lock: {error}"))?
-            )
-            .into());
-        }
-        schedule_trace.push_str(&format!(
-            "{round}: {} => {actual:?}\n",
-            trace
-                .lock()
-                .map_err(|error| format!("trace lock: {error}"))?
-                .join(", ")
-        ));
+        let order = run_overlap_round(round, policy, deadline, started, &mut schedule_trace)?;
+        *observed_serial_orders
+            .get_mut(order)
+            .ok_or("serial order out of range")? += 1;
     }
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -298,20 +301,127 @@ fn overlapping_disjoint_writes_match_a_serial_order() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// Shared balance references and policy for one transaction model step.
+struct TxStepContext<'a> {
+    left: &'a TxRef<i64>,
+    right: &'a TxRef<i64>,
+    environment: &'a Arc<Environment>,
+    policy: TransactionPolicy,
+    max_transfer: u64,
+}
+
+/// Applies one generated transaction operation and updates the reference balance model.
+fn step_transaction(
+    choice: usize,
+    ctx: &TxStepContext<'_>,
+    random: &mut u64,
+    model: &mut (i64, i64),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let TxStepContext {
+        left,
+        right,
+        environment,
+        policy,
+        max_transfer,
+    } = *ctx;
+    match choice {
+        0 => {
+            assert!(matches!(
+                run(&snapshot(left, right), environment, policy),
+                Exit::Success(actual) if actual == *model
+            ));
+        }
+        1 | 2 => {
+            let amount = i64::try_from(next(random) % max_transfer + 1)?;
+            let (source, destination, available) = if choice == 1 {
+                (left, right, model.0)
+            } else {
+                (right, left, model.1)
+            };
+            let actual = run(&transfer(source, destination, amount), environment, policy);
+            if available < amount {
+                assert!(matches!(
+                    actual,
+                    Exit::Fail(TransactionError::Domain(DOMAIN_ERROR))
+                ));
+            } else {
+                assert!(matches!(actual, Exit::Success(())));
+                if choice == 1 {
+                    model.0 -= amount;
+                    model.1 += amount;
+                } else {
+                    model.1 -= amount;
+                    model.0 += amount;
+                }
+            }
+        }
+        3 => {
+            let aborted: Transaction<(), &'static str> = {
+                let __dsl_transaction = left.write(Arc::new(model.0 + 1));
+                transaction! {
+                __dsl_transaction.clone()?; Transaction::fail_with(|| ABORT_ERROR)?
+                }
+            };
+            assert!(matches!(
+                run(&aborted, environment, policy),
+                Exit::Fail(TransactionError::Domain(ABORT_ERROR))
+            ));
+        }
+        4 => {
+            let abandoned = {
+                let __dsl_transaction = left.write::<&'static str>(Arc::new(model.0 + 1));
+                transaction! {
+                __dsl_transaction.clone()?; Transaction::<(), &'static str>::retry()?
+                }
+            };
+            let alternative = {
+                let __dsl_transaction = right.read::<&'static str>();
+                transaction! {
+                __dsl_transaction.clone()?; ()
+                }
+            };
+            assert!(matches!(
+                run(&abandoned.or_else(alternative), environment, policy),
+                Exit::Success(())
+            ));
+        }
+        5 => {
+            let observed = left.clone();
+            let increment = {
+                let __dsl_transaction = transaction! {
+                modify; reference: left, modify: |balance| Ok::<_, &'static str>((*balance + 1, ())),
+                };
+                transaction! {
+                __dsl_transaction.clone()?; { let __dsl_transaction = observed.read::<&'static str>(); transaction! {
+                let value = __dsl_transaction.clone()?; *value
+                } }?
+                }
+            };
+            model.0 += 1;
+            assert!(matches!(
+                run(&increment, environment, policy),
+                Exit::Success(value) if value == model.0
+            ));
+        }
+        _ => return Err("operation outside configured set".into()),
+    }
+    Ok(())
+}
+
 #[test]
 /// Verify configured transaction histories match an independent state model.
 fn configured_transaction_histories_match_independent_state_model()
 -> Result<(), Box<dyn std::error::Error>> {
-    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json")
-        });
+    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json"),
+        std::path::PathBuf::from,
+    );
     let config: JsonValue = std::fs::read_to_string(configured)?.parse()?;
     let seeds = configured_number(&config, &["campaigns", "transaction", "seeds"])?;
     let transitions = configured_number(&config, &["campaigns", "transaction", "transitions"])?;
     let step_budget = configured_number(&config, &["budgets", "steps"])?;
     let seconds = configured_number(&config, &["budgets", "seconds"])?;
+    let base_seed = configured_number(&config, &["seed"])?;
     let initial_balance = i64::try_from(configured_number(
         &config,
         &["campaigns", "transaction", "initial_balance"],
@@ -319,10 +429,10 @@ fn configured_transaction_histories_match_independent_state_model()
     let max_transfer = configured_number(&config, &["campaigns", "transaction", "max_transfer"])?;
     assert!(seeds >= 1_000 && transitions >= 100);
     assert!(initial_balance > 0 && max_transfer > 0);
-    assert!(max_transfer <= i64::MAX as u64);
+    assert!(i64::try_from(max_transfer).is_ok());
     assert!(
         initial_balance
-            .checked_mul(MODEL_CELLS as i64)
+            .checked_mul(i64::try_from(MODEL_CELLS)?)
             .and_then(|total| total.checked_add(i64::try_from(transitions).ok()?))
             .is_some()
     );
@@ -350,99 +460,24 @@ fn configured_transaction_histories_match_independent_state_model()
             .reference(initial_balance)
             .map_err(|error| format!("right cell: {error:?}"))?;
         let mut model = (initial_balance, initial_balance);
-        let mut random = configured_number(&config, &["seed"])?
-            .wrapping_add(seed)
-            .max(1);
+        let mut random = base_seed.wrapping_add(seed).max(1);
 
         for step in 0..transitions {
-            let choice = (next(&mut random) % operations.len() as u64) as usize;
+            let choice = usize::try_from(next(&mut random) % operations.len() as u64)?;
             *operations
                 .get_mut(choice)
                 .ok_or("operation outside configured set")? += 1;
-            match choice {
-                0 => {
-                    assert!(matches!(
-                        run(snapshot(&left, &right), &environment, policy),
-                        Exit::Success(actual) if actual == model
-                    ));
-                }
-                1 | 2 => {
-                    let amount = i64::try_from(next(&mut random) % max_transfer + 1)?;
-                    let (source, destination, available) = if choice == 1 {
-                        (&left, &right, model.0)
-                    } else {
-                        (&right, &left, model.1)
-                    };
-                    let actual = run(transfer(source, destination, amount), &environment, policy);
-                    if available < amount {
-                        assert!(matches!(
-                            actual,
-                            Exit::Fail(TransactionError::Domain(DOMAIN_ERROR))
-                        ));
-                    } else {
-                        assert!(matches!(actual, Exit::Success(())));
-                        if choice == 1 {
-                            model.0 -= amount;
-                            model.1 += amount;
-                        } else {
-                            model.1 -= amount;
-                            model.0 += amount;
-                        }
-                    }
-                }
-                3 => {
-                    let aborted: Transaction<(), &'static str> = {
-                        let __dsl_transaction = left.write(Arc::new(model.0 + 1));
-                        transaction! {
-                        __dsl_transaction.clone()?; Transaction::fail_with(|| ABORT_ERROR)?
-                        }
-                    };
-                    assert!(matches!(
-                        run(aborted, &environment, policy),
-                        Exit::Fail(TransactionError::Domain(ABORT_ERROR))
-                    ));
-                }
-                4 => {
-                    let abandoned = {
-                        let __dsl_transaction = left.write::<&'static str>(Arc::new(model.0 + 1));
-                        transaction! {
-                        __dsl_transaction.clone()?; Transaction::<(), &'static str>::retry()?
-                        }
-                    };
-                    let alternative = {
-                        let __dsl_transaction = right.read::<&'static str>();
-                        transaction! {
-                        __dsl_transaction.clone()?; ()
-                        }
-                    };
-                    assert!(matches!(
-                        run(abandoned.or_else(alternative), &environment, policy),
-                        Exit::Success(())
-                    ));
-                }
-                5 => {
-                    let observed = left.clone();
-                    let increment = {
-                        let __dsl_transaction = transaction! {
-                        modify; reference: left, modify: |balance| Ok::<_, &'static str>((*balance + 1, ())),
-                        };
-                        transaction! {
-                        __dsl_transaction.clone()?; { let __dsl_transaction = observed.read::<&'static str>(); transaction! {
-                        let value = __dsl_transaction.clone()?; *value
-                        } }?
-                        }
-                    };
-                    model.0 += 1;
-                    assert!(matches!(
-                        run(increment, &environment, policy),
-                        Exit::Success(value) if value == model.0
-                    ));
-                }
-                _ => return Err("operation outside configured set".into()),
-            }
+            let ctx = TxStepContext {
+                left: &left,
+                right: &right,
+                environment: &environment,
+                policy,
+                max_transfer,
+            };
+            step_transaction(choice, &ctx, &mut random, &mut model)?;
             assert!(
                 matches!(
-                    run(snapshot(&left, &right), &environment, policy),
+                    run(&snapshot(&left, &right), &environment, policy),
                     Exit::Success(actual) if actual == model
                 ),
                 "model mismatch at seed {seed}, transition {step}, operation {choice}"
@@ -456,7 +491,7 @@ fn configured_transaction_histories_match_independent_state_model()
     assert!(operations.iter().all(|count| *count > 0));
     campaign_report::completed(
         "transaction",
-        json!({
+        &json!({
             "seeds": seeds, "transitions": transitions, "operations": operations,
         }),
     )?;

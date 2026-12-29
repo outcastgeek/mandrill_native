@@ -170,7 +170,7 @@ impl<A: Send + 'static> PreparedSqlQueryMemory<A> {
     pub(crate) fn admit(&self) -> Result<QueryAdmission<A>, MemoryError> {
         let native = self.native.reserve()?;
         let output = self.output.reserve()?;
-        let mapper = PreparedExitMapper::admit(&self.cleanup)?;
+        let mapper = effect::effect_future! { exit_mapper_admit; cleanup: &self.cleanup, }?;
         // Distinct actual reservations cover factory invocation, asynchronous
         // work, ordered retirement, and native close; none has a heap fallback.
         let [
@@ -565,8 +565,12 @@ where
                 Exit::Die(defect) => return Exit::Die(defect),
                 Exit::Interrupted => return Exit::Interrupted,
                 Exit::FinalizationFailed(details) => {
-                    return mapper
-                        .map(Exit::<(), _>::FinalizationFailed(details), SqlError::Decode);
+                    return effect::effect_future! {
+                        exit_mapper_map;
+                        mapper: mapper,
+                        outcome: Exit::<(), _>::FinalizationFailed(details),
+                        on_error: SqlError::Decode,
+                    };
                 }
             }
         }
@@ -597,7 +601,12 @@ where
             Exit::Die(defect) => return Exit::Die(defect),
             Exit::Interrupted => return Exit::Interrupted,
             Exit::FinalizationFailed(details) => {
-                return mapper.map(Exit::<(), _>::FinalizationFailed(details), SqlError::Decode);
+                return effect::effect_future! {
+                    exit_mapper_map;
+                    mapper: mapper,
+                    outcome: Exit::<(), _>::FinalizationFailed(details),
+                    on_error: SqlError::Decode,
+                };
             }
         }
     }

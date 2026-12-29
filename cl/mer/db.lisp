@@ -200,7 +200,66 @@
 
   ;; Explicit Turso MVCC Conflict Retry Tween ----------------------------------
 
-  (define (%retry-mvcc-loop attempt max-attempts next-handler req)
+  (declare %retry-route-label ((mer:MerRequest :ctx) -> String))
+  (define (%retry-route-label req)
+    (let ((rname (mer:request-route-name req)))
+      (if (eff:non-empty? rname)
+          rname
+          (let ((uri (ring:req-uri (mer:request-ring req))))
+            (lisp (-> String) (uri)
+              (cl:let ((qpos (cl:and (cl:stringp uri) (cl:position #\? uri))))
+                (cl:cond
+                  ((cl:not (cl:stringp uri)) "/")
+                  (qpos (cl:subseq uri 0 qpos))
+                  (cl:t uri))))))))
+
+  (declare %emit-retry-tween-log
+           (MerDbConfig * (mer:MerRequest :ctx) * effect-otel:OtelLogLevel * String * U32 * U32
+            -> (eff:Effect :r :e Unit)))
+  (define (%emit-retry-tween-log cfg req level event-name attempt max-attempts)
+    (let ((rt-h (sql::%sql-pool-rt (.pool cfg)))
+          (route-label (%retry-route-label req)))
+      (do
+        (tok <- (eff:cancellation-new))
+        (let otel-env = (effect-otel:make-otel-runtime-env rt-h tok))
+        (allowed? <- (eff:eff-sync
+                      (fn ()
+                        (match (eff:run-effect-sync
+                                (the (eff:Effect effect-otel:OtelRuntimeEnv eff:RuntimeError Boolean)
+                                     (effect-otel:otel-filter-allows? "mer::retry_tween" level))
+                                otel-env)
+                          ((eff:Succeeded ok?) ok?)
+                          (_ False)))))
+        (if allowed?
+            (do
+              (quad <- (lisp (-> (eff:Effect :r :e (Tuple (Tuple U64 U64) (Tuple U64 U64)))) ()
+                         (effect-internal:wrap-effect
+                          (effect-internal:ast-with-fiber-ctx
+                           (cl:lambda (fiber)
+                             (cl:multiple-value-bind (hi lo sid parent-sid)
+                                 (effect-internal::%fiber-active-trace-quad fiber)
+                               (effect-internal:wrap-effect
+                                (effect-internal:ast-pure
+                                 (coalton:call-coalton-function
+                                  coalton-prelude:Tuple
+                                  (coalton:call-coalton-function coalton-prelude:Tuple hi lo)
+                                  (coalton:call-coalton-function coalton-prelude:Tuple sid parent-sid))))))))))
+              (match quad
+                ((Tuple (Tuple hi lo) (Tuple sid parent-sid))
+                 (let ((msg (eff:cat "attempt=" (eff:u64->string (lisp (-> U64) (attempt) attempt))
+                                     " max_attempts=" (eff:u64->string (lisp (-> U64) (max-attempts) max-attempts))
+                                     " route=" route-label)))
+                   (eff:eff-void
+                    (eff:eff-sync
+                     (fn ()
+                       (eff:run-effect-sync
+                        (the (eff:Effect effect-otel:OtelRuntimeEnv eff:RuntimeError Unit)
+                             (effect-otel:otel-log-structured
+                              level "mer::retry_tween" event-name msg hi lo sid parent-sid))
+                        otel-env))))))))
+            (eff:eff-unit)))))
+
+  (define (%retry-mvcc-loop cfg attempt max-attempts next-handler req)
     (do
       (_ <- (eff:eff-sync (fn () (%clear-reified-tx req))))
       (eff:eff-fold-cause
@@ -209,11 +268,23 @@
          (match ex
            ((eff:Succeeded resp) (eff:eff-succeed resp))
            ((eff:Failed e)
-            (if (and (%is-retryable-mvcc-conflict? e) (< attempt max-attempts))
-                (do
-                  (_ <- (eff:eff-sync (fn () (%clear-reified-tx req))))
-                  (%retry-mvcc-loop (+ attempt 1) max-attempts next-handler req))
-                (eff:eff-fail e)))
+            (cond
+              ((%is-commit-outcome-unknown? e)
+               (do
+                 (_ <- (%emit-retry-tween-log
+                        cfg req effect-otel:OtelLogError
+                        "mer.tx.commit_outcome_unknown"
+                        attempt max-attempts))
+                 (eff:eff-fail e)))
+              ((and (%is-retryable-mvcc-conflict? e) (< attempt max-attempts))
+               (do
+                 (_ <- (%emit-retry-tween-log
+                        cfg req effect-otel:OtelLogWarn
+                        "mer.tx.retry"
+                        attempt max-attempts))
+                 (_ <- (eff:eff-sync (fn () (%clear-reified-tx req))))
+                 (%retry-mvcc-loop cfg (+ attempt 1) max-attempts next-handler req)))
+              (True (eff:eff-fail e))))
            (_ (eff:eff-from-exit ex)))))))
 
   (declare retry-tween-factory
@@ -226,7 +297,7 @@
         (fn (req)
           (if (== max-attempts 0)
               (eff:eff-fail (mer:HttpInternalServerError "mer-db:retry-tween: retry-max-attempts must be >= 1"))
-              (%retry-mvcc-loop 1 max-attempts next-handler req))))))
+              (%retry-mvcc-loop cfg 1 max-attempts next-handler req))))))
 
   (declare retry-tween (MerDbConfig -> (mer:TweenSpec :r :ctx)))
   (define (retry-tween cfg)

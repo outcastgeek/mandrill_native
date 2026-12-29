@@ -352,7 +352,7 @@ mod ordinary_retirement_tests {
                     Some(order * 10 + self.index)
                 });
             if self.index <= 2 {
-                std::panic::panic_any("child destructor panic");
+                std::panic::resume_unwind(Box::new("child destructor panic"));
             }
         }
     }
@@ -367,7 +367,7 @@ mod ordinary_retirement_tests {
             for child in self.children.drain(..) {
                 drop(child);
             }
-            std::panic::panic_any("root destructor panic");
+            std::panic::resume_unwind(Box::new("root destructor panic"));
         }
     }
 

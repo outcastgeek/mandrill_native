@@ -72,6 +72,40 @@
             (push nv pairs)))))
     (format nil "~{~A~^; ~}" (nreverse pairs))))
 
+(defun %recent-spans (app)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:String)
+                 (effect-otel:otel-recent-spans)))))
+
+(defun %filter-allows-debug-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogDebug)))))
+
+(defun %filter-allows-info-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogInfo)))))
+
+(defun %configure-tracing! (app filter trace-ring-p)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Unit)
+                 (effect-otel:otel-configure-tracing
+                  (coalton:lisp (coalton:-> coalton:String) () filter)
+                  (coalton:lisp (coalton:-> coalton:Boolean) () trace-ring-p))))))
+
 (defun %form-body (&rest kv-pairs)
   "Encode key/value pairs as `application/x-www-form-urlencoded` (ASCII/URL-safe values)."
   (labels ((pct-encode (s)
@@ -510,7 +544,24 @@
           (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
                   "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
           (assert (and (listp fibers) (plusp (length fibers))) ()
-                  "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))))
+                  "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers))
+        (assert (not (%filter-allows-debug-p app "effect::fiber")) ()
+                "Quiet default must deny effect::fiber DEBUG")
+        (assert (%filter-allows-info-p app "mer_traversal_cms") ()
+                "Quiet default must allow mer_traversal_cms INFO")
+        (let ((spans (%recent-spans app)))
+          (assert (and (stringp spans) (search "mer_traversal_cms::http" spans)) ()
+                  "Expected mer_traversal_cms::http span in otel-recent-spans, got: ~S" spans))
+        (%configure-tracing!
+         app "warn,effect::fiber=debug,mandrill_runtime::event_ring=debug,effect_ring::access=info,mer_traversal_cms=info" t)
+        (assert (%filter-allows-debug-p app "effect::fiber") ()
+                "Opt-in verbose filter must allow effect::fiber DEBUG")
+        (assert (%filter-allows-info-p app "effect_ring::access") ()
+                "Opt-in verbose filter must allow effect_ring::access INFO")
+        (expect-http (test-get! app "/wiki/docs/getting-started") :status 200)
+        (let ((vlogs (test-recent-logs app)))
+          (assert (search "ring.access" vlogs) ()
+                  "Expected structured ring.access log under opt-in filter, got: ~S" vlogs)))))
   (format t "[PASS] examples_cl/mer_traversal_cms full 1:1 parity smoke suite succeeded (0 leaks)~%")
   (finish-output)
   t)

@@ -135,8 +135,6 @@
              (funcall bootstrap-fn rt-handle rt-raw cancel-tok route-id->name))
            (setf sched (effect-internal:make-scheduler rt-raw workers batch-size poll-timeout-ms))
            (when telemetry
-             (when (getf telemetry :trace-event-ring)
-               (effect-internal:scheduler-set-trace-fibers sched t))
              (let ((otlp-fn (getf telemetry :otlp-handler)))
                (when otlp-fn
                  (effect-internal:scheduler-register-otlp-handler
@@ -210,6 +208,7 @@
    Ring handler, returning a `ring-test-response`."
   (let* ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw
                                                 (ring-test-client-runtime-handle client)))
+         (started-at (get-internal-real-time))
          (path (%resolve-ring-test-path rt-raw path-or-route))
          (norm-headers (normalize-test-headers headers))
          (method-str (string-upcase (if (symbolp method) (symbol-name method) method)))
@@ -226,30 +225,33 @@
       (unless (= inj-st effect-internal:+mandrill-status-ok+)
         (error "ring:request! (~A ~A): inject failed (status=~D)" method-str path inj-st))
       ;; Handle Layer-1 short-circuits (e.g. 304 / 413) where request is already settled
-      (multiple-value-bind (snap-st snap)
-          (effect-server-internal:http-request-snapshot rt-raw req-id)
-        (when (= snap-st effect-internal:+mandrill-status-ok+)
-          (let* ((base-req (snapshot->ring-request req-id snap
-                                                   :route-id->name (ring-test-client-route-id->name client)))
-                 (ring-req (if xform (funcall xform base-req) base-req)))
-            (effect-ring:test-run-effect client (funcall commit-fn req-id ring-req))))
-        (multiple-value-bind (rst status hdrs-alist body-bytes)
-            (effect-server-internal:server-read-synthetic-response-packed
-             rt-raw req-id
-             :headers-capacity (ring-test-client-headers-cap client)
-             :body-capacity (ring-test-client-body-cap client))
-          (unless (= rst effect-internal:+mandrill-status-ok+)
-            (error "ring:request! (~A ~A): read-synthetic-response-packed failed (status=~D)"
-                   method-str path rst))
-          (let* ((octs (or body-bytes (effect-internal:make-empty-octets)))
-                 (dec  (effect-internal:octets->string-checked octs))
-                 (body-str (if (car dec) (cdr dec) "")))
-            (%make-ring-test-response
-             :status status
-             :headers (format-header-alist hdrs-alist)
-             :headers-alist hdrs-alist
-             :body body-str
-             :body-octets octs)))))))
+      (let ((route-label path))
+        (multiple-value-bind (snap-st snap)
+            (effect-server-internal:http-request-snapshot rt-raw req-id)
+          (when (= snap-st effect-internal:+mandrill-status-ok+)
+            (let* ((base-req (snapshot->ring-request req-id snap
+                                                     :route-id->name (ring-test-client-route-id->name client)))
+                   (ring-req (if xform (funcall xform base-req) base-req)))
+              (setf route-label (%normalized-route-label base-req))
+              (effect-ring:test-run-effect client (funcall commit-fn req-id ring-req))))
+          (multiple-value-bind (rst status hdrs-alist body-bytes)
+              (effect-server-internal:server-read-synthetic-response-packed
+               rt-raw req-id
+               :headers-capacity (ring-test-client-headers-cap client)
+               :body-capacity (ring-test-client-body-cap client))
+            (unless (= rst effect-internal:+mandrill-status-ok+)
+              (error "ring:request! (~A ~A): read-synthetic-response-packed failed (status=~D)"
+                     method-str path rst))
+            (%emit-ring-access-log rt-raw nil method-str route-label status started-at)
+            (let* ((octs (or body-bytes (effect-internal:make-empty-octets)))
+                   (dec  (effect-internal:octets->string-checked octs))
+                   (body-str (if (car dec) (cdr dec) "")))
+              (%make-ring-test-response
+               :status status
+               :headers (format-header-alist hdrs-alist)
+               :headers-alist hdrs-alist
+               :body body-str
+               :body-octets octs))))))))
 
 (defun effect-ring:get! (client path-or-route &key (query "") headers request-transform-fn)
   (effect-ring:request! client :get path-or-route :query query :headers headers

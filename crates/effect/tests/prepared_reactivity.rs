@@ -128,10 +128,9 @@ fn graph_fanout_refusal_preserves_edges_versions_and_evaluation() -> Result<(), 
     );
     assert_eq!(retained.as_slice().len(), 1);
     drop(retained);
-    assert!(
-        checked(graph.dependencies_of(&derived))?
-            .as_slice()
-            .is_empty()
+    assert_eq!(
+        checked(graph.dependencies_of(&derived))?.as_slice(),
+        &[] as &[AtomId]
     );
     Ok(())
 }

@@ -24,7 +24,7 @@ use std::{num::NonZeroU32, sync::Arc};
 
 /// A recorded compensation reverses the actual reservation without a second return.
 fn cancel_reservation(
-    control: Arc<program_memory::ScopedExecution<Cafe<AtomicRef<i64>>, ReservationError>>,
+    control: &Arc<program_memory::ScopedExecution<Cafe<AtomicRef<i64>>, ReservationError>>,
 ) -> Effect<(), ReservationError, Cafe<AtomicRef<i64>>> {
     effect! {
         storage: &control.storage;
@@ -155,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cancel-reservation",
         ReservationError::Memory,
     )?);
-    let program = cancel_reservation(control.clone());
+    let program = cancel_reservation(&control);
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );

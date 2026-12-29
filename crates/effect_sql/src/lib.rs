@@ -114,6 +114,9 @@
 
 extern crate self as effect_sql;
 
+#[cfg(feature = "sync")]
+use zstd as _;
+
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
     EffectEnvironment, codec, effect_all, effect_all_concurrent, effect_blocking, effect_cpu,

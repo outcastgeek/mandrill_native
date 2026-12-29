@@ -60,7 +60,8 @@
    #:test-feature2-first-imposition
    #:test-feature3-first-imposition
    #:test-cross-ffi-observability-otlp-and-web-wrappers
-   #:test-sql-stream-cursor-early-take))
+   #:test-sql-stream-cursor-early-take
+   #:test-a15-observability-helpers))
 
 (in-package #:subsystems-cl-tests-ct)
 
@@ -1461,8 +1462,8 @@
             (and saw-child
                  (>= (length live-fibers) 2)
                  (eff:str-contains? fib-logs "effect::fiber")
-                 (eff:str-contains? fib-logs "fiber start")
-                 (eff:str-contains? fib-logs "fiber complete"))))))
+                 (eff:str-contains? fib-logs "fiber.started")
+                 (eff:str-contains? fib-logs "fiber.completed"))))))
      (sql-and-logs-ok <-
        (otel:with-span "cl.cross_ffi.sql" :kind :internal
          (do
@@ -1482,15 +1483,15 @@
             (and sql-ok
                  ;; Real Rust `crates/effect_sql` native tracing logs (not spoofed!)
                  (eff:str-contains? sql-logs "effect_sql::client")
-                 (eff:str-contains? sql-logs "sql pool client initialized")
+                 (eff:str-contains? sql-logs "sql.pool.opened")
                  (eff:str-contains? sql-logs "effect_sql::kernel")
-                 (eff:str-contains? sql-logs "sql transaction begun")
-                 (eff:str-contains? sql-logs "sql transaction committed")
+                 (eff:str-contains? sql-logs "sql.tx.begin")
+                 (eff:str-contains? sql-logs "sql.tx.committed")
                  ;; Opt-in EventRing async in-flight traces
                  (eff:str-contains? sql-logs "mandrill_runtime::event_ring")
                  (eff:str-contains? sql-logs "subsystem=sql")
-                 (eff:str-contains? sql-logs "inflight start")
-                 (eff:str-contains? sql-logs "inflight complete"))))))
+                 (eff:str-contains? sql-logs "event_ring.inflight.start")
+                 (eff:str-contains? sql-logs "event_ring.inflight.complete"))))))
 
      ;; 2. Exercise `web:i18n-translate`, single-owner `html:html-write-localized`, & `web:resolve-vite-relative-url`
      ;; Switch back to quiet SRE mode first: zero ring/sync-FFI debug noise during HTML rendering!
@@ -1596,6 +1597,72 @@
             (not (eff:str-contains? snap-json "\"exported_metric_batches\":0"))))
 
      (eff:eff-succeed (and fiber-obs-ok sql-and-logs-ok html-and-i18n-ok inflight-parsed-ok otlp-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 20: A15.3/A15.4 CL Observability Helpers (`otel-filter-allows?`,
+;;           `otel-start-child-span`, `otel-log-structured`, `otel-recent-spans`,
+;;           and single-gate `effect::fiber` filtering with `eff:inflight-fibers`)
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-a15-observability-helpers ((budget-plist :raw) -> :bool)
+  (%run-bool-workflow
+   budget-plist
+   (do
+     (otel:otel-configure-tracing "warn,subsystems_probe=info,effect_otel=info" False)
+     (quiet-fib-debug? <- (otel:otel-filter-allows? "effect::fiber" otel:OtelLogDebug))
+     (quiet-app-info?  <- (otel:otel-filter-allows? "subsystems_probe" otel:OtelLogInfo))
+     (parent-sp <- (otel:otel-span-start
+                    (otel:span-opts "a15.cl.parent" :kind :internal :level :info)))
+     (parent-tp <- (otel:otel-span-traceparent parent-sp))
+     (child-sp  <- (otel:otel-start-child-span
+                    (otel:span-opts "a15.cl.child" :kind :internal :parent (Some parent-tp) :level :info)
+                    (otel:otel-span-id parent-sp)))
+     (let same-trace? =
+       (and (== (otel:otel-span-trace-id-hi child-sp) (otel:otel-span-trace-id-hi parent-sp))
+            (== (otel:otel-span-trace-id-lo child-sp) (otel:otel-span-trace-id-lo parent-sp))
+            (not (== (otel:otel-span-id child-sp) (otel:otel-span-id parent-sp)))))
+     (otel:otel-log-structured
+      otel:OtelLogInfo
+      "subsystems_probe"
+      "a15.cl.event"
+      "ok=true"
+      (otel:otel-span-trace-id-hi child-sp)
+      (otel:otel-span-trace-id-lo child-sp)
+      (otel:otel-span-id child-sp)
+      (otel:otel-span-id parent-sp))
+     (otel:otel-span-end child-sp otel:SpanStatusOk)
+     (otel:otel-span-end parent-sp otel:SpanStatusOk)
+     (spans-txt <- (otel:otel-recent-spans))
+     (logs-quiet <- (otel:otel-read-recent-logs))
+     (let quiet-ok =
+       (and (not quiet-fib-debug?)
+            quiet-app-info?
+            same-trace?
+            (eff:str-contains? logs-quiet "a15.cl.event")
+            (not (eff:str-contains? logs-quiet "effect::fiber"))
+            (eff:str-contains? spans-txt "a15.cl.child")
+            (eff:str-contains? spans-txt "a15.cl.parent")))
+     (otel:otel-configure-tracing "warn,effect::fiber=debug,subsystems_probe=info" True)
+     (optin-fib-debug? <- (otel:otel-filter-allows? "effect::fiber" otel:OtelLogDebug))
+     (latch <- (eff:latch-make 1))
+     (child-fib <- (eff:fork (eff:latch-await latch)))
+     (live-fibers <- (eff:inflight-fibers))
+     (eff:latch-count-down latch)
+     (_ <- (eff:fiber-join child-fib))
+     (logs-optin <- (otel:otel-read-recent-logs))
+     (let saw-child-fib? =
+       (eff:opt-some?
+        (eff:find-by (fn (f)
+                       (== (eff:FiberId (eff:inflight-fiber-id f))
+                           (eff:fiber-id child-fib)))
+                     live-fibers)))
+     (let optin-ok =
+       (and optin-fib-debug?
+            saw-child-fib?
+            (eff:str-contains? logs-optin "effect::fiber")
+            (eff:str-contains? logs-optin "fiber.started")
+            (eff:str-contains? logs-optin "fiber.completed")))
+     (eff:eff-succeed (and quiet-ok optin-ok)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Common Lisp Runner, Fixture Management, & Compile-Time Negative Proof Suite
@@ -1929,11 +1996,14 @@ macroexpansion time with `effect-server-web:mandrill-i18n-compile-error`."
                                  #'subsystems-cl-tests-ct:test-cross-ffi-observability-otlp-and-web-wrappers verified-budget vite-dir))
                   (%assert-test "19. effect-sql stream-cursor + eff:stream-bracket early stream-take 1 closes cursor with 0 leaks"
                                 (coalton:call-coalton-function
-                                 #'subsystems-cl-tests-ct:test-sql-stream-cursor-early-take verified-budget)))
+                                 #'subsystems-cl-tests-ct:test-sql-stream-cursor-early-take verified-budget))
+                  (%assert-test "20. A15.3/A15.4 observability helpers (otel-filter-allows?, otel-start-child-span, otel-log-structured, otel-recent-spans, single-gate effect::fiber)"
+                                (coalton:call-coalton-function
+                                 #'subsystems-cl-tests-ct:test-a15-observability-helpers verified-budget)))
               (%delete-file-if-exists manifest-path)
               (%delete-file-if-exists asset-path))))
       (%delete-file-if-exists blocking-file)
       (%cleanup-turso-db-files sql-db-file)
       (%cleanup-turso-db-files id-db-file)))
-  (format t "=== Phase 4 Subsystems Integration Suite: ALL 19 GROUPS PASSED ===~%")
+  (format t "=== Phase 4 Subsystems Integration Suite: ALL 20 GROUPS PASSED ===~%")
   t)

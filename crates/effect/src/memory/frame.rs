@@ -1506,7 +1506,7 @@ mod scoped_future_retirement_tests {
         /// Enter the test worker scope and return its restoration guard.
         fn enter(&self) {
             record(&self.0, 1);
-            std::panic::panic_any("worker entry panic");
+            std::panic::resume_unwind(Box::new("worker entry panic"));
         }
         fn try_clone(&self) -> Result<Self, MemoryError> {
             Ok(self.clone())
@@ -1516,7 +1516,7 @@ mod scoped_future_retirement_tests {
         /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
         fn drop(&mut self) {
             record(&self.0, 3);
-            std::panic::panic_any("worker context destructor panic");
+            std::panic::resume_unwind(Box::new("worker context destructor panic"));
         }
     }
     /// Test future whose retirement panics to exercise cleanup ordering.
@@ -1535,7 +1535,7 @@ mod scoped_future_retirement_tests {
         /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
         fn drop(&mut self) {
             record(&self.0, 2);
-            std::panic::panic_any("future destructor panic");
+            std::panic::resume_unwind(Box::new("future destructor panic"));
         }
     }
 

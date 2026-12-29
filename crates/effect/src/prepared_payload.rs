@@ -320,7 +320,7 @@ mod retirement_tests {
         /// Record one destruction attempt and raise the cleanup panic under test.
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
-            std::panic::panic_any("payload destructor panic");
+            std::panic::resume_unwind(Box::new("payload destructor panic"));
         }
     }
 
@@ -349,7 +349,7 @@ mod retirement_tests {
         assert!(matches!(pool.reserve(), Err(MemoryError::NoSlot)));
         let primary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _view = view;
-            std::panic::panic_any("primary payload unwind");
+            std::panic::resume_unwind(Box::new("primary payload unwind"));
         }));
         assert_eq!(
             primary

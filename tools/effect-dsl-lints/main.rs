@@ -858,6 +858,7 @@ impl rustc_driver::Callbacks for Callbacks {
                             | "bridge_reinvention_impl"
                             | "bridge_bypass_api"
                             | "bridge_unframed_effect_run"
+                            | "bridge_sidecar_observability_hook"
                             | "warnings"
                     )
             })
@@ -871,6 +872,7 @@ impl rustc_driver::Callbacks for Callbacks {
             "bridge_reinvention_impl",
             "bridge_bypass_api",
             "bridge_unframed_effect_run",
+            "bridge_sidecar_observability_hook",
         ] {
             config
                 .opts
@@ -884,6 +886,7 @@ impl rustc_driver::Callbacks for Callbacks {
                 bridge::BRIDGE_REINVENTION_IMPL,
                 bridge::BRIDGE_BYPASS_API,
                 bridge::BRIDGE_UNFRAMED_EFFECT_RUN,
+                bridge::BRIDGE_SIDECAR_OBSERVABILITY_HOOK,
             ]);
             store.register_late_lint_pass(Box::new(|_| Box::new(Dsl)));
             store.register_late_lint_pass(Box::new(|_| Box::new(bridge::BridgeBoundary)));

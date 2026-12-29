@@ -63,6 +63,40 @@
 
 (in-package #:full-stack-cafe-smoke)
 
+(defun %recent-spans (app)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:String)
+                 (effect-otel:otel-recent-spans)))))
+
+(defun %filter-allows-debug-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogDebug)))))
+
+(defun %filter-allows-info-p (app target)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Boolean)
+                 (effect-otel:otel-filter-allows?
+                  (coalton:lisp (coalton:-> coalton:String) () target)
+                  effect-otel:OtelLogInfo)))))
+
+(defun %configure-tracing! (app filter trace-ring-p)
+  (effect-ring:test-run-effect
+   app
+   (coalton:coalton
+    (coalton:the (effect:Effect mer:MerEnv effect:RuntimeError coalton:Unit)
+                 (effect-otel:otel-configure-tracing
+                  (coalton:lisp (coalton:-> coalton:String) () filter)
+                  (coalton:lisp (coalton:-> coalton:Boolean) () trace-ring-p))))))
+
 (defun %extract-cookie-header (resp)
   "Extract all `name=value` cookie pairs from `Set-Cookie` headers joined with `; `."
   (let ((pairs nil))
@@ -612,7 +646,24 @@
             (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) nil
                     "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
             (assert (and (listp fibers) (plusp (length fibers))) nil
-                    "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))))))
+                    "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers))
+          (assert (not (%filter-allows-debug-p app "effect::fiber")) nil
+                  "Quiet default must deny effect::fiber DEBUG")
+          (assert (%filter-allows-info-p app "full_stack_cafe") nil
+                  "Quiet default must allow full_stack_cafe INFO")
+          (let ((spans (%recent-spans app)))
+            (assert (and (stringp spans) (search "full_stack_cafe::http" spans)) nil
+                    "Expected full_stack_cafe::http span in otel-recent-spans, got: ~S" spans))
+          (%configure-tracing!
+           app "warn,effect::fiber=debug,mandrill_runtime::event_ring=debug,effect_ring::access=info,full_stack_cafe=info" t)
+          (assert (%filter-allows-debug-p app "effect::fiber") nil
+                  "Opt-in verbose filter must allow effect::fiber DEBUG")
+          (assert (%filter-allows-info-p app "effect_ring::access") nil
+                  "Opt-in verbose filter must allow effect_ring::access INFO")
+          (expect-http (test-get! app "/ready") :status 200)
+          (let ((vlogs (test-recent-logs app)))
+            (assert (search "ring.access" vlogs) nil
+                    "Expected structured ring.access log under opt-in filter, got: ~S" vlogs)))))))
 
 (when (member "--run" sb-ext:*posix-argv* :test #'string=)
   (run-all-cafe-smoke-tests))

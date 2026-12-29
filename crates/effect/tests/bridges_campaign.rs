@@ -14,6 +14,7 @@ pub mod host;
 pub mod provider_program;
 
 use effect::eventlog::{HasEventJournal, MemoryEventJournal, MemoryJournalCapacity};
+use effect::memory::{Bytes, MemoryPlan, MemoryPolicy, Partition, RegionId};
 use effect::persistence::{HasPersistedQueueStore, MemoryPersistedQueueStore, QueueStoreCapacity};
 use effect::transactional::{HasTransactionDomain, TransactionDomain, TxSubscriptionRef};
 use effect::workflow::{HasWorkflowEngine, MemoryWorkflowEngine};
@@ -87,7 +88,7 @@ fn number(config: &JsonValue, path: &[&str]) -> Result<u64, String> {
 }
 
 /// Advances the seeded xorshift generator used to choose bridge operations.
-fn next(state: &mut u64) -> u64 {
+const fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -110,6 +111,68 @@ fn environment(tasks: &Arc<WorkerPool>, cpu: &Arc<WorkerPool>) -> Arc<Environmen
         tasks: Arc::clone(tasks),
         cpu: Arc::clone(cpu),
     })
+}
+
+/// Allocates and seals the process-lifetime backing region for bridge campaign scenarios.
+fn prepare_backing() -> Result<&'static effect::memory::RegionAllocator<'static>, String> {
+    let region = RegionId::named("bridge-campaign-programs");
+    let capacity = Bytes::new(128 * 1024 * 1024);
+    let root = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )
+    .and_then(|plan| plan.metadata(region))
+    .and_then(|plan| plan.policy(MemoryPolicy::BoundedAllocation).alignment(64))
+    .and_then(MemoryPlan::prepare)
+    .map_err(|error| format!("bridge program memory: {error}"))?
+    .seal();
+    // The existing bridge helpers borrow a backing for the process lifetime.
+    // This test binary runs one campaign against this selected backing.
+    Ok(Box::leak(Box::new(
+        root.allocator(region).map_err(|error| error.to_string())?,
+    )))
+}
+
+/// Runs one bridge fault-injection scenario and returns whether authority was preserved.
+fn run_bridge_case(
+    case: usize,
+    env: Arc<Environment>,
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<bool, String> {
+    match case {
+        0 => {
+            let aborted = TxSubscriptionRef::new(&env.transactions, 41_i64)
+                .map_err(|error| format!("transactional abort source: {error:?}"))?;
+            let abort_preserved = matches!(
+                drive(
+                    provider_program::transactional_reactive::<Environment>(aborted)
+                        .run(Arc::clone(&env)),
+                ),
+                Exit::Success(true)
+            );
+            let committed = TxSubscriptionRef::new(&env.transactions, 41_i64)
+                .map_err(|error| format!("transactional notification source: {error:?}"))?;
+            Ok(abort_preserved
+                && matches!(
+                    drive(
+                        provider_program::notification_loss_after_commit::<Environment>(committed)
+                            .run(env),
+                    ),
+                    Exit::Success(true)
+                ))
+        }
+        1 => {
+            drive(provider_program::rpc_event_notification_loss(env, backing))?;
+            Ok(true)
+        }
+        2 => Ok(drive(provider_program::queue_workflow_race(env))),
+        3 => Ok(drive(provider_program::replica_observer_restart(env))),
+        4 => Ok(drive(cluster_workflow_takeover::run(env, backing))),
+        other => Err(format!("unexpected bridge case: {other}")),
+    }
 }
 
 #[test]
@@ -139,26 +202,7 @@ fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), S
         workers("cpu_workers")?,
         workers("queued_jobs")?,
     )?);
-    use effect::memory::{Bytes, MemoryPlan, MemoryPolicy, Partition, RegionId};
-    let region = RegionId::named("bridge-campaign-programs");
-    let capacity = Bytes::new(128 * 1024 * 1024);
-    let root = MemoryPlan::new(
-        capacity,
-        &[Partition {
-            id: region,
-            capacity,
-        }],
-    )
-    .and_then(|plan| plan.metadata(region))
-    .and_then(|plan| plan.policy(MemoryPolicy::BoundedAllocation).alignment(64))
-    .and_then(MemoryPlan::prepare)
-    .map_err(|error| format!("bridge program memory: {error}"))?
-    .seal();
-    // The existing bridge helpers borrow a backing for the process lifetime.
-    // This test binary runs one campaign against this selected backing.
-    let backing = Box::leak(Box::new(
-        root.allocator(region).map_err(|error| error.to_string())?,
-    ));
+    let backing = prepare_backing()?;
     let mut counts = [0_u64; 5];
 
     for seed in 0..seeds {
@@ -177,38 +221,7 @@ fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), S
             let case = *order
                 .get(case_index)
                 .ok_or("case index outside the bridge order")?;
-            let env = environment(&tasks, &cpu);
-            let preserved =
-                match case {
-                    0 => {
-                        let aborted = TxSubscriptionRef::new(&env.transactions, 41_i64)
-                            .map_err(|error| format!("transactional abort source: {error:?}"))?;
-                        let abort_preserved = matches!(
-                            drive(
-                                provider_program::transactional_reactive::<Environment>(aborted)
-                                    .run(Arc::clone(&env)),
-                            ),
-                            Exit::Success(true)
-                        );
-                        let committed =
-                            TxSubscriptionRef::new(&env.transactions, 41_i64).map_err(|error| {
-                                format!("transactional notification source: {error:?}")
-                            })?;
-                        abort_preserved
-                            && matches!(drive(
-                        provider_program::notification_loss_after_commit::<Environment>(committed)
-                            .run(env),
-                    ), Exit::Success(true))
-                    }
-                    1 => {
-                        drive(provider_program::rpc_event_notification_loss(env, backing))?;
-                        true
-                    }
-                    2 => drive(provider_program::queue_workflow_race(env)),
-                    3 => drive(provider_program::replica_observer_restart(env)),
-                    4 => drive(cluster_workflow_takeover::run(env, backing)),
-                    other => return Err(format!("unexpected bridge case: {other}")),
-                };
+            let preserved = run_bridge_case(case, environment(&tasks, &cpu), backing)?;
             assert!(
                 preserved,
                 "bridge INT0{} failed at seed {seed}, step {step}",
@@ -226,7 +239,7 @@ fn configured_bridge_histories_preserve_authority_after_faults() -> Result<(), S
     let [int01, int02, int03, int04, int05] = counts;
     campaign_report::completed(
         "bridges",
-        json!({
+        &json!({
             "seeds": seeds,
             "transitions": transitions,
             "operations": counts,

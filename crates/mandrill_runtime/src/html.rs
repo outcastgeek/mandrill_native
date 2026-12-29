@@ -27,7 +27,8 @@ use crate::memory::REGION_HTML;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use crate::web::HtmlTextWriter;
 use effect::memory::{Allocation, Buffer, Bytes as MemBytes, FixedVector, MetadataLock, RegionAllocator};
-use effect::memory_write;
+use effect::{LogLevel, MetricKind, MetricValue, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_html::attrs::{
     BoolAttr, DatastarEventAttr, DynamicAttr, HtmlAttr, NoAttrs, UrlAttr, emit_attrs,
     is_url_attr_name,
@@ -225,7 +226,12 @@ struct RegionalByteBuf {
 
 impl RegionalByteBuf {
     fn with_capacity(alloc: &RegionAllocator<'static>, cap: usize) -> BridgeResult<Self> {
-        let cap = cap.max(1);
+        let cap = core::num::NonZeroUsize::new(cap)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "HTML attr buffer capacity must be > 0",
+            ))?
+            .get();
         let layout = Layout::array::<u8>(cap)
             .map_err(|_| (MandrillStatus::InvalidArg, "HTML attr buffer layout overflow"))?;
         let storage = alloc
@@ -725,6 +731,102 @@ impl HtmlState {
         }
     }
 
+    fn emit_url_rejected(&self, attr: &str, url: &str) {
+        let scheme = extract_url_scheme_label(url);
+        self.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_html::security",
+            "html.guard.url_rejected",
+            &[
+                ("scheme", SinkFieldValue::Str(scheme.as_str())),
+                ("attr", SinkFieldValue::Str(attr)),
+            ],
+        );
+        self.env.otel_record_metric_once(
+            "html_guard_rejections_total",
+            MetricKind::Counter,
+            &[("kind", "url"), ("scheme", scheme.as_str())],
+            MetricValue::Counter(1),
+        );
+    }
+
+    fn emit_aria_rejected(&self, element: &str, reason: &'static str) {
+        self.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_html::security",
+            "html.guard.aria_rejected",
+            &[
+                ("element", SinkFieldValue::Str(element)),
+                ("reason", SinkFieldValue::Str(reason)),
+            ],
+        );
+        self.env.otel_record_metric_once(
+            "html_guard_rejections_total",
+            MetricKind::Counter,
+            &[("kind", "aria"), ("reason", reason)],
+            MetricValue::Counter(1),
+        );
+    }
+
+    fn emit_sink_overflow(&self, written: usize, cap: usize) {
+        let written_i64 = i64::try_from(written).unwrap_or(i64::MAX);
+        let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
+        self.env.otel_emit_borrowed(
+            LogLevel::Error,
+            "effect_html::sink",
+            "html.sink.overflow",
+            &[
+                ("region", SinkFieldValue::Str("html")),
+                ("written", SinkFieldValue::I64(written_i64)),
+                ("cap", SinkFieldValue::I64(cap_i64)),
+                ("rolled_back", SinkFieldValue::Bool(true)),
+            ],
+        );
+        self.env.otel_record_metric_once(
+            "html_sink_overflows_total",
+            MetricKind::Counter,
+            &[("region", "html")],
+            MetricValue::Counter(1),
+        );
+    }
+
+    fn require_builder_cap(&self, caps: u32, required: u32) -> BridgeResult<()> {
+        match check_builder_caps(caps, required) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_html::builder",
+                    "html.builder.capability_denied",
+                    &[("required_caps", SinkFieldValue::I64(i64::from(required)))],
+                );
+                Err((
+                    MandrillStatus::MissingCapability,
+                    "HtmlBuilder missing required capability bit",
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn emit_datastar_error(&self, event: &'static str, reason: &'static str) {
+        self.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_html::datastar",
+            "html.datastar.framing_error",
+            &[
+                ("event", SinkFieldValue::Str(event)),
+                ("reason", SinkFieldValue::Str(reason)),
+            ],
+        );
+        self.env.otel_record_metric_once(
+            "html_datastar_errors_total",
+            MetricKind::Counter,
+            &[("event", event), ("reason", reason)],
+            MetricValue::Counter(1),
+        );
+    }
+
     const fn html_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
         match self.alloc.as_ref() {
             Some(alloc) => Ok(alloc),
@@ -744,9 +846,21 @@ impl HtmlState {
         sink_id: u64,
         f: impl FnOnce(&mut LiveHtmlSink) -> BridgeResult<T>,
     ) -> BridgeResult<T> {
-        self.sinks
-            .get_mut_with(&sink_id, f)
-            .unwrap_or(Err((MandrillStatus::NotFound, "HTML sink not found")))
+        let mut overflow_info: Option<(usize, usize)> = None;
+        let res = self
+            .sinks
+            .get_mut_with(&sink_id, |sink| {
+                let out = f(sink);
+                if let Err((MandrillStatus::MemoryUnderbudget, _)) = &out {
+                    overflow_info = Some((sink.buffer.len(), sink.max_bytes.get()));
+                }
+                out
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "HTML sink not found")));
+        if let Some((written, cap)) = overflow_info {
+            self.emit_sink_overflow(written, cap);
+        }
+        res
     }
 
     /// Release all regional `Buffer<'static>` sinks, active streams/Suspense sessions, regional
@@ -795,9 +909,22 @@ impl HtmlState {
             *slot = None;
         });
         let live = prepare_live_html_runtime(rt, raw)?;
+        let chunk_bytes = i64::try_from(live.config.max_chunk_bytes.get()).unwrap_or(i64::MAX);
+        let max_streams = i64::try_from(live.config.max_concurrent_streams.get()).unwrap_or(i64::MAX);
+        let max_suspense = i64::try_from(live.config.max_concurrent_suspense.get()).unwrap_or(i64::MAX);
         self.live_runtime.with(|slot| {
             *slot = Some(live);
         });
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_html::runtime",
+            "html.runtime.configured",
+            &[
+                ("chunk_bytes", SinkFieldValue::I64(chunk_bytes)),
+                ("max_streams", SinkFieldValue::I64(max_streams)),
+                ("max_suspense", SinkFieldValue::I64(max_suspense)),
+            ],
+        );
         Ok(())
     }
 
@@ -895,6 +1022,7 @@ impl HtmlState {
 
     pub fn sink_open_tag(&self, sink_id: u64, tag: &str, _is_void_flag: u32) -> BridgeResult<()> {
         if !is_valid_html_tag(tag) {
+            self.emit_aria_rejected(tag, "invalid_tag_name");
             return Err((MandrillStatus::ProtocolError, "invalid HTML5 tag name"));
         }
         let alloc = self.html_alloc()?;
@@ -907,9 +1035,11 @@ impl HtmlState {
 
     pub fn sink_attr(&self, sink_id: u64, name: &str, value: &str) -> BridgeResult<()> {
         if !is_valid_html_attr(name) || value.as_bytes().contains(&0) {
+            self.emit_aria_rejected(name, "invalid_attribute");
             return Err((MandrillStatus::ProtocolError, "invalid HTML attribute"));
         }
         if is_url_attr_name(name) && !is_safe_url(value) {
+            self.emit_url_rejected(name, value);
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
         let alloc = self.html_alloc()?;
@@ -923,6 +1053,7 @@ impl HtmlState {
 
     pub fn sink_bool_attr(&self, sink_id: u64, name: &str) -> BridgeResult<()> {
         if !is_valid_html_attr(name) {
+            self.emit_aria_rejected(name, "invalid_bool_attribute");
             return Err((MandrillStatus::ProtocolError, "invalid boolean HTML attribute"));
         }
         let alloc = self.html_alloc()?;
@@ -936,6 +1067,7 @@ impl HtmlState {
 
     pub fn sink_url_attr(&self, sink_id: u64, name: &str, url: &str) -> BridgeResult<()> {
         if !is_valid_html_attr(name) || url.as_bytes().contains(&0) || !is_safe_url(url) {
+            self.emit_url_rejected(name, url);
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
         let alloc = self.html_alloc()?;
@@ -966,7 +1098,7 @@ impl HtmlState {
         caps: u32,
         nonce: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        self.require_builder_cap(caps, HTML_CAP_NONCE)?;
         let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
             .map_err(map_html_err)?;
         self.with_sink_mut(sink_id, |sink| {
@@ -976,7 +1108,7 @@ impl HtmlState {
 
     /// Render `HtmlBuilder::script_src()` into `sink_id` (requires `HTML_CAP_NONCE`).
     pub fn sink_builder_script_src(&self, req: &BuilderScriptSrc<'_>) -> BridgeResult<()> {
-        require_builder_cap(req.caps, HTML_CAP_NONCE)?;
+        self.require_builder_cap(req.caps, HTML_CAP_NONCE)?;
         let is_module = parse_bool_u32(req.is_module, "is_module")?;
         let defer = parse_bool_u32(req.defer, "defer")?;
         let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(req.nonce), None, None, None)
@@ -994,7 +1126,7 @@ impl HtmlState {
         nonce: &str,
         code: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        self.require_builder_cap(caps, HTML_CAP_NONCE)?;
         let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
             .map_err(map_html_err)?;
         self.with_sink_mut(sink_id, |sink| {
@@ -1010,7 +1142,7 @@ impl HtmlState {
         nonce: &str,
         css: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        self.require_builder_cap(caps, HTML_CAP_NONCE)?;
         let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
             .map_err(map_html_err)?;
         self.with_sink_mut(sink_id, |sink| {
@@ -1026,7 +1158,7 @@ impl HtmlState {
         field_name: &str,
         token: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_CSRF)?;
+        self.require_builder_cap(caps, HTML_CAP_CSRF)?;
         let builder = HtmlBuilder::<HTML_CAP_CSRF>::from_parts(
             None,
             None,
@@ -1046,7 +1178,7 @@ impl HtmlState {
         caps: u32,
         locale: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_LOCALE)?;
+        self.require_builder_cap(caps, HTML_CAP_LOCALE)?;
         let builder = HtmlBuilder::<HTML_CAP_LOCALE>::from_parts(None, Some(locale), None, None)
             .map_err(map_html_err)?;
         let loc = builder.locale();
@@ -1063,7 +1195,7 @@ impl HtmlState {
         event: &str,
         expr: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        self.require_builder_cap(caps, HTML_CAP_DATASTAR)?;
         if event.is_empty() || !is_valid_html_attr(event) || expr.as_bytes().contains(&0) {
             return Err((MandrillStatus::ProtocolError, "invalid Datastar event attribute"));
         }
@@ -1086,7 +1218,7 @@ impl HtmlState {
         caps: u32,
         signal: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        self.require_builder_cap(caps, HTML_CAP_DATASTAR)?;
         let builder = HtmlBuilder::<HTML_CAP_DATASTAR>::from_parts(None, None, None, None)
             .map_err(map_html_err)?;
         let attr = builder.datastar_bind(signal);
@@ -1100,7 +1232,7 @@ impl HtmlState {
         caps: u32,
         json: &str,
     ) -> BridgeResult<()> {
-        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        self.require_builder_cap(caps, HTML_CAP_DATASTAR)?;
         let builder = HtmlBuilder::<HTML_CAP_DATASTAR>::from_parts(None, None, None, None)
             .map_err(map_html_err)?;
         let attr = builder.datastar_signals(json);
@@ -1431,10 +1563,12 @@ impl HtmlState {
             || !is_valid_sse_single_line(req.event_id.as_bytes())
             || !is_valid_sse_single_line(req.if_missing_policy.as_bytes())
         {
+            self.emit_datastar_error("patch_elements", "invalid_sse_field");
             return Err((MandrillStatus::ProtocolError, "invalid Datastar SSE field"));
         }
         let has_missing = only_missing || !req.if_missing_policy.is_empty();
         if use_vt && has_missing {
+            self.emit_datastar_error("patch_elements", "conflicting_options");
             return Err((
                 MandrillStatus::InvalidArg,
                 "use_view_transition and if_missing cannot be combined in effect_html::datastar",
@@ -1568,12 +1702,17 @@ impl HtmlState {
     ) -> BridgeResult<RegionalHtmlBytes> {
         let only_missing = parse_bool_u32(only_if_missing, "only_if_missing")?;
         if !is_valid_sse_single_line(event_id.as_bytes()) {
+            rt.html.emit_datastar_error("patch_signals", "invalid_event_id");
             return Err((MandrillStatus::ProtocolError, "invalid Datastar event_id"));
         }
-        let json_str = std::str::from_utf8(json_bytes)
-            .map_err(|_| (MandrillStatus::InvalidArg, "Datastar signals must be UTF-8 JSON"))?;
-        let _validated = parse_json_value(json_str, 64)
-            .map_err(|_| (MandrillStatus::ProtocolError, "invalid Datastar signals JSON"))?;
+        let json_str = std::str::from_utf8(json_bytes).map_err(|_| {
+            rt.html.emit_datastar_error("patch_signals", "invalid_utf8");
+            (MandrillStatus::InvalidArg, "Datastar signals must be UTF-8 JSON")
+        })?;
+        let _validated = parse_json_value(json_str, 64).map_err(|_| {
+            rt.html.emit_datastar_error("patch_signals", "invalid_json");
+            (MandrillStatus::ProtocolError, "invalid Datastar signals JSON")
+        })?;
         let eid_opt = (!event_id.is_empty()).then_some(event_id);
         rt.html
             .render_sse_frame(rt, json_bytes.len(), event_id.len(), |s| {
@@ -1593,6 +1732,7 @@ impl HtmlState {
             || !is_valid_sse_single_line(selector.as_bytes())
             || !is_valid_sse_single_line(event_id.as_bytes())
         {
+            self.emit_datastar_error("remove_elements", "invalid_selector_or_event_id");
             return Err((
                 MandrillStatus::ProtocolError,
                 "invalid Datastar remove selector/event_id",
@@ -1678,15 +1818,30 @@ pub const fn check_builder_caps(caps: u32, required_caps: u32) -> BridgeResult<b
     Ok((required_caps & !caps) == 0)
 }
 
-const fn require_builder_cap(caps: u32, required: u32) -> BridgeResult<()> {
-    match check_builder_caps(caps, required) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err((
-            MandrillStatus::MissingCapability,
-            "HtmlBuilder missing required capability bit",
-        )),
-        Err(err) => Err(err),
+fn extract_url_scheme_label(url: &str) -> StackFmt<24> {
+    let mut buf = StackFmt::<24>::new();
+    let trimmed = url.trim();
+    if let Some((scheme, _)) = trimmed.split_once(':') {
+        for ch in scheme.chars().take(24) {
+            let lower = ch.to_ascii_lowercase();
+            if memory_write! {
+                into: buf,
+                format: format_args!("{lower}"),
+            }
+            .is_err()
+            {
+                break;
+            }
+        }
+        if !buf.as_str().is_empty() {
+            return buf;
+        }
     }
+    let _ = memory_write! {
+        into: buf,
+        format: format_args!("unknown"),
+    };
+    buf
 }
 
 /// Stateless URL scheme safety predicate directly exposing `effect_html::security::is_safe_url_bytes`.

@@ -1,37 +1,8 @@
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Temporary external consumer checkout removed after each compiler-contract run.
-struct FixtureDirectory(
-    /// Temporary consumer sources owned exclusively by this harness invocation.
-    PathBuf,
-);
-impl Drop for FixtureDirectory {
-    /// Remove the harness-owned temporary checkout after all diagnostics are inspected.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Compile existing and composable macro consumers, checking targeted errors.
-#[test]
-fn external_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = FixtureDirectory(
-        std::env::temp_dir().join(format!("mandrill-effect-typing-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(directory.0.join("src"))?;
-    // The standalone fixture resolves offline. Use the workspace's pinned
-    // versions so Cargo can retain dependencies yanked after they were locked.
-    std::fs::copy(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-        directory.0.join("Cargo.lock"),
-    )?;
-    let manifest = format!(
-        "[package]\nname = \"effect-typing-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.100.0\"\n[workspace]\n[profile.dev]\ndebug = 0\nincremental = false\n[dependencies]\neffect = {{ path = {:?} }}\n",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
-    let cases = [
+const EXTERNAL_CASES: &[(&str, &str, Option<&str>)] = &[
         (
             "clock_now_without_storage",
             include_str!("ui/clock_now_without_storage.rs"),
@@ -269,10 +240,40 @@ fn external_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
         ("result", include_str!("ui/result.rs"), Some("Bindable")),
         ("refutable", include_str!("ui/refutable.rs"), Some("E0005")),
     ];
-    for (name, source, expected) in cases {
+
+/// Temporary external consumer checkout removed after each compiler-contract run.
+struct FixtureDirectory(
+    /// Temporary consumer sources owned exclusively by this harness invocation.
+    PathBuf,
+);
+impl Drop for FixtureDirectory {
+    /// Remove the harness-owned temporary checkout after all diagnostics are inspected.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Compile existing and composable macro consumers, checking targeted errors.
+#[test]
+fn external_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = FixtureDirectory(
+        std::env::temp_dir().join(format!("mandrill-effect-typing-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(directory.0.join("src"))?;
+    // The standalone fixture resolves offline. Use the workspace's pinned
+    // versions so Cargo can retain dependencies yanked after they were locked.
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        directory.0.join("Cargo.lock"),
+    )?;
+    let manifest = format!(
+        "[package]\nname = \"effect-typing-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.100.0\"\n[workspace]\n[profile.dev]\ndebug = 0\nincremental = false\n[dependencies]\neffect = {{ path = {:?} }}\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
+    for &(name, source, expected) in EXTERNAL_CASES {
         if std::env::var("EFFECT_TYPING_CASE")
-            .ok()
-            .is_some_and(|selected| !selected.split(',').any(|case| case == name))
+            .is_ok_and(|selected| !selected.split(',').any(|case| case == name))
         {
             continue;
         }
@@ -297,27 +298,7 @@ fn external_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Check existing typed feature contracts using paired accepted/rejected consumers.
-#[test]
-fn planned_feature_type_pairs() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
-        "mandrill-effect-feature-typing-{}",
-        std::process::id()
-    )));
-    std::fs::create_dir_all(directory.0.join("src"))?;
-    // The standalone fixture resolves offline. Use the workspace's pinned
-    // versions so Cargo can retain dependencies yanked after they were locked.
-    std::fs::copy(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-        directory.0.join("Cargo.lock"),
-    )?;
-    let manifest = format!(
-        "[package]\nname = \"effect-feature-typing-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.100.0\"\n[workspace]\n[profile.dev]\ndebug = 0\nincremental = false\n[dependencies]\neffect = {{ path = {:?} }}\n",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
-
-    let limits = r#"
+const PLANNED_FEATURE_LIMITS: &str = r"
 fn limits() -> effect::ParseLimits {
     let maximum = std::num::NonZeroUsize::new(256).unwrap();
     effect::ParseLimits {
@@ -325,11 +306,12 @@ fn limits() -> effect::ParseLimits {
         collection: maximum, issues: maximum,
     }
 }
-"#;
-    let pairs = [
+";
+
+const PLANNED_FEATURE_PAIRS: &[(&str, &str, &str, &str, &str)] = &[
         (
             "T01_wrong_schema_field_codec",
-            r#"
+            r"
 use effect::{schema, json_i64, json_string, ParsePolicy,
     SchemaErrorMode, UnknownFields, DuplicateFields};
 struct Record { count: i64 }
@@ -339,14 +321,14 @@ fn main() {
         duplicate_fields: DuplicateFields::Reject };
     let _ = schema! { struct Record { count: __TOKEN__ } policy: policy }.unwrap();
 }
-"#,
+",
             "json_i64()",
             "json_string()",
             "E0308",
         ),
         (
             "T02_decode_environment_direction",
-            r#"
+            r"
 use effect::{Codec, Effect, JsonValue, SchemaIssue};
 struct Decode;
 struct Encode;
@@ -360,7 +342,7 @@ fn main() {
     let _: Effect<i64, SchemaIssue, __TOKEN__> =
         codec.decode_once(JsonValue::from(1));
 }
-"#,
+",
             "Decode",
             "Encode",
             "E0308",
@@ -481,7 +463,7 @@ fn main() {
     __TOKEN__
 }
 "#,
-            r#"
+            r"
     fn accepted<R>(queue: DurableQueue<i64, Domain>)
     where
         R: HasPersistedQueueStore + HasWorkflowEngine + Send + Sync + 'static,
@@ -490,8 +472,8 @@ fn main() {
     {
         let _ = queue.require_physical_durability::<R>();
     }
-    "#,
-            r#"
+    ",
+            r"
     struct Volatile;
     impl HasPersistedQueueStore for Volatile {
         type Store = MemoryPersistedQueueStore;
@@ -504,7 +486,7 @@ fn main() {
     fn rejected(queue: DurableQueue<i64, Domain>) {
         let _ = queue.require_physical_durability::<Volatile>();
     }
-    "#,
+    ",
             "DurablePersistedQueueStore",
         ),
         (
@@ -540,14 +522,14 @@ fn main() {
         ),
         (
             "T10_domain_error_union_required",
-            r#"
+            r"
 use effect::Effect;
 fn main() {
     let first = Effect::<i64, &'static str>::succeed(1);
     let _: Effect<i64, usize> = first__TOKEN__.flat_map(
         |_| Effect::<i64, usize>::succeed(2));
 }
-"#,
+",
             ".map_error(|_| 0_usize)",
             "",
             "E0308",
@@ -600,7 +582,7 @@ fn main() {
         ),
         (
             "T18_wrong_transaction_reference_type",
-            r#"
+            r"
 use effect::transactional::TransactionDomain;
 use std::sync::Arc;
 fn main() {
@@ -608,7 +590,7 @@ fn main() {
     let reference = domain.reference(0_i64).unwrap();
     let _ = reference.write::<()>(Arc::new(__TOKEN__));
 }
-"#,
+",
             "1_i64",
             "\"wrong\"",
             "E0308",
@@ -788,7 +770,7 @@ fn main() {
         ),
         (
             "T12_public_cpu_capability_boundary",
-            r#"
+            r"
 use effect::{CpuExecutor, Defect, ScheduledJob};
 struct Workers;
 impl CpuExecutor for Workers {
@@ -797,7 +779,7 @@ impl CpuExecutor for Workers {
     }
 }
 fn main() { let _: &dyn CpuExecutor = &Workers; }
-"#,
+",
             "std::thread::Builder::new().spawn(move || { let _ = job.run(); }).map(|_| ()).map_err(Defect::from_io)",
             "let _ = job.pending; Ok(())",
             "E0616",
@@ -973,10 +955,29 @@ fn main() {}
         ),
     ];
 
-    for (name, source, positive, negative, diagnostic) in pairs {
+/// Check existing typed feature contracts using paired accepted/rejected consumers.
+#[test]
+fn planned_feature_type_pairs() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "mandrill-effect-feature-typing-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(directory.0.join("src"))?;
+    // The standalone fixture resolves offline. Use the workspace's pinned
+    // versions so Cargo can retain dependencies yanked after they were locked.
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        directory.0.join("Cargo.lock"),
+    )?;
+    let manifest = format!(
+        "[package]\nname = \"effect-feature-typing-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.100.0\"\n[workspace]\n[profile.dev]\ndebug = 0\nincremental = false\n[dependencies]\neffect = {{ path = {:?} }}\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
+
+    for &(name, source, positive, negative, diagnostic) in PLANNED_FEATURE_PAIRS {
         if std::env::var("EFFECT_TYPING_CASE")
-            .ok()
-            .is_some_and(|selected| !selected.split(',').any(|case| case == name))
+            .is_ok_and(|selected| !selected.split(',').any(|case| case == name))
         {
             continue;
         }
@@ -984,7 +985,7 @@ fn main() {}
             ("positive", positive, None),
             ("negative", negative, Some(diagnostic)),
         ] {
-            let case = source.replace("__TOKEN__", token) + limits;
+            let case = source.replace("__TOKEN__", token) + PLANNED_FEATURE_LIMITS;
             std::fs::write(directory.0.join("src/main.rs"), case)?;
             let output = Command::new(env!("CARGO"))
                 .args(["check", "--quiet", "--offline", "--manifest-path"])
@@ -1007,20 +1008,157 @@ fn main() {}
     Ok(())
 }
 
-/// Diagnose distinct domain syntax/phase misuse contracts and transitive facade expansion.
-#[test]
-fn extension_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let directory = FixtureDirectory(
-        std::env::temp_dir().join(format!("mandrill-extension-typing-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(directory.0.join("src"))?;
-    // The standalone fixture resolves offline. Use the workspace's pinned
-    // versions so Cargo can retain dependencies yanked after they were locked.
-    std::fs::copy(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-        directory.0.join("Cargo.lock"),
-    )?;
+const EXTENSION_CASES: &[(&str, &str, &str)] = &[
+    (
+        "sql_identifier",
+        "\nuse effect_sql::{sql};\nsql! { identifier(\"a..b\"); }",
+        "identifier parts must be nonempty",
+    ),
+    (
+        "sql_assignment",
+        "\nuse effect_sql::{sql_insert};\nsql_insert! { table: \"orders\", value(\"id\", 1); value(\"id\", 2); }",
+        "duplicate mutation column",
+    ),
+    (
+        "sql_guard",
+        "\nuse effect_sql::{sql_update};\nsql_update! { table: \"orders\", set(\"ready\", true); }",
+        "exactly one WHERE",
+    ),
+    (
+        "sql_projection",
+        "\nuse effect_sql::{sql_with};\nsql_with! { select: (), effect: (), run: () }",
+        "requires exactly one",
+    ),
+    (
+        "endpoint_forms",
+        "\nuse effect_server::{endpoint};\nendpoint! { body { () } effect: () }",
+        "mutually exclusive",
+    ),
+    (
+        "reply_terminal",
+        "\nuse effect_server::{reply};\nreply! { text(\"a\"); text(\"b\"); }",
+        "exactly one terminal body",
+    ),
+    (
+        "reply_status",
+        "\nuse effect_server::{reply};\nreply! { status(()); no_content(); }",
+        "bodyless terminal controls its own status",
+    ),
+    (
+        "route_shape",
+        "\nuse effect_server::{route};\nroute! { literal(\"/{id}\"); }",
+        "without captures",
+    ),
+    (
+        "route_phase",
+        "\nuse effect_server::{route};\nroute! { capture(\"id\", ()); }",
+        "before captures",
+    ),
+    (
+        "registration",
+        "\nuse effect_server::{registered};\nregistered! { endpoint: (), authorize(\"customer\"); allow_anonymous(true); }",
+        "conflicts with authorize",
+    ),
+    (
+        "representation",
+        "\nuse effect_server::{representations};\nrepresentations! {}",
+        "requires an alternative",
+    ),
+    (
+        "router_arity",
+        "\nuse effect_server::{router};\nrouter! { get(()); }",
+        "requires 2 arguments",
+    ),
+    (
+        "routes_arity",
+        "\nuse effect_server::{routes};\nroutes! { methods((), ()); }",
+        "requires 3 arguments",
+    ),
+    (
+        "pipeline_callback",
+        "\nuse effect_server::{pipeline};\npipeline! { before |a,b| { () } }",
+        "wrong inline callback parameter count",
+    ),
+    (
+        "server_required",
+        "\nuse effect_server::{server};\nserver! {}",
+        "server requires policy",
+    ),
+    (
+        "stream_forms",
+        "\nuse effect_server::{stream};\nstream! { source: (), body |writer| { () } }",
+        "mutually exclusive",
+    ),
+    (
+        "identity_duplicate",
+        "\nuse effect_server_identity::{identity_store};\nidentity_store! { backend: (), backend: () }",
+        "duplicate Identity field",
+    ),
+    (
+        "identity_required",
+        concat!(
+            "\nuse effect_server_identity::",
+            "{",
+            "identity",
+            "};\nidentity! ",
+            "{}",
+        ),
+        "missing Identity field: storage",
+    ),
+    (
+        "identity_endpoint",
+        "\nuse effect_server_identity::{identity_endpoints};\nidentity_endpoints! {}",
+        "missing Identity endpoint field: identity",
+    ),
+    (
+        "web_required",
+        "\nuse effect_server_web::{web};\nweb! {}",
+        "missing required Web field",
+    ),
+    (
+        "security_duplicate",
+        "\nuse effect_server_web::{security};\nsecurity! { body_limit: (), body_limit: () }",
+        "duplicate Web descriptor field",
+    ),
+    (
+        "csp_duplicate",
+        "\nuse effect_server_web::{csp};\ncsp! { directive(\"default-src\", ()); directive(\"default-src\", ()); }",
+        "duplicate CSP directive",
+    ),
+    (
+        "cache_required",
+        "\nuse effect_server_web::{read_through};\nread_through! {}",
+        "missing required Web field `scope`",
+    ),
+    (
+        "dependency_required",
+        "\nuse effect_server_web::{dependent_read_through};\ndependent_read_through! {}",
+        "missing required Web field `scope`",
+    ),
+    (
+        "availability_required",
+        "\nuse effect_server_web::{availability};\navailability! {}",
+        "missing required Web field `service`",
+    ),
+    (
+        "message_duplicate",
+        "\nuse effect_server_web::{message_arguments};\nmessage_arguments! { message: (), field(\"drink\", 1); field(\"drink\", 2); }",
+        "empty/duplicate message field",
+    ),
+    (
+        "localization_required",
+        "\nuse effect_server_web::{localization};\nlocalization! {}",
+        "missing required Web field `catalogue`",
+    ),
+    (
+        "otel_forms",
+        "\nuse effect_otel::{otel};\notel! { name: \"order\", body { () }, effect: () }",
+        "requires exactly one",
+    ),
+];
+
+/// Build the standalone offline consumer manifest for extension contract checks.
+fn build_extension_manifest(root: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut manifest = String::from(
         "[package]\nname = \"extension-typing-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.100.0\"\n[workspace]\n[profile.dev]\ndebug = 0\nincremental = false\n[features]\ndefault = [\"sqlx-turso\"]\nsqlx-turso = []\n[dependencies]\n",
     );
@@ -1047,15 +1185,17 @@ fn extension_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
             .map(|value| format!("{value:?}"))
             .collect::<Vec<_>>()
             .join(",");
-        manifest.push_str(&format!(
-            "{package} = {{ path = {:?}, features = [{features}] }}\n",
-            root.join("crates").join(folder)
-        ));
+        writeln!(
+            manifest,
+            "{package} = {{ path = \"{}\", features = [{features}] }}",
+            root.join("crates").join(folder).display()
+        )?;
     }
-    manifest.push_str(&format!(
-        "sqlx = {{ package = \"sqlx-turso-sqlx\", path = {:?}, features = [\"derive\", \"runtime-tokio\"] }}\n",
-        root.join("crates/sqlx")
-    ));
+    writeln!(
+        manifest,
+        "sqlx = {{ package = \"sqlx-turso-sqlx\", path = \"{}\", features = [\"derive\", \"runtime-tokio\"] }}",
+        root.join("crates/sqlx").display()
+    )?;
     manifest.push_str("tokio = { version = \"1.53.1\", features = [\"macros\", \"rt-multi-thread\", \"net\", \"io-util\", \"sync\", \"time\", \"signal\"] }\naxum = { version = \"0.8.9\", default-features = false }\nhttp = \"1.5.0\"\nbytes = \"1.12.1\"\nhttp-body-util = \"0.1.5\"\nopentelemetry = { version = \"0.32.0\", features = [\"trace\", \"metrics\", \"logs\"] }\nopentelemetry_sdk = { version = \"0.32.1\", features = [\"trace\", \"metrics\", \"logs\", \"testing\"] }\ntracing = \"0.1.44\"\nserde_json = \"1.0.151\"\n");
     manifest.push_str("serde = { version = \"1.0.229\", features = [\"derive\"] }\ntime = { version = \"0.3.55\", features = [\"serde\", \"formatting\", \"parsing\"] }\nuuid = { version = \"1.26.1\", features = [\"v4\", \"v7\"] }\n");
     let workspace = std::fs::read_to_string(root.join("Cargo.toml"))?;
@@ -1065,7 +1205,24 @@ fn extension_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("workspace Identity dependency is missing")?;
     manifest.push_str(identity);
     manifest.push('\n');
-    std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
+    Ok(manifest)
+}
+
+/// Diagnose distinct domain syntax/phase misuse contracts and transitive facade expansion.
+#[test]
+fn extension_compiler_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let directory = FixtureDirectory(
+        std::env::temp_dir().join(format!("mandrill-extension-typing-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(directory.0.join("src"))?;
+    // The standalone fixture resolves offline. Use the workspace's pinned
+    // versions so Cargo can retain dependencies yanked after they were locked.
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        directory.0.join("Cargo.lock"),
+    )?;
+    let manifest = build_extension_manifest(&root)?;
 
     // The extension facade also owns expansion when Effect is only transitive.
     let facade_manifest = manifest
@@ -1096,148 +1253,7 @@ fn main() {
     );
     std::fs::write(directory.0.join("Cargo.toml"), &manifest)?;
 
-    for (name, source, reason) in [
-        (
-            "sql_identifier",
-            "\nuse effect_sql::{sql};\nsql! { identifier(\"a..b\"); }",
-            "identifier parts must be nonempty",
-        ),
-        (
-            "sql_assignment",
-            "\nuse effect_sql::{sql_insert};\nsql_insert! { table: \"orders\", value(\"id\", 1); value(\"id\", 2); }",
-            "duplicate mutation column",
-        ),
-        (
-            "sql_guard",
-            "\nuse effect_sql::{sql_update};\nsql_update! { table: \"orders\", set(\"ready\", true); }",
-            "exactly one WHERE",
-        ),
-        (
-            "sql_projection",
-            "\nuse effect_sql::{sql_with};\nsql_with! { select: (), effect: (), run: () }",
-            "requires exactly one",
-        ),
-        (
-            "endpoint_forms",
-            "\nuse effect_server::{endpoint};\nendpoint! { body { () } effect: () }",
-            "mutually exclusive",
-        ),
-        (
-            "reply_terminal",
-            "\nuse effect_server::{reply};\nreply! { text(\"a\"); text(\"b\"); }",
-            "exactly one terminal body",
-        ),
-        (
-            "reply_status",
-            "\nuse effect_server::{reply};\nreply! { status(()); no_content(); }",
-            "bodyless terminal controls its own status",
-        ),
-        (
-            "route_shape",
-            "\nuse effect_server::{route};\nroute! { literal(\"/{id}\"); }",
-            "without captures",
-        ),
-        (
-            "route_phase",
-            "\nuse effect_server::{route};\nroute! { capture(\"id\", ()); }",
-            "before captures",
-        ),
-        (
-            "registration",
-            "\nuse effect_server::{registered};\nregistered! { endpoint: (), authorize(\"customer\"); allow_anonymous(true); }",
-            "conflicts with authorize",
-        ),
-        (
-            "representation",
-            "\nuse effect_server::{representations};\nrepresentations! {}",
-            "requires an alternative",
-        ),
-        (
-            "router_arity",
-            "\nuse effect_server::{router};\nrouter! { get(()); }",
-            "requires 2 arguments",
-        ),
-        (
-            "routes_arity",
-            "\nuse effect_server::{routes};\nroutes! { methods((), ()); }",
-            "requires 3 arguments",
-        ),
-        (
-            "pipeline_callback",
-            "\nuse effect_server::{pipeline};\npipeline! { before |a,b| { () } }",
-            "wrong inline callback parameter count",
-        ),
-        (
-            "server_required",
-            "\nuse effect_server::{server};\nserver! {}",
-            "server requires policy",
-        ),
-        (
-            "stream_forms",
-            "\nuse effect_server::{stream};\nstream! { source: (), body |writer| { () } }",
-            "mutually exclusive",
-        ),
-        (
-            "identity_duplicate",
-            "\nuse effect_server_identity::{identity_store};\nidentity_store! { backend: (), backend: () }",
-            "duplicate Identity field",
-        ),
-        (
-            "identity_required",
-            "\nuse effect_server_identity::{identity};\nidentity! {}",
-            "missing Identity field: storage",
-        ),
-        (
-            "identity_endpoint",
-            "\nuse effect_server_identity::{identity_endpoints};\nidentity_endpoints! {}",
-            "missing Identity endpoint field: identity",
-        ),
-        (
-            "web_required",
-            "\nuse effect_server_web::{web};\nweb! {}",
-            "missing required Web field",
-        ),
-        (
-            "security_duplicate",
-            "\nuse effect_server_web::{security};\nsecurity! { body_limit: (), body_limit: () }",
-            "duplicate Web descriptor field",
-        ),
-        (
-            "csp_duplicate",
-            "\nuse effect_server_web::{csp};\ncsp! { directive(\"default-src\", ()); directive(\"default-src\", ()); }",
-            "duplicate CSP directive",
-        ),
-        (
-            "cache_required",
-            "\nuse effect_server_web::{read_through};\nread_through! {}",
-            "missing required Web field `scope`",
-        ),
-        (
-            "dependency_required",
-            "\nuse effect_server_web::{dependent_read_through};\ndependent_read_through! {}",
-            "missing required Web field `scope`",
-        ),
-        (
-            "availability_required",
-            "\nuse effect_server_web::{availability};\navailability! {}",
-            "missing required Web field `service`",
-        ),
-        (
-            "message_duplicate",
-            "\nuse effect_server_web::{message_arguments};\nmessage_arguments! { message: (), field(\"drink\", 1); field(\"drink\", 2); }",
-            "empty/duplicate message field",
-        ),
-        (
-            "localization_required",
-            "\nuse effect_server_web::{localization};\nlocalization! {}",
-            "missing required Web field `catalogue`",
-        ),
-        (
-            "otel_forms",
-            "\nuse effect_otel::{otel};\notel! { name: \"order\", body { () }, effect: () }",
-            "requires exactly one",
-        ),
-    ] {
+    for &(name, source, reason) in EXTENSION_CASES {
         let (imports, expression) = source
             .trim_start()
             .split_once('\n')

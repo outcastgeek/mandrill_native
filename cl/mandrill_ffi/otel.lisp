@@ -92,6 +92,29 @@
 (def-rt-cfun "mandrill_runtime_inflight_ops" %runtime-inflight-ops
   ((runtime :pointer) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
 
+(def-rt-cfun "mandrill_otel_filter_allows" %otel-filter-allows
+  ((runtime :pointer)
+   (target-ptr :pointer) (target-len mandrill-usize)
+   (level-code :uint32)
+   (out-allowed :pointer)))
+
+(def-rt-cfun "mandrill_otel_read_recent_spans" %otel-read-recent-spans
+  ((runtime :pointer) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_otel_log_structured" %otel-log-structured
+  ((runtime :pointer)
+   (level-code :uint32)
+   (target-ptr :pointer) (target-len mandrill-usize)
+   (event-ptr :pointer) (event-len mandrill-usize)
+   (msg-ptr :pointer) (msg-len mandrill-usize)
+   (trace-id-hi :uint64) (trace-id-lo :uint64)
+   (span-id :uint64) (parent-span-id :uint64)))
+
+(def-rt-cfun "mandrill_otel_span_start_child" %otel-span-start-child
+  ((runtime :pointer) (spec :pointer) (parent-span-id :uint64)
+   (out-span-handle :pointer) (out-trace-id-hi :pointer)
+   (out-trace-id-lo :pointer) (out-span-id :pointer)))
+
 ;; W3C Trace Context Level 1 §3.2 canonical `traceparent` length (`00-<32 hex>-<16 hex>-<2 hex>` = 55 ASCII bytes).
 (defconstant +w3c-traceparent-bytes+ 55)
 
@@ -382,3 +405,55 @@ batch limits, shutdown budget, and tracing flags."
   (call-with-resizable-out-string capacity
     (lambda (out-ptr out-cap out-len)
       (%runtime-inflight-ops runtime out-ptr out-cap out-len))))
+
+(defun otel-filter-allows (runtime target level-code)
+  "Return T when Rust's live tracing filter admits TARGET at LEVEL-CODE, NIL otherwise."
+  (when (or (null runtime) (cffi:null-pointer-p runtime))
+    (return-from otel-filter-allows nil))
+  (with-utf8-foreign-slice (t-ptr t-len (or target ""))
+    (cffi:with-foreign-object (out-allowed :uint32)
+      (setf (cffi:mem-ref out-allowed :uint32) 0)
+      (let ((status (%otel-filter-allows runtime t-ptr t-len level-code out-allowed)))
+        (and (= status +mandrill-status-ok+)
+             (not (zerop (cffi:mem-ref out-allowed :uint32))))))))
+
+(defun otel-read-recent-spans (runtime &key (capacity 0))
+  "Read recent structured spans retained in `OtelSubsystemState`'s bounded span ring."
+  (call-with-resizable-out-string capacity
+    (lambda (out-ptr out-cap out-len)
+      (%otel-read-recent-spans runtime out-ptr out-cap out-len))))
+
+(defun otel-log-structured (runtime level-code target event-name message
+                            &key (trace-id-hi 0) (trace-id-lo 0)
+                                 (span-id 0) (parent-span-id 0))
+  "Emit a structured log record with explicit event name and full W3C trace/span/parent IDs."
+  (with-foreign-slices ((t-ptr t-len (or target ""))
+                        (e-ptr e-len (or event-name ""))
+                        (m-ptr m-len (or message "")))
+    (%otel-log-structured runtime level-code
+                          t-ptr t-len e-ptr e-len m-ptr m-len
+                          trace-id-hi trace-id-lo span-id parent-span-id)))
+
+(defun otel-span-start-child (runtime name
+                              &key (traceparent "")
+                                   (parent-span-id 0)
+                                   (span-kind +mandrill-otel-span-internal+)
+                                   (log-level +mandrill-otel-log-info+))
+  "Start a child span explicitly linked to PARENT-SPAN-ID. Returns `(values span-handle hi lo sid)`."
+  (with-foreign-slices ((n-ptr n-len name) (tp-ptr tp-len (or traceparent "")))
+    (cffi:with-foreign-objects ((spec '(:struct mandrill-otel-span-spec))
+                                (out-handle :uint64) (out-hi :uint64)
+                                (out-lo :uint64) (out-span :uint64))
+      (set-foreign-slots! spec mandrill-otel-span-spec
+        (:slice name n-ptr n-len) (:slice traceparent tp-ptr tp-len)
+        (span-kind span-kind) (log-level log-level))
+      (setf (cffi:mem-ref out-handle :uint64) 0 (cffi:mem-ref out-hi :uint64) 0
+            (cffi:mem-ref out-lo :uint64) 0     (cffi:mem-ref out-span :uint64) 0)
+      (let ((status (%otel-span-start-child
+                     runtime spec parent-span-id out-handle out-hi out-lo out-span)))
+        (unless (= status +mandrill-status-ok+)
+          (error "mandrill_otel_span_start_child failed for ~S (status=~D)" name status))
+        (values (cffi:mem-ref out-handle :uint64)
+                (cffi:mem-ref out-hi :uint64)
+                (cffi:mem-ref out-lo :uint64)
+                (cffi:mem-ref out-span :uint64))))))

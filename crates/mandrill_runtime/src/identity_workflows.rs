@@ -8,10 +8,13 @@ use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::identity::{
     IdentityEngine, IdentityState, authenticate_cookie_session_effect,
-    finish_login_outcome_effect, validate_invocation_policies,
+    finish_login_outcome_effect, record_rejected_login_telemetry, validate_invocation_policies,
 };
 use crate::identity_config::{
-    base64_url_decode, base64_url_encode, check_identity_result, push_str, push_u32,
+    base64_url_decode, base64_url_encode, check_identity_result, log_identity_access_denied_sync,
+    log_identity_csrf_rejected_sync, log_identity_delivery_failed_sync,
+    log_identity_mfa_failed_sync, log_identity_session_revoked_sync, push_str, push_u32,
+    record_identity_login_metric_sync, unprotect_session_from_header,
 };
 use crate::identity_keyring::{
     DurableRequestDoc, MandrillExternalEvidence, PersonalDataJobDoc, PreferenceDoc,
@@ -64,6 +67,7 @@ use effect_server_identity::{
 };
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Instant;
 
 const MAX_SCOPED_PAGE_LIMIT: u32 = 200;
 const NATIVE_PAGE_CHUNK: u32 = 100;
@@ -195,7 +199,8 @@ impl IdentityState {
     pub fn keyring_rotate(&self) -> BridgeResult<String> {
         let engine = self.require_engine()?;
         let _ = engine.protected_store.inner().configuration();
-        let eff = rotate_keyring_effect(engine.key_repo.clone());
+        let eff = rotate_keyring_effect(engine.key_repo.clone(), Arc::clone(&self.env));
+        drop(engine);
         self.run_sync(&eff, "identity keyring_rotate failed")
     }
 
@@ -274,6 +279,7 @@ impl IdentityState {
             .map(|u| u.as_str().to_owned())
             .ok_or((MandrillStatus::Unauthorized, "authenticated user has no username"))?;
         let session_id = session.1.session_id.clone();
+        let subject_for_log = user_name.clone();
         let login_eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
@@ -284,19 +290,43 @@ impl IdentityState {
                 lockout_on_failure: engine.policy.lockout.on_failure,
             }),
         };
+        let engine_ref = Arc::clone(&engine);
         drop(engine);
         match self.run_sync(&login_eff, "identity step_up_password login failed")? {
             LoginOutcome::Completed { actor, recent, .. } => {
                 if actor.user_id() != cookie_actor.user_id() {
+                    drop(engine_ref);
                     return Err((MandrillStatus::Unauthorized, "step-up user mismatch"));
                 }
+                record_identity_login_metric_sync(&self.env, "succeeded", "step_up");
+                drop(engine_ref);
                 self.retain_recent_grant(&session_id, recent)
             }
-            LoginOutcome::Pending(_) => Err((
-                MandrillStatus::RequiresTwoFactor,
-                "step-up requires two-factor authentication",
-            )),
-            LoginOutcome::Rejected(_) => Err((MandrillStatus::Unauthorized, "invalid password")),
+            LoginOutcome::Pending(_) => {
+                record_identity_login_metric_sync(
+                    &self.env,
+                    "pending_mfa",
+                    "requires_two_factor",
+                );
+                drop(engine_ref);
+                Err((
+                    MandrillStatus::RequiresTwoFactor,
+                    "step-up requires two-factor authentication",
+                ))
+            }
+            LoginOutcome::Rejected(_) => {
+                let rt_env = Arc::clone(&self.env);
+                let rej_eff = effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        record_rejected_login_telemetry(&rt_env, &engine_ref, &subject_for_log).await;
+                        Ok::<(), MandrillStatus>(())
+                    },
+                    on_error: core::convert::identity,
+                };
+                let _ = self.run_sync(&rej_eff, "identity step_up rejected telemetry");
+                Err((MandrillStatus::Unauthorized, "invalid password"))
+            }
         }
     }
 
@@ -487,18 +517,24 @@ impl IdentityState {
         pending_token: &str,
         code: &str,
     ) -> BridgeResult<String> {
-        let engine = self.require_engine()?;
         let pending = self.take_pending_login(pending_token)?;
-        let complete_eff = identity! {
-            identity: &engine.definition,
-            storage: &engine.backing.construction,
-            complete_authenticator(AuthenticatorCompletion {
-                pending,
-                code: code.to_owned(),
-                persistent: false,
-            }),
+        let res = {
+            let engine = self.require_engine()?;
+            let complete_eff = identity! {
+                identity: &engine.definition,
+                storage: &engine.backing.construction,
+                complete_authenticator(AuthenticatorCompletion {
+                    pending,
+                    code: code.to_owned(),
+                    persistent: false,
+                }),
+            };
+            self.complete_step_up_to_cookie(engine, complete_eff, "identity mfa_verify_totp failed")
         };
-        self.complete_step_up_to_cookie(engine, complete_eff, "identity mfa_verify_totp failed")
+        if res.is_err() {
+            log_identity_mfa_failed_sync(&self.env, "totp", "invalid_code");
+        }
+        res
     }
 
     pub fn mfa_consume_recovery_code(
@@ -506,33 +542,48 @@ impl IdentityState {
         pending_token: &str,
         recovery_code: &str,
     ) -> BridgeResult<String> {
-        let engine = self.require_engine()?;
-        let parsed_code = RecoveryCode::parse(recovery_code.trim())
-            .map_err(|_| (MandrillStatus::Unauthorized, "invalid recovery code format"))?;
+        let parsed_code = RecoveryCode::parse(recovery_code.trim()).map_err(|_| {
+            log_identity_mfa_failed_sync(&self.env, "recovery_code", "invalid_format");
+            (MandrillStatus::Unauthorized, "invalid recovery code format")
+        })?;
         let pending = self.take_pending_login(pending_token)?;
-        let complete_eff = identity! {
-            identity: &engine.definition,
-            storage: &engine.backing.construction,
-            complete_recovery_code(RecoveryCodeCompletion {
-                pending,
-                code: parsed_code,
-                persistent: false,
-            }),
+        let res = {
+            let engine = self.require_engine()?;
+            let complete_eff = identity! {
+                identity: &engine.definition,
+                storage: &engine.backing.construction,
+                complete_recovery_code(RecoveryCodeCompletion {
+                    pending,
+                    code: parsed_code,
+                    persistent: false,
+                }),
+            };
+            self.complete_step_up_to_cookie(
+                engine,
+                complete_eff,
+                "identity mfa_consume_recovery_code failed",
+            )
         };
-        self.complete_step_up_to_cookie(
-            engine,
-            complete_eff,
-            "identity mfa_consume_recovery_code failed",
-        )
+        if res.is_err() {
+            log_identity_mfa_failed_sync(&self.env, "recovery_code", "invalid_code");
+        }
+        res
     }
 
     pub fn complete_pending_factor(
         self: &Arc<Self>,
         req: &PendingFactorRequest<'_>,
     ) -> BridgeResult<String> {
-        let engine = self.require_engine()?;
         let pending = self.take_pending_login(req.pending_token)?;
-        let (eff, ctx) = match req.kind {
+        let stage = match req.kind {
+            PendingFactorKind::ExternalAuthenticator => "external_totp",
+            PendingFactorKind::ExternalRecoveryCode => "external_recovery_code",
+            PendingFactorKind::RegistryFactor => "registry_factor",
+            PendingFactorKind::ExternalRegistryFactor => "external_registry_factor",
+        };
+        let res = {
+            let engine = self.require_engine()?;
+            let (eff, ctx) = match req.kind {
             PendingFactorKind::ExternalAuthenticator => (
                 identity! {
                     identity: &engine.definition,
@@ -546,8 +597,10 @@ impl IdentityState {
                 "identity complete_external_authenticator failed",
             ),
             PendingFactorKind::ExternalRecoveryCode => {
-                let parsed = RecoveryCode::parse(req.code.trim())
-                    .map_err(|_| (MandrillStatus::Unauthorized, "invalid recovery code format"))?;
+                let parsed = RecoveryCode::parse(req.code.trim()).map_err(|_| {
+                    log_identity_mfa_failed_sync(&self.env, stage, "invalid_format");
+                    (MandrillStatus::Unauthorized, "invalid recovery code format")
+                })?;
                 (
                     identity! {
                         identity: &engine.definition,
@@ -597,6 +650,11 @@ impl IdentityState {
             }
         };
         self.complete_step_up_to_cookie(engine, eff, ctx)
+        };
+        if res.is_err() {
+            log_identity_mfa_failed_sync(&self.env, stage, "invalid_code");
+        }
+        res
     }
 
     pub fn pending_factor_providers(&self, pending_token: &str) -> BridgeResult<String> {
@@ -658,7 +716,11 @@ impl IdentityState {
             enable_authenticator(recent, code.trim().to_owned()),
         };
         drop(engine);
-        self.run_sync(&eff, "identity enable_authenticator failed")
+        let res = self.run_sync(&eff, "identity enable_authenticator failed");
+        if res.is_err() {
+            log_identity_mfa_failed_sync(&self.env, "enable_authenticator", "invalid_code");
+        }
+        res
     }
 
     pub fn disable_two_factor(&self, cookie_header: &str) -> BridgeResult<()> {
@@ -1025,14 +1087,34 @@ impl IdentityState {
         };
         let outcome = self.run_sync(&login_eff, "identity bearer_issue login failed")?;
         let actor = match outcome {
-            LoginOutcome::Completed { actor, .. } => actor,
+            LoginOutcome::Completed { actor, .. } => {
+                record_identity_login_metric_sync(&self.env, "succeeded", "bearer_issue");
+                actor
+            }
             LoginOutcome::Pending(_) => {
+                record_identity_login_metric_sync(
+                    &self.env,
+                    "pending_mfa",
+                    "requires_two_factor",
+                );
                 return Err((
                     MandrillStatus::RequiresTwoFactor,
                     "bearer_issue requires two-factor authentication",
                 ));
             }
             LoginOutcome::Rejected(_) => {
+                let rt_env = Arc::clone(&self.env);
+                let engine_ref = Arc::clone(&engine);
+                let subject_for_log = uname.to_string();
+                let rej_eff = effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        record_rejected_login_telemetry(&rt_env, &engine_ref, &subject_for_log).await;
+                        Ok::<(), MandrillStatus>(())
+                    },
+                    on_error: core::convert::identity,
+                };
+                let _ = self.run_sync(&rej_eff, "identity bearer_issue rejected telemetry");
                 return Err((MandrillStatus::Unauthorized, "invalid bearer credentials"));
             }
         };
@@ -1142,21 +1224,17 @@ impl IdentityState {
                 authority.from_completed(&completed).await
             },
         };
-        let eng_logout = Arc::clone(&engine);
-        let bound = effect! {
-            bind;
+        let actor = self.run_sync(&verify_eff, "identity bearer_logout verify failed")?;
+        let actor_id = actor.user_id().to_string();
+        let logout_eff = identity! {
+            identity: &engine.definition,
             storage: &engine.backing.construction,
-            program: verify_eff,
-            body: move |actor| {
-                identity! {
-                    identity: &eng_logout.definition,
-                    storage: &eng_logout.backing.construction,
-                    logout_bearer(actor),
-                }
-            },
+            logout_bearer(actor),
         };
         drop(engine);
-        self.run_sync(&bound, "identity bearer_logout failed")
+        self.run_sync(&logout_eff, "identity bearer_logout failed")?;
+        log_identity_session_revoked_sync(&self.env, "bearer", &actor_id, "bearer_logout");
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1373,18 +1451,25 @@ impl IdentityState {
     }
 
     pub fn delete_account(&self, cookie_header: &str) -> BridgeResult<()> {
-        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let (engine, sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let actor_id =
+            unprotect_session_from_header(&engine.protector, &engine.policy, cookie_header)
+                .map_or_else(|_| String::new(), |e| e.user_id);
         let eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
             delete_account(recent),
         };
         drop(engine);
-        self.run_sync(&eff, "identity delete_account failed")
+        self.run_sync(&eff, "identity delete_account failed")?;
+        log_identity_session_revoked_sync(&self.env, &sid, &actor_id, "account_deleted");
+        Ok(())
     }
 
     pub fn deliver_request(&self, req: &DurableRequestInput<'_>) -> BridgeResult<(String, String)> {
+        let started = Instant::now();
         let (id, expires_at, doc) = parse_durable_request(req)?;
+        let kind_label = doc.kind.clone();
         let (engine, actor) = self.authenticate_cookie_for_workflow(req.cookie_header)?;
         let eff = identity! {
             identity: &engine.definition,
@@ -1395,11 +1480,18 @@ impl IdentityState {
             },
         };
         drop(engine);
-        self.run_sync(&eff, "identity deliver failed")
+        let res = self.run_sync(&eff, "identity deliver failed");
+        if let Err((st, _)) = res {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            log_identity_delivery_failed_sync(&self.env, &kind_label, st, dur_ms);
+        }
+        res
     }
 
     pub fn notify_request(&self, req: &DurableRequestInput<'_>) -> BridgeResult<(String, String)> {
+        let started = Instant::now();
         let (id, expires_at, doc) = parse_durable_request(req)?;
+        let kind_label = doc.kind.clone();
         let (engine, actor) = self.authenticate_cookie_for_workflow(req.cookie_header)?;
         let eff = identity! {
             identity: &engine.definition,
@@ -1410,13 +1502,19 @@ impl IdentityState {
             },
         };
         drop(engine);
-        self.run_sync(&eff, "identity notify failed")
+        let res = self.run_sync(&eff, "identity notify failed");
+        if let Err((st, _)) = res {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            log_identity_delivery_failed_sync(&self.env, &kind_label, st, dur_ms);
+        }
+        res
     }
 
     pub fn request_personal_data_job(
         &self,
         req: &DurableRequestInput<'_>,
     ) -> BridgeResult<(String, String)> {
+        let started = Instant::now();
         let id = parse_optional_uuid_or_new(req.request_id, "invalid personal_data_job UUID")?;
         let expires_at = parse_optional_ttl_expiry(req.ttl_secs)?;
         let export_json = if req.payload_json.trim().is_empty() {
@@ -1441,7 +1539,12 @@ impl IdentityState {
             },
         };
         drop(engine);
-        self.run_sync(&eff, "identity request_personal_data_job failed")
+        let res = self.run_sync(&eff, "identity request_personal_data_job failed");
+        if let Err((st, _)) = res {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            log_identity_delivery_failed_sync(&self.env, "personal_data_job", st, dur_ms);
+        }
+        res
     }
 
     // -----------------------------------------------------------------------
@@ -1589,28 +1692,47 @@ impl IdentityState {
                     "identity selected_antiforgery_stage failed",
                 )
             }
-            5 => {
-                self.install_stage_actor_if_present(&engine, &server_req, req)?;
-                let policy = parse_stage_authorization_policy(
-                    &engine.policy.permission_claim_type,
-                    req.required_policy,
-                )?;
-                let eff = identity! {
-                    identity: &engine.definition,
-                    storage: &engine.backing.construction,
-                    authorization_stage(policy),
-                }(server_req);
-                drop(engine);
-                self.run_sync(&eff, "identity authorization_stage failed")?;
-                return Ok(true);
-            }
+            5 => return self.run_authorization_stage(engine, server_req, req),
             _ => {
                 drop(engine);
                 return Err((MandrillStatus::InvalidArg, "invalid identity stage_kind (0..=5)"));
             }
         };
         drop(engine);
-        self.run_sync(&eff, ctx)
+        let res = self.run_sync(&eff, ctx);
+        if req.stage_kind == 4 && matches!(res, Ok(false) | Err((MandrillStatus::Forbidden, _))) {
+            log_identity_csrf_rejected_sync(
+                &self.env,
+                "antiforgery_stage_rejected",
+                req.method,
+            );
+        }
+        res
+    }
+
+    fn run_authorization_stage(
+        &self,
+        engine: Arc<IdentityEngine>,
+        server_req: ServerRequest,
+        req: &IdentityStageCheckRequest<'_>,
+    ) -> BridgeResult<bool> {
+        self.install_stage_actor_if_present(&engine, &server_req, req)?;
+        let policy = parse_stage_authorization_policy(
+            &engine.policy.permission_claim_type,
+            req.required_policy,
+        )?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            authorization_stage(policy),
+        }(server_req);
+        drop(engine);
+        let res = self.run_sync(&eff, "identity authorization_stage failed");
+        if let Err((MandrillStatus::Forbidden, _)) = res {
+            log_identity_access_denied_sync(&self.env, "stage_authorization_denied", "");
+        }
+        res?;
+        Ok(true)
     }
 
     fn install_stage_actor_if_present(
@@ -1852,7 +1974,7 @@ impl IdentityState {
             storage: &engine.backing.construction,
             program: login_eff,
             body: move |outcome| {
-                finish_login_outcome_effect(&state, Arc::clone(&eng_for_body), outcome)
+                finish_login_outcome_effect(&state, Arc::clone(&eng_for_body), outcome, String::new())
             },
         };
         drop(engine);
@@ -2012,6 +2134,7 @@ impl IdentityState {
         actor: SelfGrant,
         spec: CollectionScopeSpec<'_>,
     ) -> BridgeResult<effect_server_identity::authority::ScopeGrant> {
+        let actor_id = actor.user_id().to_string();
         let scope_eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
@@ -2070,7 +2193,11 @@ impl IdentityState {
                 authority.scope(perm)
             },
         };
-        self.run_sync(&scope_eff, "collection scope authorization denied")
+        let res = self.run_sync(&scope_eff, "collection scope authorization denied");
+        if let Err((MandrillStatus::Forbidden, _)) = res {
+            log_identity_access_denied_sync(&self.env, "scope_denied", &actor_id);
+        }
+        res
     }
 }
 

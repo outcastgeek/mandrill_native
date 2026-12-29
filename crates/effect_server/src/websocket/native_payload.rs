@@ -52,57 +52,16 @@ mod tests {
             self.retired.fetch_add(1, Ordering::SeqCst);
         }
     }
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn native_payload_moves_preserve_pointer_and_retire_existing_region_owner()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let region = RegionId(0);
-        let bytes = Bytes::new(1024 * 1024);
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )?
-        .metadata(region)?
-        .alignment(64)?
-        .prepare()?;
-        let pool = memory.slots(region, 1, |_| {
-            FixedVector::prepare(memory.allocator(region)?, 8)
-        })?;
-        let mut slot = pool.try_checkout()?;
-        for byte in b"payload" {
-            slot.push(*byte)
-                .map_err(|_| "native payload fixture capacity insufficient")?;
-        }
-        let retired = Arc::new(AtomicUsize::new(0));
-        // This pre-existing native owner is input to the adapter. Its backing
-        // is regional; the pinned Bytes API has its own external control.
-        let native = bytes::Bytes::from_owner(RegionalInput {
-            bytes: slot.share(),
-            retired: retired.clone(),
-        });
+    fn check_native_owner_move(
+        pool: &effect::memory::SlotPool<'static, FixedVector<'static, u8>>,
+        native: bytes::Bytes,
+        retired: &Arc<AtomicUsize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let address = native.as_ptr();
-        let text = String::from_utf8(
-            "é payload"
-                .as_bytes()
-                .to_vec()
-                .into_boxed_slice()
-                .into_vec(),
-        )?;
-        let text_address = text.as_ptr();
-        let _sealed = memory.seal();
-        let (_, positive) =
-            crate::prepared_native_bytes::tests::counted(|| std::hint::black_box(Box::new(1usize)));
-        assert!(positive > 0);
         let (converted, allocations) = crate::prepared_native_bytes::tests::counted(|| {
             message(WebSocketMessage::Binary(native.into()))
         });
-        assert_eq!(
-            allocations, 0,
-            "raw native Bytes must move without another control"
-        );
+        assert_eq!(allocations, 0, "raw native Bytes must move without another control");
         let native = converted
             .map_err(|defect| format!("native payload conversion failed: {defect:?}"))?
             .into_data();
@@ -117,6 +76,11 @@ mod tests {
         assert_eq!(allocations, 0);
         assert_eq!(retired.load(Ordering::SeqCst), 1);
         assert!(pool.try_checkout().is_ok());
+        Ok(())
+    }
+    fn check_regional_and_owned_moves(
+        pool: &effect::memory::SlotPool<'static, FixedVector<'static, u8>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut slot = pool.try_checkout()?;
         slot.clear();
         for byte in b"region" {
@@ -141,9 +105,7 @@ mod tests {
         assert!(matches!(pool.try_checkout(), Err(MemoryError::NoSlot)));
         let ((), allocations) = crate::prepared_native_bytes::tests::counted(|| drop(alias));
         assert_eq!(allocations, 0);
-        let slot = pool.try_checkout()?;
-        assert!(slot.is_empty());
-        drop(slot);
+        assert!(pool.try_checkout()?.is_empty());
         for spare in [false, true] {
             let mut payload = Vec::with_capacity(if spare { 16 } else { 5 });
             payload.extend_from_slice(b"owned");
@@ -157,8 +119,11 @@ mod tests {
                 .into_data();
             assert_eq!(native.as_ptr(), address);
             assert_eq!(&native[..], b"owned");
-            drop(native);
         }
+        Ok(())
+    }
+    fn check_text_moves(text: String) -> Result<(), Box<dyn std::error::Error>> {
+        let text_address = text.as_ptr();
         let (converted, allocations) = crate::prepared_native_bytes::tests::counted(|| {
             message(WebSocketMessage::Text(text.into()))
         });
@@ -166,7 +131,9 @@ mod tests {
             allocations, 0,
             "exact-capacity owned text must move without another control"
         );
-        match converted.map_err(|defect| format!("native payload conversion failed: {defect:?}"))? {
+        match converted
+            .map_err(|defect| format!("native payload conversion failed: {defect:?}"))?
+        {
             Message::Text(text) => {
                 assert_eq!(text.as_ptr(), text_address);
                 assert_eq!(text.as_str(), "é payload");
@@ -175,14 +142,16 @@ mod tests {
                 return Err("text adapter changed message kind".into());
             }
         }
-        let mut text = String::with_capacity(32);
-        text.push_str("spare é");
-        let address = text.as_ptr();
+        let mut spare = String::with_capacity(32);
+        spare.push_str("spare é");
+        let address = spare.as_ptr();
         let (converted, allocations) = crate::prepared_native_bytes::tests::counted(|| {
-            message(WebSocketMessage::Text(text.into()))
+            message(WebSocketMessage::Text(spare.into()))
         });
         assert_eq!(allocations, 1);
-        match converted.map_err(|defect| format!("native payload conversion failed: {defect:?}"))? {
+        match converted
+            .map_err(|defect| format!("native payload conversion failed: {defect:?}"))?
+        {
             Message::Text(text) => {
                 assert_eq!(text.as_ptr(), address);
                 assert_eq!(text.as_str(), "spare é");
@@ -192,5 +161,48 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn native_payload_moves_preserve_pointer_and_retire_existing_region_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let pool = memory.slots(region, 1, |_| {
+            FixedVector::prepare(memory.allocator(region)?, 8)
+        })?;
+        let mut slot = pool.try_checkout()?;
+        for byte in b"payload" {
+            slot.push(*byte)
+                .map_err(|_| "native payload fixture capacity insufficient")?;
+        }
+        let retired = Arc::new(AtomicUsize::new(0));
+        let native = bytes::Bytes::from_owner(RegionalInput {
+            bytes: slot.share(),
+            retired: retired.clone(),
+        });
+        let text = String::from_utf8(
+            "é payload"
+                .as_bytes()
+                .to_vec()
+                .into_boxed_slice()
+                .into_vec(),
+        )?;
+        let _sealed = memory.seal();
+        let (_, positive) =
+            crate::prepared_native_bytes::tests::counted(|| std::hint::black_box(Box::new(1usize)));
+        assert!(positive > 0);
+        check_native_owner_move(&pool, native, &retired)?;
+        check_regional_and_owned_moves(&pool)?;
+        check_text_moves(text)
     }
 }

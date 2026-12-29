@@ -2,8 +2,45 @@
 //! inflight observability, preserving all 13 original symbols plus the 7 Phase R8 additions.
 
 use crate::abi::{MandrillOtelSpanSpec, MandrillRuntime, MandrillStatus, MandrillSubsystem};
-use crate::ffi::{read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str};
-use crate::otel::OtelRuntimeConfig;
+use crate::ffi::{BridgeResult, read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str};
+use crate::otel::{OtelRuntimeConfig, StructuredLogInput};
+
+/// Two-phase zero-heap copy from `FilterLogSink::read_recent_*_into` into C caller buffers.
+///
+/// # Safety
+/// `out_len` must be writable; if `out_cap > 0`, `out_ptr` must be valid for `out_cap` bytes.
+unsafe fn write_recent_into(
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    underbudget_msg: &'static str,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, usize>,
+) -> BridgeResult<()> {
+    if out_len.is_null() {
+        return Err((MandrillStatus::InvalidArg, "null out_len"));
+    }
+    if out_cap > 0 && out_ptr.is_null() {
+        return Err((MandrillStatus::InvalidArg, "null output buffer"));
+    }
+    let dst = if out_cap == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: `out_ptr` is non-null with `out_cap` writable bytes guaranteed by caller.
+        unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) }
+    };
+    match fill(dst) {
+        Ok(written) => {
+            // SAFETY: `out_len` checked non-null and writable by caller.
+            unsafe { out_len.write(written) };
+            Ok(())
+        }
+        Err(required) => {
+            // SAFETY: `out_len` checked non-null and writable by caller.
+            unsafe { out_len.write(required) };
+            Err((MandrillStatus::MemoryUnderbudget, underbudget_msg))
+        }
+    }
+}
 
 /// Start a W3C `TraceContext` span via `effect_tracing` + `effect_otel`.
 ///
@@ -341,7 +378,8 @@ pub unsafe extern "C" fn mandrill_otel_record_metric_labeled(
     }
 }
 
-/// Read recent correlated diagnostic logs from the bounded log ring.
+/// Read recent correlated diagnostic logs directly from the bounded regional log ring
+/// with two-phase sizing and zero heap `String` allocation.
 ///
 /// # Safety
 /// `runtime` and output buffer must be valid.
@@ -355,9 +393,13 @@ pub unsafe extern "C" fn mandrill_otel_read_recent_logs(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
-            let logs = rt.otel.read_recent_logs();
-            write_out_str(&logs, out_ptr, out_cap, out_len)
-                .map_err(|st| (st, "recent logs output underbudget"))
+            write_recent_into(
+                out_ptr,
+                out_cap,
+                out_len,
+                "recent logs output underbudget",
+                |dst| rt.otel.read_recent_logs_into(dst),
+            )
         })
     }
 }
@@ -444,7 +486,7 @@ pub unsafe extern "C" fn mandrill_otel_export_snapshot(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
-            let snapshot = rt.otel.export_snapshot()?;
+            let snapshot = rt.otel.export_snapshot(rt.last_error_parent_span_id())?;
             write_out_str(&snapshot, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "otel export snapshot underbudget"))
         })
@@ -461,6 +503,143 @@ pub unsafe extern "C" fn mandrill_otel_shutdown_providers(runtime: *mut Mandrill
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
             rt.otel.shutdown_providers()
+        })
+    }
+}
+
+/// Fast-check whether `target` at `level_code` passes the active `FilterLogSink` (`1` = allowed, `0` = denied).
+///
+/// # Safety
+/// `runtime`, `target_ptr..target_len`, and `out_allowed` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_otel_filter_allows(
+    runtime: *mut MandrillRuntime,
+    target_ptr: *const u8,
+    target_len: usize,
+    level_code: u32,
+    out_allowed: *mut u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
+            let target =
+                read_utf8(target_ptr, target_len).map_err(|st| (st, "invalid filter target"))?;
+            let allowed = rt.otel.filter_allows(target, level_code);
+            write_out_scalar(out_allowed, u32::from(allowed))
+                .map_err(|st| (st, "null out_allowed"))
+        })
+    }
+}
+
+/// Read recent span waterfall lines directly from the regional `FilterLogSink`
+/// with two-phase sizing and zero heap `String` allocation.
+///
+/// # Safety
+/// `runtime` and output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_otel_read_recent_spans(
+    runtime: *mut MandrillRuntime,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
+            write_recent_into(
+                out_ptr,
+                out_cap,
+                out_len,
+                "recent spans output underbudget",
+                |dst| rt.otel.read_recent_spans_into(dst),
+            )
+        })
+    }
+}
+
+/// Emit a structured, redacted, trace-correlated log record with explicit `event`, `span_id`,
+/// and `parent_span_id` through `OtelBackend::emit_correlated_log_with_fields`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_otel_log_structured(
+    runtime: *mut MandrillRuntime,
+    level_code: u32,
+    target_ptr: *const u8,
+    target_len: usize,
+    event_ptr: *const u8,
+    event_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+    span_id: u64,
+    parent_span_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
+            let target = read_utf8(target_ptr, target_len).map_err(|st| (st, "invalid target"))?;
+            let event = read_utf8(event_ptr, event_len).map_err(|st| (st, "invalid event"))?;
+            let message = read_utf8(msg_ptr, msg_len).map_err(|st| (st, "invalid message"))?;
+            rt.otel.log_structured(&StructuredLogInput {
+                level_code,
+                target,
+                event,
+                message,
+                trace_id_hi,
+                trace_id_lo,
+                span_id,
+                parent_span_id,
+            })
+        })
+    }
+}
+
+/// Start a child W3C `TraceContext` span with an explicit 64-bit `parent_span_id`.
+///
+/// # Safety
+/// `runtime`, `spec`, and output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_otel_span_start_child(
+    runtime: *mut MandrillRuntime,
+    spec: *const MandrillOtelSpanSpec,
+    parent_span_id: u64,
+    out_span_handle: *mut u64,
+    out_trace_id_hi: *mut u64,
+    out_trace_id_lo: *mut u64,
+    out_span_id: *mut u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
+            if spec.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillOtelSpanSpec"));
+            }
+            let s = &*spec;
+            let name = read_utf8(s.name.data, s.name.length)
+                .map_err(|st| (st, "invalid span name"))?;
+            let tp = read_utf8(s.traceparent.data, s.traceparent.length)
+                .map_err(|st| (st, "invalid traceparent"))?;
+            let (handle, hi, lo, sid) = rt.otel.span_start_with_parent(
+                name,
+                tp,
+                parent_span_id,
+                s.span_kind,
+                s.log_level,
+            )?;
+            write_out_scalar(out_span_handle, handle).map_err(|st| (st, "null out_span_handle"))?;
+            if !out_trace_id_hi.is_null() {
+                out_trace_id_hi.write(hi);
+            }
+            if !out_trace_id_lo.is_null() {
+                out_trace_id_lo.write(lo);
+            }
+            if !out_span_id.is_null() {
+                out_span_id.write(sid);
+            }
+            Ok(())
         })
     }
 }

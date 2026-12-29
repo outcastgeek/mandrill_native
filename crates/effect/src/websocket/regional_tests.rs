@@ -128,7 +128,7 @@ fn regional_socket_transfer_keeps_preheld_disposal_without_global_allocation()
 }
 /// Polls a socket effect with the selected run frames and reports stalled fixture progress.
 fn drive<A: Send + 'static>(
-    program: Effect<A, WebSocketError>,
+    program: &Effect<A, WebSocketError>,
     frames: &RunFrames,
 ) -> Result<Exit<A, WebSocketError>, MemoryError> {
     let mut future = pin!(program.run_with_frames(Arc::new(()), frames.try_clone()?));
@@ -162,13 +162,20 @@ fn receive(
     crate::effect_socket! {storage:storage,cleanup:cleanup,memory:memory,execution:execution,
         limits:WebSocketLimits {max_message_bytes:NonZeroUsize::MIN.saturating_add(7),receive_buffer_bytes:NonZeroUsize::MIN.saturating_add(7),close_timeout:Duration::from_secs(1)},
         acquire:crate::effect! {from_exit_once;storage:storage,exit:Exit::Success(owned),},
-        body:|connection|match connection.with(|connection|connection.receive()) {Ok(program)=>program,Err(defect)=>crate::effect_die! {defect:defect,}},
+        body:|connection|match connection.with(super::WebSocketConnection::receive) {Ok(program)=>program,Err(defect)=>crate::effect_die! {defect:defect,}},
     }
 }
-#[test]
-/// Checks that an escaped text payload outlives connection disposal until its last regional share retires.
-fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
--> Result<(), Box<dyn std::error::Error>> {
+struct EscapedTextFixture {
+    _memory: crate::memory::Memory<'static>,
+    recipes: crate::memory::FramePool<'static>,
+    frames: RunFrames,
+    cleanup: crate::PreparedCleanupConfig<WebSocketError>,
+    metadata: WebSocketMetadataMemory,
+    memory: WebSocketMemory,
+    execution: crate::PreparedScopedExecution<WebSocketError>,
+    storage: crate::EffectConstruction<(), WebSocketError>,
+}
+fn prepare_escaped_text_fixture() -> Result<EscapedTextFixture, Box<dyn std::error::Error>> {
     let region = RegionId(0);
     let bytes = Bytes::new(8 * 1024 * 1024);
     let prepared = MemoryPlan::new(
@@ -229,10 +236,69 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
     let scopes = crate::effect_scope! {prepare_pool;memory:prepared,metadata:region,scopes:1,limits:crate::PreparedScopeLimits {finalizers:1,segments:0},callbacks:prepared.frames(region,16,layout)?,cleanup:cleanup.try_clone()?,}?;
     let execution = crate::effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
     let storage = crate::effect! {construction;pool:&recipes,on_capacity:WebSocketError::Memory,}?;
-    let _sealed = prepared.seal();
-    // A description may arrive on any native pull. Its independently selected
-    // quota must refuse before receive I/O and still retire the owned socket.
-    let occupied = metadata.reserve_close_description()?;
+    let sealed = prepared.seal();
+    Ok(EscapedTextFixture {
+        _memory: sealed,
+        recipes,
+        frames,
+        cleanup,
+        metadata,
+        memory,
+        execution,
+        storage,
+    })
+}
+fn verify_late_acquired_socket_disposal(
+    f: &EscapedTextFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let late = Arc::new(Socket {
+        protocol: None,
+        fail_dispose: false,
+        reads: AtomicUsize::new(0),
+        disposed: AtomicUsize::new(0),
+    });
+    let source = late.clone();
+    let disposing = MetadataLock::new(Some(crate::PreparedTransportFuture::reserve(
+        &f.recipes,
+        dispose_test_socket,
+    )?));
+    let acquire = Effect::new_in(&f.storage, move |_, context, finish| {
+        let _ = context.cancellation.request();
+        let Some(disposing) = disposing.lock().take() else {
+            return finish
+                .call(Exit::Die(
+                    crate::LibraryDefect::FutureFactoryConsumed.into(),
+                ))
+                .unwrap_or(crate::internal::runtime::Step::Done);
+        };
+        let owned = OwnedWebSocket::new(source.clone(), disposing.bind(source.clone()));
+        finish
+            .call(Exit::Success(owned))
+            .unwrap_or(crate::internal::runtime::Step::Done)
+    })
+    .with_empty_cleanup();
+    let body_calls = Arc::new(AtomicUsize::new(0));
+    let called = body_calls.clone();
+    let body_storage = f.storage.try_clone()?;
+    let late_program = crate::effect_socket! {storage:&f.storage,cleanup:&f.cleanup,memory:&f.memory,execution:&f.execution,
+    limits:WebSocketLimits {max_message_bytes:NonZeroUsize::MIN.saturating_add(7),receive_buffer_bytes:NonZeroUsize::MIN.saturating_add(7),close_timeout:Duration::from_secs(1)},
+    acquire:acquire,body:move |_| {
+        let called=called.clone();crate::effect_sync! {storage:&body_storage,body:move ||{called.fetch_add(1,Ordering::SeqCst);},}
+    },};
+    assert!(matches!(drive(&late_program, &f.frames)?, Exit::Interrupted));
+    assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        late.disposed.load(Ordering::SeqCst),
+        1,
+        "late acquired socket lost disposal ownership"
+    );
+    assert_eq!(f.memory.owners.active(), 0);
+    Ok(())
+}
+fn verify_blocked_dispose_refusal(
+    f: &EscapedTextFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let occupied = f.metadata.reserve_close_description()?;
     let blocked = Arc::new(Socket {
         protocol: None,
         fail_dispose: true,
@@ -240,8 +306,8 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
         disposed: AtomicUsize::new(0),
     });
     match drive(
-        receive(&storage, &cleanup, &memory, &execution, blocked.clone()),
-        &frames,
+        &receive(&f.storage, &f.cleanup, &f.memory, &f.execution, blocked.clone()),
+        &f.frames,
     )? {
         Exit::FinalizationFailed(details) => {
             assert!(matches!(
@@ -253,11 +319,21 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
             );
             assert!(details.rest.is_empty());
         }
-        _ => return Err("description quota lost typed refusal or disposal failure".into()),
+        Exit::Success(_) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted => {
+            return Err("description quota lost typed refusal or disposal failure".into());
+        }
     }
     assert_eq!(blocked.reads.load(Ordering::SeqCst), 0);
     assert_eq!(blocked.disposed.load(Ordering::SeqCst), 1);
     drop(occupied);
+    Ok(())
+}
+#[test]
+/// Checks that an escaped text payload outlives connection disposal until its last regional share retires.
+fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = prepare_escaped_text_fixture()?;
+    verify_blocked_dispose_refusal(&f)?;
     let first = Arc::new(Socket {
         protocol: None,
         fail_dispose: false,
@@ -265,23 +341,30 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
         disposed: AtomicUsize::new(0),
     });
     let escaped = match drive(
-        receive(&storage, &cleanup, &memory, &execution, first.clone()),
-        &frames,
+        &receive(&f.storage, &f.cleanup, &f.memory, &f.execution, first.clone()),
+        &f.frames,
     )? {
         Exit::Success(WebSocketReceive::Message(WebSocketMessage::Text(text))) => text,
-        other => {
+        other @ (Exit::Success(_)
+        | Exit::Fail(_)
+        | Exit::Die(_)
+        | Exit::Interrupted
+        | Exit::FinalizationFailed(_)) => {
             return Err(format!(
                 "initial scoped receive: {}",
                 match other {
                     Exit::Fail(error) => format!("{error:?}"),
-                    _ => "unexpected exit".to_owned(),
+                    Exit::Success(_)
+                    | Exit::Die(_)
+                    | Exit::Interrupted
+                    | Exit::FinalizationFailed(_) => "unexpected exit".to_owned(),
                 }
             )
             .into());
         }
     };
     assert_eq!(first.disposed.load(Ordering::SeqCst), 1);
-    assert_eq!(memory.owners.active(), 0);
+    assert_eq!(f.memory.owners.active(), 0);
     assert_eq!(escaped.as_ref(), "hello");
     let alias = escaped.try_clone()?;
     {
@@ -293,8 +376,8 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
         });
         assert!(matches!(
             drive(
-                receive(&storage, &cleanup, &memory, &execution, next.clone()),
-                &frames
+                &receive(&f.storage, &f.cleanup, &f.memory, &f.execution, next.clone()),
+                &f.frames
             )?,
             Exit::Fail(WebSocketError::Memory(MemoryError::NoSlot))
         ));
@@ -315,66 +398,18 @@ fn escaped_text_owns_payload_until_final_clone_after_connection_disposal()
     });
     assert!(matches!(
         drive(
-            receive(&storage, &cleanup, &memory, &execution, next.clone()),
-            &frames
+            &receive(&f.storage, &f.cleanup, &f.memory, &f.execution, next.clone()),
+            &f.frames
         )?,
         Exit::Fail(WebSocketError::Memory(MemoryError::NoSlot))
     ));
     assert_eq!(next.reads.load(Ordering::SeqCst), 0);
     drop(alias);
     assert!(
-        matches!(drive(receive(&storage,&cleanup,&memory,&execution,next.clone()),&frames)?,Exit::Success(WebSocketReceive::Message(WebSocketMessage::Text(text))) if text.as_ref()=="hello")
+        matches!(drive(&receive(&f.storage,&f.cleanup,&f.memory,&f.execution,next.clone()),&f.frames)?,Exit::Success(WebSocketReceive::Message(WebSocketMessage::Text(text))) if text.as_ref()=="hello")
     );
     assert_eq!(next.reads.load(Ordering::SeqCst), 1);
-    // This crate-private native leaf deliberately returns raw success after
-    // requesting cancellation. It isolates the ownership boundary rather than
-    // assuming an arbitrary provider leaf omits its own publication boundary.
-    let late = Arc::new(Socket {
-        protocol: None,
-        fail_dispose: false,
-        reads: AtomicUsize::new(0),
-        disposed: AtomicUsize::new(0),
-    });
-    let source = late.clone();
-    let disposing = MetadataLock::new(Some(crate::PreparedTransportFuture::reserve(
-        &recipes,
-        dispose_test_socket,
-    )?));
-    let acquire = Effect::new_in(&storage, move |_, context, finish| {
-        let _ = context.cancellation.request();
-        let disposing = match disposing.lock().take() {
-            Some(disposing) => disposing,
-            None => {
-                return finish
-                    .call(Exit::Die(
-                        crate::LibraryDefect::FutureFactoryConsumed.into(),
-                    ))
-                    .unwrap_or(crate::internal::runtime::Step::Done);
-            }
-        };
-        let owned = OwnedWebSocket::new(source.clone(), disposing.bind(source.clone()));
-        finish
-            .call(Exit::Success(owned))
-            .unwrap_or(crate::internal::runtime::Step::Done)
-    })
-    .with_empty_cleanup();
-    let body_calls = Arc::new(AtomicUsize::new(0));
-    let called = body_calls.clone();
-    let body_storage = storage.try_clone()?;
-    let late_program = crate::effect_socket! {storage:&storage,cleanup:&cleanup,memory:&memory,execution:&execution,
-    limits:WebSocketLimits {max_message_bytes:NonZeroUsize::MIN.saturating_add(7),receive_buffer_bytes:NonZeroUsize::MIN.saturating_add(7),close_timeout:Duration::from_secs(1)},
-    acquire:acquire,body:move |_| {
-        let called=called.clone();crate::effect_sync! {storage:&body_storage,body:move ||{called.fetch_add(1,Ordering::SeqCst);},}
-    },};
-    assert!(matches!(drive(late_program, &frames)?, Exit::Interrupted));
-    assert_eq!(body_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        late.disposed.load(Ordering::SeqCst),
-        1,
-        "late acquired socket lost disposal ownership"
-    );
-    assert_eq!(memory.owners.active(), 0);
-    Ok(())
+    verify_late_acquired_socket_disposal(&f)
 }
 
 /// Transport fixture that can request cancellation immediately after forming an owned connection.
@@ -443,13 +478,18 @@ fn socket_acquisition_refusal_preserves_its_original_mapper()
 -> Result<(), Box<dyn std::error::Error>> {
     run_connect_case(None, false, false, true)
 }
-/// Runs a scoped connect case with controlled negotiation, cancellation, disposal, or acquisition refusal.
-fn run_connect_case(
-    protocol: Option<&'static str>,
-    fail_dispose: bool,
-    cancel: bool,
-    refused: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+struct ConnectFixture {
+    _memory: crate::memory::Memory<'static>,
+    recipes: crate::memory::FramePool<'static>,
+    frames: RunFrames,
+    cleanup: crate::PreparedCleanupConfig<WebSocketError>,
+    metadata: WebSocketMetadataMemory,
+    memory: WebSocketMemory,
+    scopes: crate::PreparedScopePool<WebSocketError>,
+    execution: crate::PreparedScopedExecution<WebSocketError>,
+    storage: crate::EffectConstruction<LateConnect, WebSocketError>,
+}
+fn prepare_connect_fixture() -> Result<ConnectFixture, Box<dyn std::error::Error>> {
     let region = RegionId(0);
     let bytes = Bytes::new(8 * 1024 * 1024);
     let prepared = MemoryPlan::new(
@@ -511,6 +551,67 @@ fn run_connect_case(
     let execution = crate::effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
     let storage: crate::EffectConstruction<LateConnect, WebSocketError> =
         crate::effect! {construction;pool:&recipes,on_capacity:WebSocketError::Memory,}?;
+    let sealed = prepared.seal();
+    Ok(ConnectFixture {
+        _memory: sealed,
+        recipes,
+        frames,
+        cleanup,
+        metadata,
+        memory,
+        scopes,
+        execution,
+        storage,
+    })
+}
+fn assert_connect_outcome(
+    cancel: bool,
+    protocol: Option<&'static str>,
+    fail_dispose: bool,
+    outcome: Exit<(), WebSocketError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match (cancel, protocol, fail_dispose, outcome) {
+        (true, _, false, Exit::Interrupted)
+        | (
+            false,
+            Some("unoffered"),
+            false,
+            Exit::Fail(WebSocketError::InvalidProtocol(WebSocketProtocolError::Unoffered)),
+        )
+        | (false, _, false, Exit::Success(())) => (),
+        (cancel, Some("unoffered"), true, Exit::FinalizationFailed(details)) => {
+            if cancel {
+                assert!(matches!(
+                    details.primary,
+                    crate::PrimaryOutcome::WasInterrupted
+                ));
+            } else {
+                assert!(matches!(
+                    details.primary,
+                    crate::PrimaryOutcome::Failed(WebSocketError::InvalidProtocol(
+                        WebSocketProtocolError::Unoffered
+                    ))
+                ));
+            }
+            assert!(
+                matches!(details.first,crate::CleanupFailure::ReleaseFailure(WebSocketError::Transport {operation:WebSocketOperation::Dispose,cause}) if cause.kind()==crate::DefectKind::Library(crate::LibraryDefect::ProviderClosed))
+            );
+            assert!(details.rest.is_empty());
+        }
+        (_, _, _, outcome) => {
+            return Err(format!("negotiation handoff lost outcome: {outcome:?}").into());
+        }
+    }
+    Ok(())
+}
+/// Runs a scoped connect case with controlled negotiation, cancellation, disposal, or acquisition refusal.
+fn run_connect_case(
+    protocol: Option<&'static str>,
+    fail_dispose: bool,
+    cancel: bool,
+    refused: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let f = prepare_connect_fixture()?;
     let socket = Arc::new(Socket {
         protocol,
         fail_dispose,
@@ -523,24 +624,23 @@ fn run_connect_case(
     });
     let body_calls = Arc::new(AtomicUsize::new(0));
     let called = body_calls.clone();
-    let body_storage = storage.try_clone()?;
-    let _sealed = prepared.seal();
+    let body_storage = f.storage.try_clone()?;
     let program = if refused {
-        let inner = crate::effect! {construction;pool:&recipes,on_capacity:|_|WebSocketError::InvalidMessage(InvalidWebSocketMessage::UnexpectedMessageStart),}?;
+        let inner = crate::effect! {construction;pool:&f.recipes,on_capacity:|_|WebSocketError::InvalidMessage(InvalidWebSocketMessage::UnexpectedMessageStart),}?;
         let acquire = Effect::construction_refused(&inner, MemoryError::NoSlot);
-        crate::effect_socket! {storage:&storage,cleanup:&cleanup,memory:&memory,execution:&execution,
+        crate::effect_socket! {storage:&f.storage,cleanup:&f.cleanup,memory:&f.memory,execution:&f.execution,
             limits:WebSocketLimits {max_message_bytes:NonZeroUsize::MIN.saturating_add(7),receive_buffer_bytes:NonZeroUsize::MIN.saturating_add(7),close_timeout:Duration::from_secs(1)},acquire:acquire,
             body:move |_| {called.fetch_add(1,Ordering::SeqCst);crate::effect_sync! {storage:&body_storage,body:||(),}},
         }
     } else {
-        crate::effect_socket! {connection;storage:&storage,cleanup:&cleanup,memory:&memory,execution:&execution,
-            options:WebSocketConnectOptions {uri:metadata.uri("ws://fixture.invalid/late")?,headers:Default::default(),subprotocols:metadata.protocols(["ok","ok"])?,
+        crate::effect_socket! {connection;storage:&f.storage,cleanup:&f.cleanup,memory:&f.memory,execution:&f.execution,
+            options:WebSocketConnectOptions {uri:f.metadata.uri("ws://fixture.invalid/late")?,headers:crate::http::HttpHeaders::default(),subprotocols:f.metadata.protocols(["ok","ok"])?,
                 limits:WebSocketLimits {max_message_bytes:NonZeroUsize::MIN.saturating_add(7),receive_buffer_bytes:NonZeroUsize::MIN.saturating_add(7),close_timeout:Duration::from_secs(1)}},
             body:move |_| {called.fetch_add(1,Ordering::SeqCst);crate::effect_sync! {storage:&body_storage,body:||(),}},
         }
     };
     let outcome = {
-        let mut future = pin!(program.run_with_frames(environment, frames.try_clone()?));
+        let mut future = pin!(program.run_with_frames(environment, f.frames.try_clone()?));
         let mut outcome = None;
         for _ in 0..4096 {
             if let Poll::Ready(exit) = future
@@ -564,60 +664,24 @@ fn run_connect_case(
         assert_eq!(body_calls.load(Ordering::SeqCst), 0);
         assert_eq!(socket.reads.load(Ordering::SeqCst), 0);
         assert_eq!(socket.disposed.load(Ordering::SeqCst), 0);
-        assert_eq!(memory.owners.active(), 0);
-        assert_eq!(scopes.active(), 0);
-        assert_eq!(frames.work.active(), 0);
-        assert_eq!(frames.cleanup.active(), 0);
-        assert_eq!(recipes.active(), 0);
-        return Ok(());
+    } else {
+        assert_connect_outcome(cancel, protocol, fail_dispose, outcome)?;
+        assert_eq!(
+            body_calls.load(Ordering::SeqCst),
+            usize::from(!cancel && protocol != Some("unoffered"))
+        );
+        assert_eq!(socket.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            socket.disposed.load(Ordering::SeqCst),
+            1,
+            "normal connect lost prepared native disposal"
+        );
     }
-    match (cancel, protocol, fail_dispose, outcome) {
-        (true, _, false, Exit::Interrupted) => (),
-        (
-            false,
-            Some("unoffered"),
-            false,
-            Exit::Fail(WebSocketError::InvalidProtocol(WebSocketProtocolError::Unoffered)),
-        ) => (),
-        (cancel, Some("unoffered"), true, Exit::FinalizationFailed(details)) => {
-            if cancel {
-                assert!(matches!(
-                    details.primary,
-                    crate::PrimaryOutcome::WasInterrupted
-                ));
-            } else {
-                assert!(matches!(
-                    details.primary,
-                    crate::PrimaryOutcome::Failed(WebSocketError::InvalidProtocol(
-                        WebSocketProtocolError::Unoffered
-                    ))
-                ));
-            }
-            assert!(
-                matches!(details.first,crate::CleanupFailure::ReleaseFailure(WebSocketError::Transport {operation:WebSocketOperation::Dispose,cause}) if cause.kind()==crate::DefectKind::Library(crate::LibraryDefect::ProviderClosed))
-            );
-            assert!(details.rest.is_empty());
-        }
-        (false, _, false, Exit::Success(())) => (),
-        (_, _, _, outcome) => {
-            return Err(format!("negotiation handoff lost outcome: {outcome:?}").into());
-        }
-    }
-    assert_eq!(
-        body_calls.load(Ordering::SeqCst),
-        usize::from(!cancel && protocol != Some("unoffered"))
-    );
-    assert_eq!(socket.reads.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        socket.disposed.load(Ordering::SeqCst),
-        1,
-        "normal connect lost prepared native disposal"
-    );
-    assert_eq!(memory.owners.active(), 0);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(frames.work.active(), 0);
-    assert_eq!(frames.cleanup.active(), 0);
-    assert_eq!(recipes.active(), 0);
+    assert_eq!(f.memory.owners.active(), 0);
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.frames.work.active(), 0);
+    assert_eq!(f.frames.cleanup.active(), 0);
+    assert_eq!(f.recipes.active(), 0);
     Ok(())
 }
 
@@ -668,7 +732,7 @@ fn native_bytes_move_without_copy_and_share_only_after_regional_admission()
                 assert_eq!(bytes.as_ptr(), address);
                 assert_eq!(&**bytes, &[1, 2, 3, 4]);
             }
-            _ => return Err(MemoryError::UnsupportedRunContract),
+            WebSocketMessage::Text(_) => return Err(MemoryError::UnsupportedRunContract),
         }
         assert_eq!(frames.active(), 1);
         Ok::<_, MemoryError>(alias)

@@ -14,6 +14,7 @@ use std::num::NonZeroUsize;
 pub mod order_tracking;
 use cafe_support::transport::{request, response};
 use cafe_support::{Cafe, limits, parse_policy, rpc_policy};
+use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
 use effect::rpc::{OperationId, RpcProtocolError, RpcServerMiddlewareError, RpcVersion};
 use effect::{
     Effect, Exit, effect, rpc_middleware, rpc_operation, rpc_protocol, schema_enum, service,
@@ -24,6 +25,7 @@ use order_tracking::{
 };
 use std::{
     collections::BTreeMap,
+    io::Write,
     num::NonZeroU32,
     sync::{Arc, Mutex},
 };
@@ -86,7 +88,6 @@ fn place_order() -> Effect<(), RpcProtocolError<OrderError>, CoffeeShop> {
             after: |ticket: OrderTicket| -> Effect<OrderTicket, OrderProblem, CoffeeShop> {
                 let output = effect::effect_sync! {
                     once; body: move || {
-                    use std::io::Write;
                     match writeln!(std::io::stdout().lock(), "Accepted ticket {}: {} requests {} {:?} cups.",
                         ticket.number, ticket.customer, ticket.quantity, ticket.drink) {
                         Ok(()) => Exit::Success(ticket),
@@ -105,7 +106,8 @@ fn place_order() -> Effect<(), RpcProtocolError<OrderError>, CoffeeShop> {
         let received = protocol.handle(submitted)?;
         let ticket = match response(&operation, &received) { Ok(ticket) => ticket, Err(error) => effect_die! { defect: error, }?, };
         assert_eq!(ticket.customer, "Maya");
-        { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Maya receives accepted ticket {} through the typed response.", ticket.number); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+        let written = writeln!(std::io::stdout().lock(), "Maya receives accepted ticket {} through the typed response.", ticket.number);
+        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, };
     }
 }
 /// Request and acknowledgement failures remain distinct from order rejection.
@@ -113,7 +115,6 @@ type OrderError = RpcServerMiddlewareError<OrderProblem, OrderProblem>;
 /// Execute against a fresh local desk and join admitted provider work.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backing = program_memory::initialize(64 * 1024 * 1024)?;
-    use effect::memory::{Bytes, MemoryPlan, Partition, RegionId};
     let region = RegionId::named("place-coffee-order-recipes");
     let bytes = Bytes::new(1024 * 1024);
     let memory = MemoryPlan::new(

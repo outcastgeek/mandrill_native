@@ -21,8 +21,10 @@ use crate::cms_abi::{
 };
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
+use crate::http_helpers::OtelTelemetryFrames;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{Exit, effect_sync, memory_write};
+use effect::{Exit, LogLevel, effect_sync, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_cms::access::{
     AccessPrincipal, ManagementAccessPolicyOptions, ManagementAccessRoles, PrincipalAccessOptions,
     PrincipalResolver, new_management_access_policy, principal_has_any_role,
@@ -145,6 +147,30 @@ fn format_permission_role(prefix: &str, suffix: &str) -> String {
     out
 }
 
+fn emit_admin_denied_telemetry(
+    env: &Arc<MandrillRuntimeEnv>,
+    kind: &str,
+    required_perm: &str,
+    status: i64,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_cms::access",
+        "cms.admin.denied",
+        &[
+            ("resource", SinkFieldValue::Str(kind)),
+            ("perm", SinkFieldValue::Str(required_perm)),
+            ("status", SinkFieldValue::I64(status)),
+        ],
+    );
+    OtelTelemetryFrames::record_counter(
+        env,
+        "cms_admin_denials_total",
+        1,
+        &[("resource", kind), ("perm", required_perm)],
+    );
+}
+
 /// Evaluate CMS resource access strictly via `effect_cms::access::require_managed_principal_access`
 /// plus TOCTOU revision check and constant-time CSRF verification on mutating actions.
 ///
@@ -175,10 +201,15 @@ pub unsafe fn cms_access_check_resource(
     let is_auth = raw.is_authenticated != 0;
     let needs_csrf = is_managed && (is_mutating || raw.require_csrf != 0);
 
-    let rule = if rec.permission_prefix.is_empty() {
+    let required_perm = if rec.permission_prefix.is_empty() {
+        String::new()
+    } else {
+        format_permission_role(&rec.permission_prefix, action_suffix)
+    };
+    let rule = if required_perm.is_empty() {
         principal_has_any_role(&[])
     } else {
-        principal_has_any_role(&[format_permission_role(&rec.permission_prefix, action_suffix)])
+        principal_has_any_role(std::slice::from_ref(&required_perm))
     };
     let resolver = make_principal_resolver(is_auth, user_id, perms);
     let syn_req = synthetic_request("/")?;
@@ -217,11 +248,14 @@ pub unsafe fn cms_access_check_resource(
         } else {
             (MandrillCmsAccessDecisionKind::ForbiddenRbac, 403)
         };
+        emit_admin_denied_telemetry(&rt.env, kind, &required_perm, i64::from(status));
         return Ok(make_decision(kind_dec, status, false, needs_csrf));
     }
-    Ok(finalize_allowed_decision(
-        raw, sub_csrf, exp_csrf, needs_csrf,
-    ))
+    let decision = finalize_allowed_decision(raw, sub_csrf, exp_csrf, needs_csrf);
+    if decision.allowed == 0 {
+        emit_admin_denied_telemetry(&rt.env, kind, &required_perm, i64::from(decision.http_status));
+    }
+    Ok(decision)
 }
 
 fn filter_viewable_resources(
@@ -443,6 +477,17 @@ pub unsafe fn cms_dashboard_summary(
     } else {
         None
     };
+    let visible_count = i64::try_from(visible.len()).unwrap_or(i64::MAX);
+    let total_i64 = i64::try_from(total_registered).unwrap_or(i64::MAX);
+    rt.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::dashboards",
+        "cms.dashboard.summarized",
+        &[
+            ("resources", SinkFieldValue::I64(total_i64)),
+            ("visible", SinkFieldValue::I64(visible_count)),
+        ],
+    );
     serialize_dashboard_summary(
         &rt.cms,
         &cards,
@@ -655,6 +700,16 @@ pub unsafe fn cms_route_set_resolve(
         resolved_path
     })?;
     let title = cms.translate(locale, &resource_mode_title(&syn_req, &def, &view_mode, None));
+    cms.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::routing",
+        "cms.route.resolved",
+        &[
+            ("resource", SinkFieldValue::Str(kind)),
+            ("surface", SinkFieldValue::Str(surface)),
+            ("unified", SinkFieldValue::Bool(unified)),
+        ],
+    );
     serialize_resolved_route_set(
         kind,
         unified,

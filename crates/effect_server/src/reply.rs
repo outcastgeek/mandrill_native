@@ -2231,16 +2231,18 @@ fn finish_prepared_channel<E: Send + 'static>(
         if let Some((_, failure)) = failure {
             match failure {
                 Failure::Queue(exit) => {
-                    accumulator
-                        .append_cleanup(mapper.map(exit, |_| map(ServerError::Disconnected)));
+                    accumulator.append_cleanup(
+                        effect::effect_future! { exit_mapper_map; mapper: mapper, outcome: exit, on_error: |_| map(ServerError::Disconnected), },
+                    );
                 }
                 Failure::Memory(error) => {
                     accumulator.append_cleanup(Exit::Fail(map(ServerError::Memory(error))));
                 }
                 Failure::MemoryWithCleanup { primary, cleanup } => {
                     accumulator.append_cleanup(Exit::Fail(map(ServerError::Memory(primary))));
-                    accumulator
-                        .append_cleanup(mapper.map(cleanup, |_| map(ServerError::Disconnected)));
+                    accumulator.append_cleanup(
+                        effect::effect_future! { exit_mapper_map; mapper: mapper, outcome: cleanup, on_error: |_| map(ServerError::Disconnected), },
+                    );
                 }
             }
         }
@@ -2521,7 +2523,7 @@ where
                                     let native = match failure {
                                         crate::prepared_streaming_channel::RawBlockingFailure::Memory(error) => Exit::Fail(env.server_error(ServerError::Memory(error))),
                                         crate::prepared_streaming_channel::RawBlockingFailure::Disconnected => Exit::Fail(env.server_error(ServerError::Disconnected)),
-                                        crate::prepared_streaming_channel::RawBlockingFailure::Queue(exit) => witness.mapper.map(exit, |_| env.server_error(ServerError::Disconnected)),
+                                        crate::prepared_streaming_channel::RawBlockingFailure::Queue(exit) => effect::effect_future! { exit_mapper_map; mapper: witness.mapper, outcome: exit, on_error: |_| env.server_error(ServerError::Disconnected), },
                                     };
                                     if matches!(primary, Exit::Success(())) { native } else { let mut combined = effect::PreparedCleanupAccumulator::from_reserved(primary, witness.cleanup); combined.append_cleanup(native); combined.finish() }
                                 }

@@ -1483,7 +1483,7 @@ pub mod prepared_notification {
             fn wake(self: Arc<Self>) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 if let Some(message) = self.panic {
-                    std::panic::panic_any(message);
+                    std::panic::resume_unwind(Box::new(message));
                 }
             }
         }
@@ -1505,13 +1505,15 @@ pub mod prepared_notification {
         }
         impl Wake for DropPanics {
             /// Record or deliberately panic from a test notification callback.
-            fn wake(self: Arc<Self>) {}
+            fn wake(self: Arc<Self>) {
+                std::panic::resume_unwind(Box::new("unexpected observer wake"));
+            }
         }
         impl Drop for DropPanics {
             /// Release this capability’s ownership, completing its guarded retirement before backing can be reused.
             fn drop(&mut self) {
                 self.drops.fetch_add(1, Ordering::Relaxed);
-                std::panic::panic_any("observer destructor panic");
+                std::panic::resume_unwind(Box::new("observer destructor panic"));
             }
         }
 
@@ -1542,7 +1544,7 @@ pub mod prepared_notification {
                 assert!(registration.poll(&Context::from_waker(&waker)).is_pending());
                 // Leave the registration as the sole owner of the external waker.
                 drop(waker);
-                std::panic::panic_any("primary registration unwind");
+                std::panic::resume_unwind(Box::new("primary registration unwind"));
             }));
             assert_eq!(
                 primary
@@ -1615,7 +1617,7 @@ pub mod prepared_notification {
             register();
             let primary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _notify = NotifyOnDrop(&event);
-                std::panic::panic_any("primary unwind");
+                std::panic::resume_unwind(Box::new("primary unwind"));
             }));
             assert_eq!(
                 primary
@@ -1660,8 +1662,8 @@ mod payload_retirement_tests {
         fn drop(&mut self) {
             self.retired.set(self.retired.get() * 10 + self.index + 1);
             match self.index {
-                0 => std::panic::panic_any("first payload panic"),
-                1 => std::panic::panic_any("second payload panic"),
+                0 => std::panic::resume_unwind(Box::new("first payload panic")),
+                1 => std::panic::resume_unwind(Box::new("second payload panic")),
                 _ => {}
             }
         }
@@ -1689,7 +1691,7 @@ mod payload_retirement_tests {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let pool = memory.slots(region, if startup_failure { 4 } else { 3 }, |index| {
                     if index == 3 {
-                        std::panic::panic_any("startup primary panic");
+                        std::panic::resume_unwind(Box::new("startup primary panic"));
                     }
                     Ok(Payload {
                         index,

@@ -51,13 +51,13 @@ fn cancellation_capability_is_read_lazily_once_per_run() -> Result<(), Box<dyn s
 /// Verify concurrent executions share the recipe while retaining independent cancellation state.
 fn concurrent_runs_share_recipe_without_sharing_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
-    let entered = Cancellation::try_new()?;
-    let entered_witness = entered.try_clone().expect("test clone");
+    let entered = Arc::new(Cancellation::try_new()?);
+    let entered_witness = Arc::clone(&entered);
     let program: Effect<usize, (), Environment> = effect! {
-        let entered_witness = entered_witness.try_clone().expect("test clone");
+        let entered_witness = Arc::clone(&entered_witness);
         let value = service! { env: |env: &Environment| env.value, }?;
         effect_future! { body: move |cancel| {
-            let entered_witness = entered_witness.try_clone().expect("test clone");
+            let entered_witness = Arc::clone(&entered_witness);
             async move {
                 if value == 1 {
                     let _ = entered_witness.request();
@@ -69,7 +69,7 @@ fn concurrent_runs_share_recipe_without_sharing_cancellation()
     };
     let first = environment(1)?;
     let second = environment(2)?;
-    let request = first.cancellation.try_clone().expect("test clone");
+    let request = first.cancellation.try_clone()?;
     let ((cancelled, successful), ()) = block_on(join(
         join(
             program.run_cancellable(Arc::clone(&first)),
@@ -93,7 +93,7 @@ fn concurrent_runs_share_recipe_without_sharing_cancellation()
 fn projection_preserves_the_current_run_token_instead_of_restarting_it()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = environment(7)?;
-    let other = Cancellation::try_new()?;
+    let other = Arc::new(Cancellation::try_new()?);
     assert!(other.request());
     let projected_accesses = Arc::new(AtomicUsize::new(0));
     let accesses = Arc::clone(&projected_accesses);
@@ -101,17 +101,17 @@ fn projection_preserves_the_current_run_token_instead_of_restarting_it()
     let witnessed = Arc::clone(&initially_cancelled);
     let settled = Arc::new(AtomicBool::new(false));
     let finished = Arc::clone(&settled);
-    let entered = Cancellation::try_new()?;
-    let entered_witness = entered.try_clone().expect("test clone");
+    let entered = Arc::new(Cancellation::try_new()?);
+    let entered_witness = Arc::clone(&entered);
     let program: Effect<usize, (), Environment> = effect! {
-        let entered_witness = entered_witness.try_clone().expect("test clone");
+        let entered_witness = Arc::clone(&entered_witness);
         let witnessed = Arc::clone(&witnessed);
         let finished = Arc::clone(&finished);
         let value = service! { env: |env: &Environment| env.value, }?;
         effect_future! { body: move |cancel| {
             let witnessed = Arc::clone(&witnessed);
             let finished = Arc::clone(&finished);
-            let entered_witness = entered_witness.try_clone().expect("test clone");
+            let entered_witness = Arc::clone(&entered_witness);
             async move {
                 witnessed.store(cancel.is_requested(), Ordering::SeqCst);
                 let _ = entered_witness.request();
@@ -121,12 +121,13 @@ fn projection_preserves_the_current_run_token_instead_of_restarting_it()
             }
         }, }?
     };
+    let other_token = other.try_clone()?;
     let projected = effect_provide_some! { program: program, project: move |env: &Environment| Environment {
         value: env.value + 1,
-        cancellation: other.try_clone().expect("test clone"),
+        cancellation: other_token.try_clone().unwrap_or_else(|_| std::panic::resume_unwind(Box::new("test clone"))),
         accesses: Arc::clone(&accesses),
     }, };
-    let request = root.cancellation.try_clone().expect("test clone");
+    let request = root.cancellation.try_clone()?;
     let (outcome, ()) = block_on(join(
         projected.run_cancellable(Arc::clone(&root)),
         async move {

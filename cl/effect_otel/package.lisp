@@ -201,9 +201,13 @@
    #:otel-log
    #:otel-log-in-span
    #:otel-log-with-context
+   #:otel-log-structured
+   #:otel-filter-allows?
+   #:otel-start-child-span
    #:log!
    #:metric!
    #:otel-read-recent-logs
+   #:otel-recent-spans
    #:otel-configure-tracing
    #:otel-configure-tracing-full
    #:otel-configure-runtime

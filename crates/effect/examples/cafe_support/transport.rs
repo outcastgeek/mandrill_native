@@ -10,7 +10,7 @@ use effect::websocket::{
 };
 use effect::{Cancellation, Defect, Effect, TransportFuture};
 use effect::{effect_sync, effect_try_sync};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{
     Arc, Mutex,
@@ -64,7 +64,7 @@ impl RpcStreamSession for Session {
                         kind: RpcEnvelopeKind::Acknowledge,
                         sequence: envelope.sequence,
                         payload: effect::JsonValue::Null,
-                        metadata: Default::default(),
+                        metadata: BTreeMap::default(),
                     }
                     .encode(super::rpc_policy())
                     .map_err(|_| ())?
@@ -82,7 +82,7 @@ impl RpcStreamSession for Session {
         }, on_error: |error| error, }
     }
     /// Read the request or the ACK queued by the preceding send. The server awaits
-    /// each send before this receive and performs no further receive after StreamEnd.
+    /// each send before this receive and performs no further receive after `StreamEnd`.
     fn receive_frame(&self) -> Effect<Option<Vec<u8>>, ()> {
         let input = self.input.clone();
         effect_try_sync! {
@@ -91,7 +91,7 @@ impl RpcStreamSession for Session {
                 .lock()
                 .map(|mut input| input.pop_front())
                 .map_err(|_| ())
-        }, on_error: |_| (), }
+        }, on_error: |()| (), }
     }
     /// Complete protected native close after terminal response or a retained failure.
     fn close(&self) -> Effect<(), ()> {
@@ -103,6 +103,9 @@ impl RpcStreamSession for Session {
     }
 }
 /// Encode a typed customer request at the local transport boundary.
+///
+/// # Errors
+/// Returns a [`Defect`] if the call identifier, request payload, envelope, or frame encoding fails.
 pub fn request<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
     operation: &RpcOperation<Q, A, E>,
     call: &str,
@@ -119,7 +122,7 @@ pub fn request<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
             .request_codec()
             .encode_ref(value)
             .map_err(|error| Defect::new(format!("typed customer request: {error:?}")))?,
-        metadata: Default::default(),
+        metadata: BTreeMap::default(),
     }
     .encode(super::rpc_policy())
     .map_err(|error| Defect::new(format!("local envelope: {error:?}")))?
@@ -128,6 +131,9 @@ pub fn request<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
 }
 /// Decode the successful response of this finite, typed local order exchange.
 /// Unexpected frame count, envelope kind or codec shape is an example-boundary defect.
+///
+/// # Errors
+/// Returns a [`Defect`] if framing, envelope decoding, reply kind, or payload decoding fails.
 pub fn response<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
     operation: &RpcOperation<Q, A, E>,
     bytes: &[u8],
@@ -154,6 +160,9 @@ pub fn response<Q: Send + 'static, A: Send + 'static, E: Send + 'static>(
         .map_err(|error| Defect::new(format!("accepted ticket payload: {error:?}")))
 }
 /// Encode a typed request for a finite order-status transport.
+///
+/// # Errors
+/// Returns a [`Defect`] if the call identifier, request payload, envelope, or frame encoding fails.
 pub fn stream_request<
     Q: Send + 'static,
     C: Send + 'static,
@@ -175,7 +184,7 @@ pub fn stream_request<
             .request_codec()
             .encode_ref(value)
             .map_err(|error| Defect::new(format!("typed watch request: {error:?}")))?,
-        metadata: Default::default(),
+        metadata: BTreeMap::default(),
     }
     .encode(super::rpc_policy())
     .map_err(|error| Defect::new(format!("local envelope: {error:?}")))?
@@ -291,6 +300,10 @@ async fn dispose_phone(socket: Arc<PhoneSocket>) -> Result<(), Defect> {
     Ok(())
 }
 impl PhoneSocket {
+    /// Wrap a fixture socket in an [`effect::OwnedWebSocket`] with prepared disposal storage.
+    ///
+    /// # Errors
+    /// Returns [`effect::memory::MemoryError`] if disposal future storage cannot be reserved.
     pub fn owned(
         socket: Arc<Self>,
         frames: &effect::memory::FramePool<'static>,
@@ -312,13 +325,16 @@ pub struct PhoneTransport {
 impl PhoneTransport {
     /// Configure finite native input; application status selection stays in the story.
     #[must_use]
-    pub fn new(messages: Vec<Arc<str>>) -> Self {
+    pub const fn new(messages: Vec<Arc<str>>) -> Self {
         Self {
             messages,
             sockets: Mutex::new(Vec::new()),
         }
     }
     /// Verify every admitted socket has completed its checked owner and native join.
+    ///
+    /// # Errors
+    /// Returns a [`Defect`] if the socket registry lock is poisoned.
     pub fn all_released(&self) -> Result<bool, Defect> {
         let sockets = self
             .sockets

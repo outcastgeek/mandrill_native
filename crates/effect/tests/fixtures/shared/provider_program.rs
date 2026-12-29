@@ -7,7 +7,7 @@ mod rpc_memory;
     reason = "the provider fixture selects only scope preparation and execution"
 )]
 /// Prepares reusable caller-owned memory for scope scenarios.
-mod scope_memory;
+pub(crate) mod scope_memory;
 
 use effect::StoredOutcome;
 use effect::cluster::{
@@ -74,9 +74,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-/// The same provider-neutral program is executed by both consumer-authored
-/// workers and a Tokio-task/Rayon-CPU/Tokio-blocking environment. The barrier
-/// requires the task and CPU callbacks to make independent progress.
+/// The same provider-neutral program runs on both consumer and Tokio/Rayon environments.
+///
+/// The barrier requires the task and CPU callbacks to make independent progress.
+///
+/// # Errors
+///
+/// Returns an error if scope memory or construction preparation fails.
+///
+/// # Panics
+///
+/// Unwinds if the fixture capacity handler is unexpectedly invoked.
 pub fn run<R>(
     backing: &'static effect::memory::RegionAllocator<'static>,
 ) -> Result<(Effect<usize, (), R>, effect::memory::RunFrames), String>
@@ -86,7 +94,11 @@ where
     let memory = scope_memory::ScopeMemory::<()>::prepare_in(4, 2, true, backing)
         .map_err(|error| format!("provider overlap scope: {error:?}"))?;
     let storage = memory
-        .construction(|error| panic!("provider overlap storage refused: {error:?}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "provider overlap storage refused: {error:?}"
+            )))
+        })
         .map_err(|error| format!("provider overlap construction: {error:?}"))?;
     let overlap = Arc::new(Barrier::new(2));
     let task_overlap = Arc::clone(&overlap);
@@ -116,6 +128,14 @@ where
 }
 
 /// Construct a scoped provider scenario that cancels its child and awaits retirement.
+///
+/// # Errors
+///
+/// Returns an error if scope memory or construction preparation fails.
+///
+/// # Panics
+///
+/// Unwinds if the fixture capacity handler is unexpectedly invoked.
 pub fn cancel_and_join<R>(
     backing: &'static effect::memory::RegionAllocator<'static>,
 ) -> Result<(Effect<bool, (), R>, effect::memory::RunFrames), String>
@@ -125,7 +145,11 @@ where
     let memory = scope_memory::ScopeMemory::<()>::prepare_in(4, 2, true, backing)
         .map_err(|error| format!("provider cancellation scope: {error:?}"))?;
     let storage = memory
-        .construction(|error| panic!("provider cancellation storage refused: {error:?}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "provider cancellation storage refused: {error:?}"
+            )))
+        })
         .map_err(|error| format!("provider cancellation construction: {error:?}"))?;
     let program = effect_scope! {
     storage: &storage, execution: &memory.execution,
@@ -179,7 +203,7 @@ where
                         effect::Exit::Success(())
                     }
                 }, }; __dsl_program },
-     body: move |_| {
+     body: move |()| {
                     effect_map! { program: fiber
                         .interrupt_shared(), map: |exit| exit.status() == OutcomeStatus::Interrupted, }
                 },
@@ -222,7 +246,7 @@ where
             kind: RpcEnvelopeKind::Request,
             sequence: None,
             payload: JsonValue::from(41),
-            metadata: Default::default(),
+            metadata: BTreeMap::default(),
         };
         let request = envelope
             .encode(policy)
@@ -261,13 +285,15 @@ where
         let encoded = record
             .encode_ref(&Record { value: 42 })
             .map_err(|error| format!("schema encoding: {error:?}"))?;
-        assert_eq!(
-            record
-                .decode_ref(&encoded)
-                .map_err(|error| format!("schema decoding: {error:?}"))?
-                .value,
-            42
-        );
+        let decoded = record
+            .decode_ref(&encoded)
+            .map_err(|error| format!("schema decoding: {error:?}"))?;
+        if decoded.value != 42 {
+            return Err(format!(
+                "schema decoding expected 42, got {}",
+                decoded.value
+            ));
+        }
         let codec = {
             let __dsl_program: Codec<i64, JsonValue, R, R> = codec! { decode: |encoded| {
                            effect! {
@@ -298,7 +324,7 @@ where
 
 #[must_use]
 /// Return the explicit representation limits used by the provider RPC fixture.
-pub fn rpc_limits() -> ParseLimits {
+pub const fn rpc_limits() -> ParseLimits {
     ParseLimits {
         bytes: NonZeroUsize::MAX,
         depth: NonZeroUsize::MAX,
@@ -310,13 +336,17 @@ pub fn rpc_limits() -> ParseLimits {
 
 #[must_use]
 /// Return the explicit framing policy used by the provider RPC fixture.
-pub fn rpc_frame() -> FramePolicy {
+pub const fn rpc_frame() -> FramePolicy {
     FramePolicy {
         maximum_payload: NonZeroUsize::MAX,
     }
 }
 
 /// Decode the framed RPC response and verify the expected fixture result.
+///
+/// # Errors
+///
+/// Returns an error if framing, decoding, frame count, response kind, or payload mismatches.
 pub fn assert_rpc_response(
     response: FrameParts,
     limits: ParseLimits,
@@ -336,12 +366,21 @@ pub fn assert_rpc_response(
     decoder
         .finish()
         .map_err(|error| format!("response completion: {error:?}"))?;
-    assert_eq!(frames.len(), 1);
+    if frames.len() != 1 {
+        return Err(format!("expected 1 response frame, got {}", frames.len()));
+    }
     let frame = frames.first().ok_or("missing response frame")?;
     let envelope = RpcEnvelope::decode(frame, policy)
         .map_err(|error| format!("response envelope: {error:?}"))?;
-    assert_eq!(envelope.kind, RpcEnvelopeKind::Success);
-    assert_eq!(envelope.payload, JsonValue::from(42));
+    if envelope.kind != RpcEnvelopeKind::Success {
+        return Err(format!("unexpected response kind: {:?}", envelope.kind));
+    }
+    if envelope.payload != 42 {
+        return Err(format!(
+            "unexpected response payload: {:?}",
+            envelope.payload
+        ));
+    }
     Ok(())
 }
 
@@ -418,7 +457,7 @@ where
 
 #[must_use]
 /// Return the explicit event representation limits used by this fixture.
-pub fn event_limits() -> BinaryLimits {
+pub const fn event_limits() -> BinaryLimits {
     BinaryLimits {
         bytes: NonZeroUsize::MAX,
         depth: NonZeroUsize::MAX,
@@ -428,9 +467,184 @@ pub fn event_limits() -> BinaryLimits {
     }
 }
 
+/// Fixture retaining event-backed RPC mutation state and memory handles.
+struct RpcEventFixture<R: Send + Sync + 'static> {
+    /// Journal stream targeted by the mutation.
+    stream: JournalStream,
+    /// Execution counter observed across handler invocations.
+    executions: Arc<AtomicUsize>,
+    /// Prepared RPC fixture memory.
+    memory: rpc_memory::RpcMemory<R>,
+    /// Mutation atom tying the RPC call to invalidation.
+    mutation: RpcMutationAtom<i64, i64, i64, RpcServerError<i64>>,
+    /// Client channel supplied as the RPC environment.
+    channel: Arc<InProcessRpcChannel<i64, i64, i64, R>>,
+    /// Call identifier for the mutation request.
+    call: RpcCallId,
+}
+
+/// Target journal identity passed into the RPC event handler builder.
+struct RpcEventHandlerTarget {
+    journal_id: EventJournalId,
+    aggregate: AggregateId,
+    event_id: EventId,
+}
+
+/// Builds the event-backed RPC handler used by the notification loss fixture.
+fn build_rpc_event_handler<R>(
+    operation: effect::rpc::RpcOperation<i64, i64, i64>,
+    log: EventLog<i64, i64, i64>,
+    executions: Arc<AtomicUsize>,
+    target: RpcEventHandlerTarget,
+    handler_storage: effect::EffectConstruction<R, i64>,
+    handler_frames: effect::memory::RunFrames,
+) -> effect::rpc::RpcHandler<i64, i64, i64, R>
+where
+    R: HasEventJournal<Journal = MemoryEventJournal> + HasCpuExecutor + Send + Sync + 'static,
+{
+    let RpcEventHandlerTarget {
+        journal_id,
+        aggregate,
+        event_id,
+    } = target;
+    rpc_operation! { operation: operation, handler: move |request| {
+        let log = log.clone();
+        let executions = Arc::clone(&executions);
+        let journal = journal_id.clone();
+        let aggregate = aggregate.clone();
+        let event = event_id.clone();
+        let frames = handler_frames.try_clone();
+        let cpu_storage = handler_storage.try_clone();
+        effect::effect_try_future! { with_env; storage: &handler_storage, body: move |environment, _| {
+            let frames = frames.as_ref().map_err(|_| -100).and_then(|frames| frames.try_clone().map_err(|_| -100));
+            let cpu_storage = cpu_storage.as_ref().map_err(|_| -100).and_then(|storage| storage.try_clone().map_err(|_| -100));
+            let invocation = EventInvocation {
+                journal: journal.clone(),
+                aggregate: aggregate.clone(),
+                event: event.clone(),
+                expected: JournalCursor::new(0),
+                occurred_at: UtcMillis::new(0),
+                payload: Arc::new(request),
+            };
+            let log = log.clone();
+            let executions = Arc::clone(&executions);
+            async move {
+                let cpu_storage = cpu_storage?;
+                let event = log.execute(invocation, move |_| {
+                    let executions = Arc::clone(&executions);
+                    let work: Effect<Result<i64, i64>, i64, R> = effect::effect_try_cpu! {
+                        once; storage: &cpu_storage, body: move |_| {
+                            executions.fetch_add(1, Ordering::AcqRel);
+                            Ok(Ok(request + 1))
+                        },
+                    };
+                    work
+                });
+                match event.run_with_frames(environment, frames?).await {
+                    effect::Exit::Success(
+                        EventRunOutcome::Committed { result: Ok(value), .. }
+                        | EventRunOutcome::Duplicate { result: Ok(value), .. },
+                    ) => Ok(value),
+                    effect::Exit::Success(_) => Err(-3),
+                    effect::Exit::Fail(_) => Err(-2),
+                    effect::Exit::Die(_) => Err(-4),
+                    effect::Exit::Interrupted => Err(-5),
+                    effect::Exit::FinalizationFailed(_) => Err(-6),
+                }
+            }
+        }, }
+    }, }
+}
+
+/// Sets up the in-process RPC channel, event log, and invalidation registry for notification loss.
+fn setup_rpc_event_fixture<R>(
+    environment: &Arc<R>,
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<RpcEventFixture<R>, Box<dyn std::error::Error>>
+where
+    R: HasEventJournal<Journal = MemoryEventJournal> + HasCpuExecutor + Send + Sync + 'static,
+{
+    let namespace = KeyNamespace::<ProviderDomain>::new("rpc-event-notification")
+        .map_err(|error| format!("RPC event namespace: {error:?}"))?;
+    let journal_id = EventJournalId::from_stable(event_key(&namespace, "journal")?);
+    let aggregate = AggregateId::from_stable(event_key(&namespace, "aggregate")?);
+    let event_id = EventId::from_stable(event_key(&namespace, "event")?);
+    let stream = JournalStream {
+        journal: journal_id.clone(),
+        aggregate: aggregate.clone(),
+    };
+    let identity = |name| {
+        BinaryIdentity::new(name, NonZeroU64::MIN).map_err(|error| format!("identity: {error:?}"))
+    };
+    let definition = event! { group: EventGroupId::new("provider-rpc-events")
+    .map_err(|error| format!("group: {error:?}"))?, tag: EventTag::new("mutated").map_err(|error| format!("tag: {error:?}"))?, version: EventVersion::new(NonZeroU32::MIN), payload: json_i64(), success: json_i64(), error: json_i64(), payload_identity: identity("rpc-event-payload")?, success_identity: identity("rpc-event-success")?, error_identity: identity("rpc-event-error")?, limits: event_limits(), };
+    let log = EventLog::new(definition, EventCommitPolicy::SuccessOnly);
+    let executions = Arc::new(AtomicUsize::new(0));
+    let handler_executions = Arc::clone(&executions);
+    let operation = rpc_operation! { id: OperationId::new("provider-event-mutation")
+    .map_err(|error| format!("operation: {error:?}"))?, version: RpcVersion::new(NonZeroU32::MIN), request: json_i64(), success: json_i64(), error: json_i64(), limits: rpc_limits(),  };
+    let memory = rpc_memory::RpcMemory::<R>::prepare_with(|plan| plan.prepare_in(backing))?;
+    let handler_storage = memory.handler.try_clone()?;
+    let handler_frames = memory.frames.try_clone()?;
+    let handler = build_rpc_event_handler(
+        operation.clone(),
+        log,
+        Arc::clone(&handler_executions),
+        RpcEventHandlerTarget {
+            journal_id,
+            aggregate,
+            event_id,
+        },
+        handler_storage,
+        handler_frames,
+    );
+    let policy = RpcEnvelopePolicy {
+        frame: rpc_frame(),
+        json: rpc_limits(),
+    };
+    let server = RpcUnaryServer::new(handler, policy);
+    let channel = Arc::new(InProcessRpcChannel::new_with_storage(
+        server,
+        environment.clone(),
+        &memory.channel,
+        &memory.server,
+        &memory.server_cleanup,
+    )?);
+    let client = RpcClient::<i64, i64, i64, RpcServerError<i64>>::new(
+        operation,
+        policy,
+        NonZeroUsize::MIN,
+        &memory.admission,
+    )
+    .map_err(|error| format!("RPC client: {error:?}"))?;
+    let key = InvalidationKey::from_stable(event_key(&namespace, "query")?);
+    let mutation = RpcMutationAtom::new(
+        client,
+        memory.registry.try_clone()?,
+        [key],
+        memory.keys.try_checkout()?,
+    )?;
+    let call =
+        RpcCallId::new("provider-event-call").map_err(|error| format!("call: {error:?}"))?;
+    Ok(RpcEventFixture {
+        stream,
+        executions,
+        memory,
+        mutation,
+        channel,
+        call,
+    })
+}
+
 /// An RPC response acknowledges an event append before local invalidation.
+///
 /// Closing the registry injects notification failure without changing the
 /// journal's authoritative cursor or asking the client to repeat the call.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup, registry shutdown, mutation execution, or
+/// cursor verification fails.
 pub async fn rpc_event_notification_loss<R>(
     environment: Arc<R>,
     backing: &'static effect::memory::RegionAllocator<'static>,
@@ -438,123 +652,16 @@ pub async fn rpc_event_notification_loss<R>(
 where
     R: HasEventJournal<Journal = MemoryEventJournal> + HasCpuExecutor + Send + Sync + 'static,
 {
-    let fixture = (|| -> Result<_, Box<dyn std::error::Error>> {
-        let namespace = KeyNamespace::<ProviderDomain>::new("rpc-event-notification")
-            .map_err(|error| format!("RPC event namespace: {error:?}"))?;
-        let journal_id = EventJournalId::from_stable(event_key(&namespace, "journal")?);
-        let aggregate = AggregateId::from_stable(event_key(&namespace, "aggregate")?);
-        let event_id = EventId::from_stable(event_key(&namespace, "event")?);
-        let stream = JournalStream {
-            journal: journal_id.clone(),
-            aggregate: aggregate.clone(),
-        };
-        let identity = |name| {
-            BinaryIdentity::new(name, NonZeroU64::MIN)
-                .map_err(|error| format!("identity: {error:?}"))
-        };
-        let definition = event! { group: EventGroupId::new("provider-rpc-events")
-        .map_err(|error| format!("group: {error:?}"))?, tag: EventTag::new("mutated").map_err(|error| format!("tag: {error:?}"))?, version: EventVersion::new(NonZeroU32::MIN), payload: json_i64(), success: json_i64(), error: json_i64(), payload_identity: identity("rpc-event-payload")?, success_identity: identity("rpc-event-success")?, error_identity: identity("rpc-event-error")?, limits: event_limits(), };
-        let log = EventLog::new(definition, EventCommitPolicy::SuccessOnly);
-        let executions = Arc::new(AtomicUsize::new(0));
-        let handler_executions = Arc::clone(&executions);
-        let operation = rpc_operation! { id: OperationId::new("provider-event-mutation")
-        .map_err(|error| format!("operation: {error:?}"))?, version: RpcVersion::new(NonZeroU32::MIN), request: json_i64(), success: json_i64(), error: json_i64(), limits: rpc_limits(),  };
-        let memory = rpc_memory::RpcMemory::<R>::prepare_with(|plan| plan.prepare_in(backing))?;
-        let handler_storage = memory.handler.try_clone()?;
-        let handler_frames = memory.frames.try_clone()?;
-        let handler = rpc_operation! { operation: operation.clone(), handler: move |request| {
-            let log = log.clone();
-            let executions = Arc::clone(&handler_executions);
-            let journal = journal_id.clone();
-            let aggregate = aggregate.clone();
-            let event = event_id.clone();
-            let frames = handler_frames.try_clone();
-            let cpu_storage = handler_storage.try_clone();
-            effect::effect_try_future! { with_env; storage: &handler_storage, body: move |environment, _| {
-                let frames = frames.as_ref().map_err(|_| -100).and_then(|frames| frames.try_clone().map_err(|_| -100));
-                let cpu_storage = cpu_storage.as_ref().map_err(|_| -100).and_then(|storage| storage.try_clone().map_err(|_| -100));
-                let invocation = EventInvocation {
-                    journal: journal.clone(),
-                    aggregate: aggregate.clone(),
-                    event: event.clone(),
-                    expected: JournalCursor::new(0),
-                    occurred_at: UtcMillis::new(0),
-                    payload: Arc::new(request),
-                };
-                let log = log.clone();
-                let executions = Arc::clone(&executions);
-                async move {
-                    let cpu_storage = cpu_storage?;
-                    let event = log.execute(invocation, move |_| {
-                        let executions = Arc::clone(&executions);
-                        let work: Effect<Result<i64, i64>, i64, R> = effect::effect_try_cpu! {
-                            once; storage: &cpu_storage, body: move |_| {
-                                executions.fetch_add(1, Ordering::AcqRel);
-                                Ok(Ok(request + 1))
-                            },
-                        };
-                        work
-                    });
-                    match event.run_with_frames(environment, frames?).await {
-                        effect::Exit::Success(EventRunOutcome::Committed { result: Ok(value), .. })
-                        | effect::Exit::Success(EventRunOutcome::Duplicate { result: Ok(value), .. }) => Ok(value),
-                        effect::Exit::Success(_) => Err(-3),
-                        effect::Exit::Fail(error) => {
-                            eprintln!("RPC event failed before acknowledgment: {error:?}");
-                            Err(-2)
-                        }
-                        effect::Exit::Die(defect) => panic!("event handler defect: {defect:?}"),
-                        effect::Exit::Interrupted => panic!("event handler interrupted"),
-                        effect::Exit::FinalizationFailed(failure) => panic!("event handler cleanup failed: {failure:?}"),
-                    }
-                }
-            }, }
-        }, };
-        let policy = RpcEnvelopePolicy {
-            frame: rpc_frame(),
-            json: rpc_limits(),
-        };
-        let server = RpcUnaryServer::new(handler, policy);
-        let channel = Arc::new(InProcessRpcChannel::new_with_storage(
-            server,
-            environment.clone(),
-            &memory.channel,
-            &memory.server,
-            &memory.server_cleanup,
-        )?);
-        let client = RpcClient::<i64, i64, i64, RpcServerError<i64>>::new(
-            operation,
-            policy,
-            NonZeroUsize::MIN,
-            &memory.admission,
-        )
-        .map_err(|error| format!("RPC client: {error:?}"))?;
-        let key = InvalidationKey::from_stable(event_key(&namespace, "query")?);
-        let mutation = RpcMutationAtom::new(
-            client,
-            memory.registry.try_clone()?,
-            [key],
-            memory.keys.try_checkout()?,
-        )?;
-        let client_environment = Arc::new(channel);
-        let call =
-            RpcCallId::new("provider-event-call").map_err(|error| format!("call: {error:?}"))?;
-        Ok((
-            stream,
-            executions,
-            memory,
-            mutation,
-            client_environment,
-            call,
-        ))
-    })();
-    let (stream, executions, memory, mutation, client_environment, call) =
-        fixture.map_err(|error| format!("RPC event setup: {error}"))?;
-    let shutdown_frames = memory
+    let fixture = setup_rpc_event_fixture(&environment, backing)
+        .map_err(|error| format!("RPC event setup: {error}"))?;
+    let shutdown_frames = fixture
+        .memory
         .frames
         .try_clone()
         .map_err(|error| format!("RPC shutdown frames: {error:?}"))?;
-    let shutdown = memory
+    let client_environment = Arc::new(Arc::clone(&fixture.channel));
+    let shutdown = fixture
+        .memory
         .registry
         .shutdown(PubSubShutdown::Discard)
         .run_with_frames(Arc::clone(&client_environment), shutdown_frames)
@@ -562,20 +669,27 @@ where
     if !matches!(shutdown, effect::Exit::Success(true)) {
         return Err(format!("RPC event notification shutdown: {shutdown:?}"));
     }
-    let mutation_frames = memory
+    let mutation_frames = fixture
+        .memory
         .frames
         .try_clone()
         .map_err(|error| format!("RPC mutation frames: {error:?}"))?;
-    let result = mutation
-        .execute(&memory.mutation, 41, call, Default::default())
+    let result = fixture
+        .mutation
+        .execute(
+            &fixture.memory.mutation,
+            41,
+            fixture.call,
+            BTreeMap::default(),
+        )
         .run_with_frames(client_environment, mutation_frames)
         .await;
     let cursor = environment
         .event_journal()
-        .cursor(stream)
+        .cursor(fixture.stream)
         .run(Arc::new(()))
         .await;
-    let count = executions.load(Ordering::Acquire);
+    let count = fixture.executions.load(Ordering::Acquire);
     if matches!(
         result,
         effect::Exit::Fail(RpcMutationError::CommittedWithoutInvalidation(
@@ -629,30 +743,208 @@ impl HasAtomicProjectionStore<usize> for ReplicaTarget {
     }
 }
 
-/// A replica checkpoint and projection survive local notification loss. A
-/// restarted observer replays from the journal; notification is never used
+/// Stable keys and identities used by the replica observer restart scenario.
+struct ReplicaFixture {
+    /// Source journal stream being replicated.
+    stream: JournalStream,
+    /// Event group identifier.
+    group: EventGroupId,
+    /// Event tag identifier.
+    tag: EventTag,
+    /// Appended event identifier.
+    event_id: EventId,
+    /// Replica source identifier.
+    source: ReplicaId,
+    /// Projection identifier advanced on the replica.
+    projection_id: ProjectionId,
+    /// Invalidation key emitted on reconciliation.
+    key: InvalidationKey,
+}
+
+/// Builds the replica fixture identities in the provider domain.
+fn replica_fixture() -> Result<ReplicaFixture, String> {
+    let namespace = KeyNamespace::<ProviderDomain>::new("replica-observation")
+        .map_err(|error| format!("replica namespace: {error:?}"))?;
+    let stream = JournalStream {
+        journal: EventJournalId::from_stable(event_key(&namespace, "journal")?),
+        aggregate: AggregateId::from_stable(event_key(&namespace, "aggregate")?),
+    };
+    let group = EventGroupId::new("provider-replica-events")
+        .map_err(|error| format!("group: {error:?}"))?;
+    let tag = EventTag::new("changed").map_err(|error| format!("tag: {error:?}"))?;
+    let event_id = EventId::from_stable(event_key(&namespace, "event")?);
+    let source = ReplicaId::from_stable(event_key(&namespace, "source")?);
+    let projection_id = ProjectionId::from_stable(event_key(&namespace, "projection")?);
+    let key = InvalidationKey::from_stable(event_key(&namespace, "query")?);
+    Ok(ReplicaFixture {
+        stream,
+        group,
+        tag,
+        event_id,
+        source,
+        projection_id,
+        key,
+    })
+}
+
+/// Creates a fresh single-stream in-memory replica target.
+fn new_replica_target() -> Arc<ReplicaTarget> {
+    Arc::new(ReplicaTarget {
+        journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
+            streams: NonZeroUsize::MIN,
+            entries_per_stream: NonZeroUsize::MIN,
+            tombstones_per_stream: NonZeroUsize::MIN,
+        })),
+        cursors: Arc::new(MemoryReplicaCursorStore::new(NonZeroUsize::MIN)),
+        projections: Arc::new(MemoryProjectionStore::new(NonZeroUsize::MIN)),
+    })
+}
+
+/// Verifies that importing a batch against an ahead cursor rejects without advancing the journal.
+async fn verify_out_of_order_rejection(
+    source: &ReplicaId,
+    stream: &JournalStream,
+    batch: &effect::eventlog::ReplicaBatch,
+) -> bool {
+    let out_of_order = new_replica_target();
+    let Some(first) = batch.entries().first() else {
+        return false;
+    };
+    let Some(ahead) = first.sequence.get().checked_add(1) else {
+        return false;
+    };
+    let ahead = JournalCursor::new(ahead);
+    let cursor_key = ReplicaCursorKey {
+        source: source.clone(),
+        stream: stream.clone(),
+    };
+    let seeded = out_of_order
+        .cursors
+        .advance(cursor_key, JournalCursor::new(0), ahead)
+        .run(Arc::new(()))
+        .await;
+    let rejected =
+        EventReplicator::import_and_ack::<ReplicaTarget>(batch.clone(), replica_permit(batch))
+            .run(Arc::clone(&out_of_order))
+            .await;
+    let untouched = out_of_order
+        .journal
+        .cursor(stream.clone())
+        .run(Arc::new(()))
+        .await;
+    matches!(seeded, effect::Exit::Success(_))
+        && matches!(rejected, effect::Exit::Success(ReplicaSync::CursorConflict { actual }) if actual == ahead)
+        && matches!(untouched, effect::Exit::Success(cursor) if cursor.value() == 0)
+}
+
+/// Verifies notification loss leaves checkpoints intact and a restarted observer replays cleanly.
+async fn verify_observer_recovery(
+    target: &Arc<ReplicaTarget>,
+    fixture: &ReplicaFixture,
+    batch: &effect::eventlog::ReplicaBatch,
+    projection_key: ProjectionKey,
+) -> bool {
+    let Ok(registry) = InvalidationRegistry::new(PubSubOptions {
+        capacity: NonZeroUsize::MIN,
+        overflow: PubSubOverflow::Backpressure,
+        replay: ReplayPolicy::None,
+    }) else {
+        return false;
+    };
+    let Ok(observation_registry) = registry.try_clone() else {
+        return false;
+    };
+    let observation = EventObservation::new(observation_registry, {
+        let key = fixture.key.clone();
+        move |_| vec![key.clone()]
+    });
+    if !matches!(
+        registry
+            .shutdown(PubSubShutdown::Discard)
+            .run(Arc::clone(target))
+            .await,
+        effect::Exit::Success(true)
+    ) {
+        return false;
+    }
+    let failed = observation
+        .reconcile(
+            fixture.stream.clone(),
+            JournalCursor::new(0),
+            NonZeroUsize::MIN,
+        )
+        .run(Arc::clone(target))
+        .await;
+    if !matches!(failed, effect::Exit::Fail(EventObservationError::Notification {
+        replay_after, ..
+    }) if replay_after.value() == 0)
+    {
+        return false;
+    }
+    let cursor_key = ReplicaCursorKey {
+        source: fixture.source.clone(),
+        stream: fixture.stream.clone(),
+    };
+    let checkpoint = target.cursors.load(cursor_key).run(Arc::new(())).await;
+    if !matches!(checkpoint, effect::Exit::Success(cursor) if cursor.value() == 1) {
+        return false;
+    }
+    let Ok(restarted) = InvalidationRegistry::new(PubSubOptions {
+        capacity: NonZeroUsize::MIN,
+        overflow: PubSubOverflow::Backpressure,
+        replay: ReplayPolicy::None,
+    }) else {
+        return false;
+    };
+    let effect::Exit::Success(subscriber) = restarted
+        .subscribe::<ReplicaTarget>()
+        .run(Arc::clone(target))
+        .await
+    else {
+        return false;
+    };
+    let observation = EventObservation::new(restarted, {
+        let key = fixture.key.clone();
+        move |_| vec![key.clone()]
+    });
+    let recovered = observation
+        .reconcile(
+            fixture.stream.clone(),
+            JournalCursor::new(0),
+            NonZeroUsize::MIN,
+        )
+        .run(Arc::clone(target))
+        .await;
+    let notification = subscriber.take().run(Arc::clone(target)).await;
+    let retry =
+        EventReplicator::import_and_ack::<ReplicaTarget>(batch.clone(), replica_permit(batch))
+            .run(Arc::clone(target))
+            .await;
+    let journal_cursor = target
+        .journal
+        .cursor(fixture.stream.clone())
+        .run(Arc::new(()))
+        .await;
+    let projection_snapshot = target.projections.load(projection_key).run(Arc::new(())).await;
+    matches!(recovered, effect::Exit::Success(report) if report.next.value() == 1)
+        && matches!(notification, effect::Exit::Success(SubscriptionEvent::Item(batch))
+            if batch.keys.as_ref() == [fixture.key.clone()])
+        && matches!(retry, effect::Exit::Success(ReplicaSync::Applied { cursor, .. })
+            if cursor.value() == 1)
+        && matches!(journal_cursor, effect::Exit::Success(cursor) if cursor.value() == 1)
+        && matches!(projection_snapshot, effect::Exit::Success(Some(snapshot))
+            if *snapshot.state == 1 && snapshot.checkpoint.value() == 1)
+}
+
+/// A replica checkpoint and projection survive local notification loss.
+///
+/// A restarted observer replays from the journal; notification is never used
 /// as the source cursor or as proof of an append.
 pub async fn replica_observer_restart<R>(environment: Arc<R>) -> bool
 where
     R: HasEventJournal<Journal = MemoryEventJournal> + HasCpuExecutor + Send + Sync + 'static,
 {
-    let fixture = (|| -> Result<_, String> {
-        let namespace = KeyNamespace::<ProviderDomain>::new("replica-observation")
-            .map_err(|error| format!("replica namespace: {error:?}"))?;
-        let stream = JournalStream {
-            journal: EventJournalId::from_stable(event_key(&namespace, "journal")?),
-            aggregate: AggregateId::from_stable(event_key(&namespace, "aggregate")?),
-        };
-        let group = EventGroupId::new("provider-replica-events")
-            .map_err(|error| format!("group: {error:?}"))?;
-        let tag = EventTag::new("changed").map_err(|error| format!("tag: {error:?}"))?;
-        let event_id = EventId::from_stable(event_key(&namespace, "event")?);
-        let source = ReplicaId::from_stable(event_key(&namespace, "source")?);
-        let projection_id = ProjectionId::from_stable(event_key(&namespace, "projection")?);
-        let key = InvalidationKey::from_stable(event_key(&namespace, "query")?);
-        Ok((stream, group, tag, event_id, source, projection_id, key))
-    })();
-    let Ok((stream, group, tag, event_id, source, projection_id, key)) = fixture else {
+    let Ok(fixture) = replica_fixture() else {
         return false;
     };
     let version = EventVersion::new(NonZeroU32::MIN);
@@ -667,11 +959,11 @@ where
         return false;
     };
     let event = EventEnvelope {
-        journal: stream.journal.clone(),
-        aggregate: stream.aggregate.clone(),
-        id: event_id,
-        group: group.clone(),
-        tag: tag.clone(),
+        journal: fixture.stream.journal.clone(),
+        aggregate: fixture.stream.aggregate.clone(),
+        id: fixture.event_id.clone(),
+        group: fixture.group.clone(),
+        tag: fixture.tag.clone(),
         version,
         payload,
         outcome: None,
@@ -691,8 +983,8 @@ where
         return false;
     }
     let exported = EventReplicator::export::<R>(
-        source.clone(),
-        stream.clone(),
+        fixture.source.clone(),
+        fixture.stream.clone(),
         JournalCursor::new(0),
         NonZeroUsize::MIN,
     )
@@ -705,55 +997,10 @@ where
     else {
         return false;
     };
-    let out_of_order = Arc::new(ReplicaTarget {
-        journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
-            streams: NonZeroUsize::MIN,
-            entries_per_stream: NonZeroUsize::MIN,
-            tombstones_per_stream: NonZeroUsize::MIN,
-        })),
-        cursors: Arc::new(MemoryReplicaCursorStore::new(NonZeroUsize::MIN)),
-        projections: Arc::new(MemoryProjectionStore::new(NonZeroUsize::MIN)),
-    });
-    let Some(first) = batch.entries().first() else {
-        return false;
-    };
-    let Some(ahead) = first.sequence.get().checked_add(1) else {
-        return false;
-    };
-    let ahead = JournalCursor::new(ahead);
-    let cursor_key = ReplicaCursorKey {
-        source: source.clone(),
-        stream: stream.clone(),
-    };
-    let seeded = out_of_order
-        .cursors
-        .advance(cursor_key, JournalCursor::new(0), ahead)
-        .run(Arc::new(()))
-        .await;
-    let rejected =
-        EventReplicator::import_and_ack::<ReplicaTarget>(batch.clone(), replica_permit(&batch))
-            .run(Arc::clone(&out_of_order))
-            .await;
-    let untouched = out_of_order
-        .journal
-        .cursor(stream.clone())
-        .run(Arc::new(()))
-        .await;
-    if !matches!(seeded, effect::Exit::Success(_))
-        || !matches!(rejected, effect::Exit::Success(ReplicaSync::CursorConflict { actual }) if actual == ahead)
-        || !matches!(untouched, effect::Exit::Success(cursor) if cursor.value() == 0)
-    {
+    if !verify_out_of_order_rejection(&fixture.source, &fixture.stream, &batch).await {
         return false;
     }
-    let target = Arc::new(ReplicaTarget {
-        journal: Arc::new(MemoryEventJournal::new(MemoryJournalCapacity {
-            streams: NonZeroUsize::MIN,
-            entries_per_stream: NonZeroUsize::MIN,
-            tombstones_per_stream: NonZeroUsize::MIN,
-        })),
-        cursors: Arc::new(MemoryReplicaCursorStore::new(NonZeroUsize::MIN)),
-        projections: Arc::new(MemoryProjectionStore::new(NonZeroUsize::MIN)),
-    });
+    let target = new_replica_target();
     let imported =
         EventReplicator::import_and_ack::<ReplicaTarget>(batch.clone(), replica_permit(&batch))
             .run(Arc::clone(&target))
@@ -766,11 +1013,11 @@ where
     }
     let projection = projection! {
         key: ProjectionKey {
-            id: projection_id,
-            stream: stream.clone(),
+            id: fixture.projection_id.clone(),
+            stream: fixture.stream.clone(),
         },
         version: ProjectionVersion::new(NonZeroU32::MIN),
-        accepted: BTreeMap::from([((group, tag), version)]),
+        accepted: BTreeMap::from([((fixture.group.clone(), fixture.tag.clone()), version)]),
         initial: || 0usize,
         fold: |count: &usize, _: &effect::eventlog::JournalEntry| Ok::<usize, ()>(count + 1),
     };
@@ -784,92 +1031,7 @@ where
     {
         return false;
     }
-    let Ok(registry) = InvalidationRegistry::new(PubSubOptions {
-        capacity: NonZeroUsize::MIN,
-        overflow: PubSubOverflow::Backpressure,
-        replay: ReplayPolicy::None,
-    }) else {
-        return false;
-    };
-    let Ok(observation_registry) = registry.try_clone() else {
-        return false;
-    };
-    let observation = EventObservation::new(observation_registry, {
-        let key = key.clone();
-        move |_| vec![key.clone()]
-    });
-    if !matches!(
-        registry
-            .shutdown(PubSubShutdown::Discard)
-            .run(Arc::clone(&target))
-            .await,
-        effect::Exit::Success(true)
-    ) {
-        return false;
-    }
-    let failed = observation
-        .reconcile(stream.clone(), JournalCursor::new(0), NonZeroUsize::MIN)
-        .run(Arc::clone(&target))
-        .await;
-    if !matches!(failed, effect::Exit::Fail(EventObservationError::Notification {
-        replay_after, ..
-    }) if replay_after.value() == 0)
-    {
-        return false;
-    }
-    let cursor_key = ReplicaCursorKey {
-        source,
-        stream: stream.clone(),
-    };
-    let checkpoint = target
-        .cursors
-        .load(cursor_key.clone())
-        .run(Arc::new(()))
-        .await;
-    if !matches!(checkpoint, effect::Exit::Success(cursor) if cursor.value() == 1) {
-        return false;
-    }
-    let Ok(restarted) = InvalidationRegistry::new(PubSubOptions {
-        capacity: NonZeroUsize::MIN,
-        overflow: PubSubOverflow::Backpressure,
-        replay: ReplayPolicy::None,
-    }) else {
-        return false;
-    };
-    let subscriber = restarted
-        .subscribe::<ReplicaTarget>()
-        .run(Arc::clone(&target))
-        .await;
-    let effect::Exit::Success(subscriber) = subscriber else {
-        return false;
-    };
-    let observation = EventObservation::new(restarted, {
-        let key = key.clone();
-        move |_| vec![key.clone()]
-    });
-    let recovered = observation
-        .reconcile(stream.clone(), JournalCursor::new(0), NonZeroUsize::MIN)
-        .run(Arc::clone(&target))
-        .await;
-    let notification = subscriber.take().run(Arc::clone(&target)).await;
-    let retry =
-        EventReplicator::import_and_ack::<ReplicaTarget>(batch.clone(), replica_permit(&batch))
-            .run(Arc::clone(&target))
-            .await;
-    let journal_cursor = target.journal.cursor(stream).run(Arc::new(())).await;
-    let projection_snapshot = target
-        .projections
-        .load(projection.key)
-        .run(Arc::new(()))
-        .await;
-    matches!(recovered, effect::Exit::Success(report) if report.next.value() == 1)
-        && matches!(notification, effect::Exit::Success(SubscriptionEvent::Item(batch))
-            if batch.keys.as_ref() == [key])
-        && matches!(retry, effect::Exit::Success(ReplicaSync::Applied { cursor, .. })
-            if cursor.value() == 1)
-        && matches!(journal_cursor, effect::Exit::Success(cursor) if cursor.value() == 1)
-        && matches!(projection_snapshot, effect::Exit::Success(Some(snapshot))
-            if *snapshot.state == 1 && snapshot.checkpoint.value() == 1)
+    verify_observer_recovery(&target, &fixture, &batch, projection.key).await
 }
 
 /// Error type of the workflow engine selected by the consumer.
@@ -883,6 +1045,14 @@ type WorkflowCpuRun<R> = (
 );
 
 /// Construct workflow execution using the selected CPU provider.
+///
+/// # Errors
+///
+/// Returns an error if scope memory, construction, or workflow definition setup fails.
+///
+/// # Panics
+///
+/// Unwinds if the fixture capacity handler is unexpectedly invoked.
 pub fn workflow_cpu<R>(
     backing: &'static effect::memory::RegionAllocator<'static>,
 ) -> Result<WorkflowCpuRun<R>, String>
@@ -894,7 +1064,11 @@ where
     )
     .map_err(|error| format!("provider workflow scope: {error:?}"))?;
     let storage = memory
-        .construction(|error| panic!("provider workflow storage refused: {error:?}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "provider workflow storage refused: {error:?}"
+            )))
+        })
         .map_err(|error| format!("provider workflow construction: {error:?}"))?;
     let program = (|| -> Result<_, String> {
         let namespace = KeyNamespace::<ProviderDomain>::new("workflow")
@@ -960,7 +1134,7 @@ where
         Ok(effect! {
         bind;
         program: atom.refresh(),
-        body: move |_| {
+        body: move |()| {
                    effect_map! { program: read.read(), map: |state| {
                        state
                            .current_success()
@@ -1026,62 +1200,77 @@ where
     }
 }
 
-/// A stale queue settlement can occur after the workflow result is recorded.
-/// Recovery acknowledges that result with the valid fence and never reruns
-/// the handler; queue and workflow storage remain independent capabilities.
-pub async fn queue_workflow_race<R>(environment: Arc<R>) -> bool
+/// Components prepared for the stale-queue versus workflow race fixture.
+struct QueueWorkflowFixture {
+    /// Shared stable identity for the workflow run and queue record.
+    identity: StableKey<ProviderDomain>,
+    /// Deferred signal waiting for the job outcome.
+    signal: WorkflowSignalId,
+    /// Workflow definition registered with the engine.
+    definition: WorkflowDefinitionId,
+    /// Durable queue wrapping the persisted queue store.
+    queue: effect::workflow::DurableQueue<i64, ProviderDomain>,
+    /// Claim options for the first worker.
+    options: QueueClaimOptions,
+    /// Claim options for the replacement worker.
+    replacement_options: QueueClaimOptions,
+}
+
+/// Prepares identities, durable queue definition, and claim windows for the race scenario.
+fn queue_workflow_fixture() -> Result<QueueWorkflowFixture, String> {
+    let namespace = KeyNamespace::<ProviderDomain>::new("queue-workflow")
+        .map_err(|error| format!("queue workflow namespace: {error:?}"))?;
+    let identity = event_key(&namespace, "run")?;
+    let signal = WorkflowSignalId::from_stable(event_key(&namespace, "result")?);
+    let definition = WorkflowDefinitionId::new("provider-queue-workflow")
+        .map_err(|error| format!("workflow definition: {error:?}"))?;
+    let queue = durable_queue! { queue: persisted_queue! { name: PersistedQueueName::new("provider-jobs")
+        .map_err(|error| format!("queue name: {error:?}"))?, payload: json_i64(), identity: BinaryIdentity::new("provider-job-payload", NonZeroU64::MIN)
+        .map_err(|error| format!("queue format: {error:?}"))?, limits: event_limits(), policy: QueueMessagePolicy {
+        maximum_attempts: NonZeroU32::MIN.saturating_add(1),
+        acknowledged_retention: Duration::ZERO,
+    },  }, };
+    let options = QueueClaimOptions::new(
+        QueueOwner::new("provider-worker").map_err(|error| format!("worker: {error:?}"))?,
+        UtcMillis::new(0),
+        UtcMillis::new(1),
+        NonZeroUsize::MIN,
+    )
+    .map_err(|error| format!("claim window: {error:?}"))?;
+    let replacement_options = QueueClaimOptions::new(
+        QueueOwner::new("replacement-worker")
+            .map_err(|error| format!("replacement worker: {error:?}"))?,
+        UtcMillis::new(1),
+        UtcMillis::new(2),
+        NonZeroUsize::MIN,
+    )
+    .map_err(|error| format!("replacement window: {error:?}"))?;
+    Ok(QueueWorkflowFixture {
+        identity,
+        signal,
+        definition,
+        queue,
+        options,
+        replacement_options,
+    })
+}
+
+/// Registers, starts, and enqueues the workflow job for `queue_workflow_race`.
+async fn seed_queue_workflow<R>(
+    environment: &Arc<R>,
+    fixture: &QueueWorkflowFixture,
+) -> Option<DurableDeferred<i64>>
 where
     R: HasPersistedQueueStore<Store = MemoryPersistedQueueStore>
         + HasWorkflowEngine<Engine = MemoryWorkflowEngine>
-        + HasCpuExecutor
         + Send
         + Sync
         + 'static,
 {
-    let fixture = (|| -> Result<_, String> {
-        let namespace = KeyNamespace::<ProviderDomain>::new("queue-workflow")
-            .map_err(|error| format!("queue workflow namespace: {error:?}"))?;
-        let identity = event_key(&namespace, "run")?;
-        let signal = WorkflowSignalId::from_stable(event_key(&namespace, "result")?);
-        let definition = WorkflowDefinitionId::new("provider-queue-workflow")
-            .map_err(|error| format!("workflow definition: {error:?}"))?;
-        let queue = durable_queue! { queue: persisted_queue! { name: PersistedQueueName::new("provider-jobs")
-            .map_err(|error| format!("queue name: {error:?}"))?, payload: json_i64(), identity: BinaryIdentity::new("provider-job-payload", NonZeroU64::MIN)
-            .map_err(|error| format!("queue format: {error:?}"))?, limits: event_limits(), policy: QueueMessagePolicy {
-            maximum_attempts: NonZeroU32::MIN.saturating_add(1),
-            acknowledged_retention: Duration::ZERO,
-        },  }, };
-        let options = QueueClaimOptions::new(
-            QueueOwner::new("provider-worker").map_err(|error| format!("worker: {error:?}"))?,
-            UtcMillis::new(0),
-            UtcMillis::new(1),
-            NonZeroUsize::MIN,
-        )
-        .map_err(|error| format!("claim window: {error:?}"))?;
-        let replacement_options = QueueClaimOptions::new(
-            QueueOwner::new("replacement-worker")
-                .map_err(|error| format!("replacement worker: {error:?}"))?,
-            UtcMillis::new(1),
-            UtcMillis::new(2),
-            NonZeroUsize::MIN,
-        )
-        .map_err(|error| format!("replacement window: {error:?}"))?;
-        Ok((
-            identity,
-            signal,
-            definition,
-            queue,
-            options,
-            replacement_options,
-        ))
-    })();
-    let Ok((identity, signal, definition, queue, options, replacement_options)) = fixture else {
-        return false;
-    };
-    let run = WorkflowRunId::from_stable(identity.clone());
+    let run = WorkflowRunId::from_stable(fixture.identity.clone());
     let version = WorkflowVersion::new(NonZeroU32::MIN);
     let registration = WorkflowRegistration {
-        id: definition.clone(),
+        id: fixture.definition.clone(),
         version,
         compatibility: Arc::from(&b"provider-v1"[..]),
     };
@@ -1093,11 +1282,11 @@ where
             .await,
         effect::Exit::Success(())
     ) {
-        return false;
+        return None;
     }
     let handle = WorkflowHandle {
         run: run.clone(),
-        definition,
+        definition: fixture.definition.clone(),
         version,
     };
     if !matches!(
@@ -1108,69 +1297,96 @@ where
             .await,
         effect::Exit::Success(_)
     ) {
-        return false;
+        return None;
     }
     let deferred = DurableDeferred {
         run,
-        signal,
+        signal: fixture.signal.clone(),
         version,
         codec: json_i64(),
         limits: rpc_limits(),
     };
-    if !matches!(
-        queue
-            .enqueue(
-                identity.clone(),
-                || 41,
-                &deferred,
-                UtcMillis::new(0),
-                UtcMillis::new(0)
-            )
-            .run(Arc::clone(&environment))
-            .await,
-        effect::Exit::Success(_)
-    ) {
-        return false;
-    }
-    let claimed = queue.claim(options).run(Arc::clone(&environment)).await;
-    let effect::Exit::Success(mut claims) = claimed else {
-        return false;
+    let enqueued = fixture
+        .queue
+        .enqueue(
+            fixture.identity.clone(),
+            || 41,
+            &deferred,
+            UtcMillis::new(0),
+            UtcMillis::new(0),
+        )
+        .run(Arc::clone(environment))
+        .await;
+    matches!(enqueued, effect::Exit::Success(_)).then_some(deferred)
+}
+
+/// Claims exactly one durable queue item under `options`.
+async fn claim_single_job<R>(
+    environment: &Arc<R>,
+    queue: &effect::workflow::DurableQueue<i64, ProviderDomain>,
+    options: QueueClaimOptions,
+) -> Option<effect::persistence::QueueClaim>
+where
+    R: HasPersistedQueueStore<Store = MemoryPersistedQueueStore>
+        + HasWorkflowEngine
+        + Send
+        + Sync
+        + 'static,
+{
+    let effect::Exit::Success(mut claims) = queue.claim(options).run(Arc::clone(environment)).await
+    else {
+        return None;
     };
     if claims.len() != 1 {
-        return false;
+        return None;
     }
-    let Some(stale_claim) = claims.pop() else {
+    claims.pop()
+}
+
+/// A stale queue settlement can occur after the workflow result is recorded.
+///
+/// Recovery acknowledges that result with the valid fence and never reruns
+/// the handler; queue and workflow storage remain independent capabilities.
+pub async fn queue_workflow_race<R>(environment: Arc<R>) -> bool
+where
+    R: HasPersistedQueueStore<Store = MemoryPersistedQueueStore>
+        + HasWorkflowEngine<Engine = MemoryWorkflowEngine>
+        + HasCpuExecutor
+        + Send
+        + Sync
+        + 'static,
+{
+    let Ok(fixture) = queue_workflow_fixture() else {
         return false;
     };
-    let replacement = queue
-        .claim(replacement_options)
-        .run(Arc::clone(&environment))
-        .await;
-    let effect::Exit::Success(mut replacement_claims) = replacement else {
+    let Some(deferred) = seed_queue_workflow(&environment, &fixture).await else {
         return false;
     };
-    if replacement_claims.len() != 1 {
+    let Some(stale_claim) =
+        claim_single_job(&environment, &fixture.queue, fixture.options).await
+    else {
         return false;
-    }
-    let Some(replacement_claim) = replacement_claims.pop() else {
+    };
+    let Some(replacement_claim) =
+        claim_single_job(&environment, &fixture.queue, fixture.replacement_options).await
+    else {
         return false;
     };
     let valid_token = replacement_claim.token;
     let executions = Arc::new(AtomicUsize::new(0));
     let handler_executions = Arc::clone(&executions);
-    let stale = queue
+    let stale = fixture
+        .queue
         .handle_claim(
             stale_claim,
             deferred.clone(),
             move |value| {
                 let executions = Arc::clone(&handler_executions);
-                {
-                    let __dsl_program: Effect<i64, (), R> = effect_cpu! { once; body: move |_| {
-                        executions.fetch_add(1, Ordering::AcqRel);
-                        value + 1
-                    }, };
-                    __dsl_program
-                }
+                let __dsl_program: Effect<i64, (), R> = effect_cpu! { once; body: move |_| {
+                    executions.fetch_add(1, Ordering::AcqRel);
+                    value + 1
+                }, };
+                __dsl_program
             },
             UtcMillis::new(0),
         )
@@ -1185,8 +1401,9 @@ where
         return false;
     }
     let recorded = deferred.wait().run(Arc::clone(&environment)).await;
-    let claim_state = queue
-        .inspect(identity.clone())
+    let claim_state = fixture
+        .queue
+        .inspect(fixture.identity.clone())
         .run(Arc::clone(&environment))
         .await;
     if !matches!(
@@ -1197,11 +1414,16 @@ where
     {
         return false;
     }
-    let recovered = queue
+    let recovered = fixture
+        .queue
         .acknowledge_recorded(valid_token, deferred, UtcMillis::new(1))
         .run(Arc::clone(&environment))
         .await;
-    let settled = queue.inspect(identity).run(environment).await;
+    let settled = fixture
+        .queue
+        .inspect(fixture.identity)
+        .run(environment)
+        .await;
     matches!(recovered, effect::Exit::Success(QueueSettlement::Applied))
         && matches!(settled, effect::Exit::Success(Some(record))
             if matches!(record.state, QueueRecordState::Acknowledged { .. }))
@@ -1323,7 +1545,7 @@ where
      program: effect_map_error! { program: source
                                             .set::<()>(Arc::new(value))
                                             .atomically(policy), map: TransactionReactiveError::Transaction, },
-     body: move |_| {
+     body: move |()| {
                                                 let disposal = subscription.clone();
                                                 let initial = Arc::clone(&initial);
                                                 effect_map! { program: effect_map_error! { program: subscription
@@ -1378,7 +1600,7 @@ where
         program: effect_map_error! { program: source
                            .set::<()>(Arc::new(value))
                            .atomically(policy), map: TransactionReactiveError::Transaction, },
-        body: move |_| {
+        body: move |()| {
                                let registry = match registry.try_clone() {
                            Ok(registry) => registry,
                            Err(error) => return effect::effect_fail! {error: TransactionReactiveError::Invalidation(InvalidationError::PubSub(effect::PubSubError::Memory(error))),},
@@ -1389,7 +1611,7 @@ where
         bind;
         program: effect_map_error! { program: registry
                                    .shutdown(PubSubShutdown::Discard), map: TransactionReactiveError::Invalidation, },
-        body: move |_| {
+        body: move |_was_shutdown| {
                                        let source = source.clone();
                                        effect! {
         bind;
@@ -1466,6 +1688,10 @@ where
 }
 
 /// Prepare the cluster message store used by the provider composition scenario.
+///
+/// # Errors
+///
+/// Returns an error if the prepared memory region lacks capacity for the store.
 pub fn cluster_store(
     memory: &effect::memory::PreparedMemory<'static>,
     region: effect::memory::RegionId,
@@ -1481,7 +1707,120 @@ pub fn cluster_store(
         } }.map(Arc::new)
 }
 
+/// Prepared protocol, catalog, address, frame bytes, and activation ID for `entity_macro`.
+struct EntityMacroFixture<R: Send + Sync + 'static> {
+    /// Registered RPC protocol handler.
+    protocol: effect::rpc::RpcProtocol<i64, R>,
+    /// Cluster entity definition catalog.
+    catalog: ClusterDefinition<String, R>,
+    /// Target entity address.
+    address: ClusterAddress,
+    /// Encoded request frame bytes.
+    frame: Vec<u8>,
+    /// Activation identifier for acquiring ownership.
+    activation: ActivationId,
+}
+
+/// Constructs the RPC protocol, cluster entity catalog, and encoded request frame.
+fn entity_macro_fixture<R>() -> Result<EntityMacroFixture<R>, String>
+where
+    R: HasClusterActivationStore + HasWallClock + Send + Sync + 'static,
+{
+    let policy = RpcEnvelopePolicy {
+        frame: rpc_frame(),
+        json: rpc_limits(),
+    };
+    let operation_id = OperationId::new("provider-entity-increment")
+        .map_err(|error| format!("entity operation: {error:?}"))?;
+    let operation = rpc_operation! {
+        id: operation_id,
+        version: RpcVersion::new(NonZeroU32::MIN),
+        request: json_i64(), success: json_i64(), error: json_i64(),
+        limits: rpc_limits(),
+    };
+    let handler = rpc_operation! { operation: operation.clone(), handler: |request| {
+        let __dsl_program: Effect<i64, i64, R> = effect_sync! { once; body: move || request + 1, };
+        __dsl_program
+    }, };
+    let entity_type = ClusterEntityType::new("provider-macro-entity")
+        .map_err(|error| format!("entity type: {error:?}"))?;
+    let protocol = rpc_protocol! {
+        policy: policy,
+        handlers: [handler],
+    }
+    .map_err(|error| format!("protocol registration: {error:?}"))?;
+    let dispatch = |_: Arc<()>, request: i64| -> Effect<i64, i64, R> {
+        effect_sync! { once; body: move || request + 1, }
+    };
+    let definition = entity! {
+        entity_type: entity_type.clone(),
+        resources: entity_resource! { () },
+        handlers: [operation.clone() => dispatch],
+    };
+    let catalog: ClusterDefinition<String, R> = cluster! {
+        policy: policy, entities: [definition],
+    }
+    .map_err(|error| format!("entity catalog: {error:?}"))?;
+    let namespace = KeyNamespace::<ProviderDomain>::new("macro-entity")
+        .map_err(|error| format!("entity namespace: {error:?}"))?;
+    let address = ClusterAddress {
+        entity_type,
+        entity: ClusterEntityId::from_stable(event_key(&namespace, "entity")?),
+        shard: ClusterShardId::from_stable(event_key(&namespace, "shard")?),
+    };
+    let frame = RpcEnvelope {
+        operation: operation.spec().id.clone(),
+        version: operation.spec().version,
+        call: RpcCallId::new("provider-entity-call")
+            .map_err(|error| format!("entity call: {error:?}"))?,
+        kind: RpcEnvelopeKind::Request,
+        sequence: None,
+        payload: JsonValue::from(41),
+        metadata: BTreeMap::default(),
+    }
+    .encode(policy)
+    .map_err(|error| format!("entity frame: {error:?}"))?
+    .into_bytes()
+    .map_err(|error| format!("entity bytes: {error:?}"))?;
+    let activation = ActivationId::from_stable(event_key(&namespace, "activation")?);
+    Ok(EntityMacroFixture {
+        protocol,
+        catalog,
+        address,
+        frame,
+        activation,
+    })
+}
+
+/// Copies an encoded request frame into a prepared buffer view in `backing`.
+fn store_entity_frame(
+    frame: &[u8],
+    backing: &'static effect::memory::RegionAllocator<'static>,
+) -> Result<effect::memory::BufferView<'static>, effect::memory::MemoryError> {
+    use effect::memory::{BufferView, Bytes, MemoryPlan, Partition, RegionId};
+    let region = RegionId::named("provider-entity-frame");
+    let capacity = Bytes::new(64 * 1024);
+    let memory = MemoryPlan::new(
+        capacity,
+        &[Partition {
+            id: region,
+            capacity,
+        }],
+    )?
+    .metadata(region)?
+    .prepare_in(backing)?;
+    let pool = memory.buffers(region, 1, Bytes::new(frame.len()))?;
+    let mut lease = pool.try_checkout()?;
+    lease.extend_from_slice(frame)?;
+    Ok(BufferView::new(lease.share()))
+}
+
 /// Dispatch through a typed catalog after acquiring its checked activation owner.
+///
+/// # Errors
+///
+/// Returns an error if fixture construction, ownership activation, frame storage,
+/// or entity dispatch fails.
 pub async fn entity_macro<R>(
     environment: Arc<R>,
     backing: &'static effect::memory::RegionAllocator<'static>,
@@ -1489,74 +1828,16 @@ pub async fn entity_macro<R>(
 where
     R: HasClusterActivationStore + HasWallClock + Send + Sync + 'static,
 {
-    let fixture = (|| -> Result<_, String> {
-        let policy = RpcEnvelopePolicy {
-            frame: rpc_frame(),
-            json: rpc_limits(),
-        };
-        let operation_id = OperationId::new("provider-entity-increment")
-            .map_err(|error| format!("entity operation: {error:?}"))?;
-        let operation = rpc_operation! {
-            id: operation_id,
-            version: RpcVersion::new(NonZeroU32::MIN),
-            request: json_i64(), success: json_i64(), error: json_i64(),
-            limits: rpc_limits(),
-        };
-        let handler = rpc_operation! { operation: operation.clone(), handler: |request| {
-            { let __dsl_program: Effect < i64 , i64 , R > = effect_sync! { once; body: move || request + 1, }; __dsl_program }
-        }, };
-        let entity_type = ClusterEntityType::new("provider-macro-entity")
-            .map_err(|error| format!("entity type: {error:?}"))?;
-        let protocol = rpc_protocol! {
-            policy: policy,
-            handlers: [handler.clone()],
-        }
-        .map_err(|error| format!("protocol registration: {error:?}"))?;
-        let dispatch = |_: Arc<()>, request: i64| -> Effect<i64, i64, R> {
-            effect_sync! { once; body: move || request + 1, }
-        };
-        let definition = entity! {
-            entity_type: entity_type.clone(),
-            resources: entity_resource! { () },
-            handlers: [operation.clone() => dispatch],
-        };
-        let catalog: ClusterDefinition<String, R> = cluster! {
-            policy: policy, entities: [definition],
-        }
-        .map_err(|error| format!("entity catalog: {error:?}"))?;
-        let namespace = KeyNamespace::<ProviderDomain>::new("macro-entity")
-            .map_err(|error| format!("entity namespace: {error:?}"))?;
-        let address = ClusterAddress {
-            entity_type,
-            entity: ClusterEntityId::from_stable(event_key(&namespace, "entity")?),
-            shard: ClusterShardId::from_stable(event_key(&namespace, "shard")?),
-        };
-        let frame = RpcEnvelope {
-            operation: operation.spec().id.clone(),
-            version: operation.spec().version,
-            call: RpcCallId::new("provider-entity-call")
-                .map_err(|error| format!("entity call: {error:?}"))?,
-            kind: RpcEnvelopeKind::Request,
-            sequence: None,
-            payload: JsonValue::from(41),
-            metadata: Default::default(),
-        }
-        .encode(policy)
-        .map_err(|error| format!("entity frame: {error:?}"))?
-        .into_bytes()
-        .map_err(|error| format!("entity bytes: {error:?}"))?;
-        let activation = ActivationId::from_stable(event_key(&namespace, "activation")?);
-        Ok((protocol, catalog, address, frame, activation))
-    })();
-    let (protocol, catalog, address, frame, activation) = fixture?;
+    let fixture = entity_macro_fixture::<R>()?;
     let memory = scope_memory::ScopeMemory::<String>::prepare_in(4, 2, true, backing)
         .map_err(|error| format!("entity scope storage: {error:?}"))?;
     let protocol_frames = memory
         .frames
         .try_clone()
         .map_err(|error| format!("entity protocol frames: {error:?}"))?;
-    let protocol_outcome = protocol
-        .handle(frame.clone())
+    let protocol_outcome = fixture
+        .protocol
+        .handle(fixture.frame.clone())
         .run_with_frames(Arc::clone(&environment), protocol_frames)
         .await;
     if !matches!(protocol_outcome, effect::Exit::Success(_)) {
@@ -1569,8 +1850,8 @@ where
     let ownership = environment
         .cluster_activation_store()
         .activate(
-            address.clone(),
-            activation,
+            fixture.address.clone(),
+            fixture.activation,
             now,
             UtcMillis::new(now.value() + 100),
         )
@@ -1579,26 +1860,10 @@ where
     let effect::Exit::Success(ActivationOutcome::Activated { lease, .. }) = ownership else {
         return Err("entity ownership was not activated".into());
     };
-    let catalog = Arc::new(catalog);
-    let frame = (|| -> Result<_, effect::memory::MemoryError> {
-        use effect::memory::{BufferView, Bytes, MemoryPlan, Partition, RegionId};
-        let region = RegionId::named("provider-entity-frame");
-        let capacity = Bytes::new(64 * 1024);
-        let memory = MemoryPlan::new(
-            capacity,
-            &[Partition {
-                id: region,
-                capacity,
-            }],
-        )?
-        .metadata(region)?
-        .prepare_in(backing)?;
-        let pool = memory.buffers(region, 1, Bytes::new(frame.len()))?;
-        let mut lease = pool.try_checkout()?;
-        lease.extend_from_slice(&frame)?;
-        Ok(BufferView::new(lease.share()))
-    })();
-    let frame = frame.map_err(|error| format!("entity frame storage: {error:?}"))?;
+    let catalog = Arc::new(fixture.catalog);
+    let address = fixture.address;
+    let frame = store_entity_frame(&fixture.frame, backing)
+        .map_err(|error| format!("entity frame storage: {error:?}"))?;
     let storage = memory
         .construction(|_| "entity construction capacity exhausted".into())
         .map_err(|error| format!("entity construction: {error:?}"))?;
@@ -1632,7 +1897,11 @@ where
             kind: ReplyKind::Success,
             ..
         }) => Ok(()),
-        outcome => Err(format!("entity delivery: {outcome:?}")),
+        outcome @ (effect::Exit::Success(_)
+        | effect::Exit::Fail(_)
+        | effect::Exit::Die(_)
+        | effect::Exit::Interrupted
+        | effect::Exit::FinalizationFailed(_)) => Err(format!("entity delivery: {outcome:?}")),
     }
 }
 
@@ -1703,18 +1972,21 @@ pub fn cluster_prepare(
 
 /// Combines prepared delivery-store, execution, and clock failures for the cluster fixture.
 type ClusterCpuError = ClusterRunnerError<PreparedClusterStoreError, (), std::convert::Infallible>;
+/// Cluster delivery effect paired with the frames selected for running it.
+type ClusterCpuRun<R> = (
+    Effect<Vec<Result<ClusterRunOutcome, ClusterCpuError>>, ClusterCpuError, R>,
+    effect::memory::RunFrames,
+);
 
 /// Construct cluster delivery execution through the selected CPU provider.
+///
+/// # Errors
+///
+/// Returns an error if scope memory or construction preparation fails.
 pub fn cluster_cpu<R>(
     claim: ClaimOptions,
     backing: &'static effect::memory::RegionAllocator<'static>,
-) -> Result<
-    (
-        Effect<Vec<Result<ClusterRunOutcome, ClusterCpuError>>, ClusterCpuError, R>,
-        effect::memory::RunFrames,
-    ),
-    String,
->
+) -> Result<ClusterCpuRun<R>, String>
 where
     R: HasClusterMessageStore<Store = MemoryClusterMessageStore>
         + HasClusterExecutor<Executor = CpuClusterExecutor<R>>
@@ -1738,7 +2010,9 @@ where
 
 #[must_use]
 /// Recognize exactly one successfully completed cluster delivery.
-pub fn completed_cluster_run(outcomes: &[Result<ClusterRunOutcome, ClusterCpuError>]) -> bool {
+pub const fn completed_cluster_run(
+    outcomes: &[Result<ClusterRunOutcome, ClusterCpuError>],
+) -> bool {
     matches!(
         outcomes,
         [Ok(ClusterRunOutcome {
@@ -1749,6 +2023,10 @@ pub fn completed_cluster_run(outcomes: &[Result<ClusterRunOutcome, ClusterCpuErr
 }
 
 /// Prepare timer recipe and execution frames in the supplied process backing.
+///
+/// # Errors
+///
+/// Returns an error if the backing region cannot satisfy the memory plan, layout, or frame pools.
 pub fn timer_storage(
     backing: &'static effect::memory::RegionAllocator<'static>,
 ) -> Result<

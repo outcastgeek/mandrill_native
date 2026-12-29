@@ -860,7 +860,7 @@ mod tests {
         .metadata(region)?
         .alignment(64)?
         .prepare()?;
-        let layout = Layout::from_size_align(4096, 64).unwrap();
+        let layout = Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?;
         let frames = RunFrames::new(
             memory.frames(region, 16, layout)?,
             memory.frames(region, 4, layout)?,
@@ -880,12 +880,15 @@ mod tests {
                     let context = match native.admitted() {
                         Ok(context) => context, Err(error) => return Exit::Fail(error),
                     };
-                    let pool = match context.frames() {
-                        Some(pool) => pool, None => return Exit::Fail(MemoryError::MissingRuntimeStorage),
+                    let Some(pool) = context.frames() else {
+                        return Exit::Fail(MemoryError::MissingRuntimeStorage);
                     };
                     let mut retained = Vec::new();
                     while pool.capacity() - pool.active() > 1 {
-                        retained.push(pool.reserve::<()>().unwrap());
+                        match pool.reserve::<()>() {
+                            Ok(frame) => retained.push(frame),
+                            Err(error) => return Exit::Fail(error),
+                        }
                     }
                     let occupied = pool.active();
                     let (refusal, allocations) = crate::telemetry::counted_test_allocations(|| {

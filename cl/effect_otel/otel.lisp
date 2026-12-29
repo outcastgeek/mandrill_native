@@ -710,13 +710,83 @@ ACL2 Domain 15 `mandrill-formal-kernels:ert-*`."
                        (coalton:call-coalton-function mk-some resolved)
                        none-val))))))))))
 
+  (declare otel-start-child-span
+           (eff:HasOtel :r => OtelSpanOptions * U64 -> (eff:Effect :r eff:RuntimeError OtelSpan)))
+  (define (otel-start-child-span opts parent-span-id)
+    "Start a child `OtelSpan` explicitly linked to `parent-span-id`."
+    (let ((name (.osp-name opts))
+          (parent-tp (eff:opt-or "" (.osp-parent-traceparent opts)))
+          (kind (.osp-kind opts))
+          (level (.osp-log-level opts))
+          (kind-code (otel-span-kind-code (.osp-kind opts)))
+          (level-code (otel-log-level-code (.osp-log-level opts))))
+      (do
+        (eff:require-non-empty name (eff:RtInvalidArg "otel-start-child-span: span name must not be empty"))
+        (eff:require (lisp (-> Boolean) (name)
+                       (cl:eq (fk:route-tracing-metadata :native-events-as-logs cl:t name)
+                              :trace-layer))
+                     (eff:RtInvalidArg "otel-start-child-span: rejected by ACL2 route-tracing-metadata"))
+        (rt-h <- (eff:eff-asks eff:otel-handle))
+        (let rt = (eff:runtime-handle-raw rt-h))
+        (let mk-span = (fn (h hi lo sid) (OtelSpan rt-h h name kind level hi lo sid)))
+        (res <- (eff:eff-sync
+                 (fn ()
+                   (lisp (-> (Result eff:RuntimeError OtelSpan))
+                         (rt name parent-tp parent-span-id kind-code level-code mk-span)
+                     (cl:handler-case
+                         (cl:multiple-value-bind (handle hi lo sid)
+                             (ffi:otel-span-start-child rt name
+                                                        :traceparent parent-tp
+                                                        :parent-span-id parent-span-id
+                                                        :span-kind kind-code
+                                                        :log-level level-code)
+                           (cl:when (cl:and (cl:plusp parent-span-id)
+                                            (cl:or (cl:plusp hi) (cl:plusp lo))
+                                            (cl:not (fk:obs-child-trace-pair-valid-p
+                                                     hi lo parent-span-id hi lo sid)))
+                             (cl:error "ACL2 Domain 25 child-span invariant violated (parent=~D sid=~D)"
+                                       parent-span-id sid))
+                           (rt:make-result-ok
+                            (coalton:call-coalton-function mk-span handle hi lo sid)))
+                       (cl:error (c)
+                         (rt:make-result-err
+                          (coalton:call-coalton-function
+                           eff:RtInternalDefect (cl:princ-to-string c)))))))))
+        (eff:eff-from-result res))))
+
+  (declare otel-filter-allows? (eff:HasOtel :r => String * OtelLogLevel -> (eff:Effect :r :e Boolean)))
+  (define (otel-filter-allows? target level)
+    "Return True when Rust's live tracing filter admits `target` at `level`."
+    (let ((lvl-code (otel-log-level-code level)))
+      (do
+        (rt <- (eff:asks-rt eff:otel-handle))
+        (eff:eff-sync
+         (fn ()
+           (lisp (-> Boolean) (rt target lvl-code)
+             (cl:not (cl:null (ffi:otel-filter-allows rt target lvl-code)))))))))
+
+  (declare %active-parent-span-id (Void -> (eff:Effect :r :e U64)))
+  (define (%active-parent-span-id)
+    (lisp (-> (eff:Effect :r :e U64)) ()
+      (rt:wrap-effect
+       (rt:ast-with-fiber-ctx
+        (cl:lambda (fiber)
+          (cl:multiple-value-bind (_hi _lo sid _psid)
+              (effect-internal::%fiber-active-trace-quad fiber)
+            (cl:declare (cl:ignore _hi _lo _psid))
+            (rt:wrap-effect (rt:ast-pure sid))))))))
+
   (declare %start-span-with-parent
            (eff:HasOtel :r => OtelSpanOptions -> (eff:Effect :r eff:RuntimeError (Tuple OtelSpan eff:RawVal))))
   (define (%start-span-with-parent opts)
     (do
       (parent-tp <- (%resolve-effective-parent-tp opts))
-      (sp <- (otel-span-start
-              (OtelSpanOptions (.osp-name opts) parent-tp (.osp-kind opts) (.osp-log-level opts))))
+      (parent-sid <- (%active-parent-span-id))
+      (let child-opts = (OtelSpanOptions (.osp-name opts) parent-tp (.osp-kind opts) (.osp-log-level opts)))
+      (sp <- (if (and (eff:str-empty? (eff:opt-or "" (.osp-parent-traceparent opts)))
+                      (> parent-sid 0))
+                 (otel-start-child-span child-opts parent-sid)
+                 (otel-span-start child-opts)))
       (tp <- (eff:eff-catch-all
               (otel-span-traceparent sp)
               (fn (_)
@@ -869,6 +939,30 @@ ACL2 Domain 15 `mandrill-formal-kernels:ert-*`."
   :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-read-recent-logs"
   :lisp (ffi:otel-read-recent-logs rt-raw))
 
+(eff:def-ffi-effect otel-recent-spans (-> :string)
+  :cap eff:HasOtel :handle eff:otel-handle
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-recent-spans"
+  :lisp (ffi:otel-read-recent-spans rt-raw))
+
+(eff:def-ffi-effect otel-log-structured
+    ((level OtelLogLevel) (target String) (event-name String) (message String)
+     (hi U64) (lo U64) (span-id U64) (parent-span-id U64) -> Unit)
+  :cap eff:HasOtel :handle eff:otel-handle
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-log-structured" :status t
+  :validate ((eff:require-non-empty target (eff:RtInvalidArg "otel-log-structured: target must not be empty"))
+             (eff:require-non-empty event-name (eff:RtInvalidArg "otel-log-structured: event-name must not be empty"))
+             (eff:require (lisp (-> Boolean) (level)
+                            (cl:let ((lvl-kw (cl:case (otel-log-level-code level)
+                                               (0 :trace) (1 :debug) (2 :info) (3 :warn) (4 :error)
+                                               (cl:otherwise cl:nil))))
+                              (cl:and (fk:obs-level-p lvl-kw)
+                                      (cl:equal (fk:obs-single-gate-emit cl:t lvl-kw cl:t) '(1 1)))))
+                          (eff:RtInvalidArg "otel-log-structured: invalid severity rejected by Domain 25 kernel")))
+  :let-binds ((lvl-code (otel-log-level-code level)))
+  :lisp (ffi:otel-log-structured rt-raw lvl-code target event-name message
+                                 :trace-id-hi hi :trace-id-lo lo
+                                 :span-id span-id :parent-span-id parent-span-id))
+
 (eff:def-ffi-effect %otel-configure-tracing-ffi ((filter-directives :string) (trace-event-ring? :bool) -> :unit)
   :cap eff:HasOtel :handle eff:otel-handle
   :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-configure-tracing" :status cl:t
@@ -920,34 +1014,17 @@ ACL2 Domain 15 `mandrill-formal-kernels:ert-*`."
 
 (coalton-toplevel
 
-  (declare %sync-scheduler-fiber-trace (Boolean -> (eff:Effect :r :e Unit)))
-  (define (%sync-scheduler-fiber-trace enabled?)
-    (lisp (-> (eff:Effect :r :e Unit)) (enabled?)
-      (rt:wrap-effect
-       (rt:ast-with-fiber-ctx
-        (cl:lambda (fiber)
-          (cl:let ((sched (rt:fiber-scheduler fiber)))
-            (cl:when sched
-              (rt:scheduler-set-trace-fibers sched enabled?)))
-          (rt:wrap-effect (rt:ast-pure rt:*coalton-unit*)))))))
-
   (declare otel-configure-tracing (eff:HasOtel :r => String * Boolean -> (eff:Effect :r eff:RuntimeError Unit)))
   (define (otel-configure-tracing filter-directives trace-event-ring?)
-    (do
-      (%otel-configure-tracing-ffi filter-directives trace-event-ring?)
-      (%sync-scheduler-fiber-trace trace-event-ring?)))
+    (%otel-configure-tracing-ffi filter-directives trace-event-ring?))
 
   (declare otel-configure-tracing-full (eff:HasOtel :r => OtelTracingOptions -> (eff:Effect :r eff:RuntimeError Unit)))
   (define (otel-configure-tracing-full opts)
-    (do
-      (%otel-configure-tracing-full-ffi opts)
-      (%sync-scheduler-fiber-trace (.oto-trace-event-ring? opts))))
+    (%otel-configure-tracing-full-ffi opts))
 
   (declare otel-configure-runtime (eff:HasOtel :r => OtelRuntimeConfig -> (eff:Effect :r eff:RuntimeError Unit)))
   (define (otel-configure-runtime cfg)
-    (do
-      (%otel-configure-runtime-ffi cfg)
-      (%sync-scheduler-fiber-trace (.orc-trace-event-ring? cfg)))))
+    (%otel-configure-runtime-ffi cfg)))
 
 (eff:def-ffi-effect otel-inflight-ops (-> :string)
   :cap eff:HasOtel :handle eff:otel-handle
@@ -962,6 +1039,9 @@ ACL2 Domain 15 `mandrill-formal-kernels:ert-*`."
 (eff:def-ffi-effect otel-shutdown-providers (-> :unit)
   :cap eff:HasOtel :handle eff:otel-handle
   :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-shutdown-providers" :status cl:t
+  :validate ((eff:require (lisp (-> Boolean) ()
+                            (fk:obs-shutdown-order-valid-p '(:logs :traces :metrics)))
+                          (eff:RtInvalidConfig "otel-shutdown-providers: invalid shutdown order")))
   :lisp (ffi:otel-shutdown-providers rt-raw))
 
 (coalton-toplevel
@@ -992,8 +1072,9 @@ ACL2 Domain 15 `mandrill-formal-kernels:ert-*`."
           (fn () (lisp (-> (Result I32 Unit))
                        (rt name kind-code unit-code unit-name i64-val f64-val label-alist)
                    (cl:block %record-metric
-                     (cl:let* ((redacted (fk:redact-record-atomic
-                                          label-alist cl:nil ffi:+default-otel-record-bytes+))
+                     (cl:let* ((d25-safe (fk:obs-redact-fields label-alist))
+                               (redacted (fk:redact-record-atomic
+                                          d25-safe cl:nil ffi:+default-otel-record-bytes+))
                                (metric-kw (cl:cond
                                             ((cl:= kind-code ffi:+mandrill-otel-metric-counter-u64+)   :counter-u64)
                                             ((cl:= kind-code ffi:+mandrill-otel-metric-up-down-i64+)   :up-down-i64)
@@ -1264,10 +1345,24 @@ HANDLER-FN receives `(signal-kw method url headers-alist body-octets)` and retur
                           :body (cl:or resp-body (rt:make-empty-octets))))))
                    (ffi:effect-http-transport-settle-pending
                     rt-raw op-id 500 :headers cl:nil :body (rt:make-empty-octets))))
-        (cl:error ()
-          (cl:ignore-errors
-            (ffi:effect-http-transport-settle-pending
-             rt-raw op-id 500 :headers cl:nil :body (rt:make-empty-octets))))))))
+        (cl:error (c)
+          (ffi:otel-log-structured
+           rt-raw
+           ffi:+mandrill-otel-log-error+
+           "effect_otel::otlp"
+           "otel.export.handler_failed"
+           (cl:format cl:nil "op_id=~D signal=~D err=~A" op-id sig-code c))
+          (cl:handler-case
+              (ffi:effect-http-transport-settle-pending
+               rt-raw op-id 500 :headers cl:nil :body (rt:make-empty-octets))
+            (cl:error (settle-err)
+              (ffi:otel-log-structured
+               rt-raw
+               ffi:+mandrill-otel-log-error+
+               "effect_otel::otlp"
+               "otel.export.settle_failed"
+               (cl:format cl:nil "op_id=~D signal=~D settle_err=~A"
+                          op-id sig-code settle-err)))))))))
 
 (cl:defun %coalton-headers-from-alist (alist mk-hdr)
   (cl:let ((acc (coalton:coalton coalton:Nil)))

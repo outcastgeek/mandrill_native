@@ -603,7 +603,7 @@ mod mapped_plan_tests {
         let alias = mapped.clone();
         drop(mapped);
         assert_eq!(recipes.active(), 2);
-        let (_, allocations) = crate::telemetry::counted_test_allocations(|| drop(alias));
+        let ((), allocations) = crate::telemetry::counted_test_allocations(|| drop(alias));
         assert_eq!(allocations, 0);
         assert_eq!(recipes.active(), 0);
 

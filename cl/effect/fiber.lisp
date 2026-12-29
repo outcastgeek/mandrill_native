@@ -200,15 +200,6 @@
            (cl:lambda (ev) (coalton:call-coalton-function handler-fn ev))))
         Unit)))
 
-  (declare scheduler-set-trace-fibers (FiberScheduler * Boolean -> Unit))
-  (define (scheduler-set-trace-fibers sched enabled?)
-    "Enable or disable trace-correlated `effect::fiber` lifecycle debug logs on SCHED."
-    (let ((raw (%scheduler-raw sched)))
-      (progn
-        (lisp (-> RawVal) (raw enabled?)
-          (rt:scheduler-set-trace-fibers raw enabled?))
-        Unit)))
-
   (declare %decode-inflight-fiber-rows (RawVal -> (List InFlightFiber)))
   (define (%decode-inflight-fiber-rows raw-rows)
     (let ((mk InFlightFiber)

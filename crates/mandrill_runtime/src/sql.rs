@@ -21,20 +21,24 @@ use crate::sql_config::{
     validate_legacy_pool_open,
 };
 use crate::sql_cursor::{
-    ActorQueueSpec, CursorCommand, LiveCursorEntry, RegionalActorQueue, collect_cursor_rowset_effect,
-    drive_cursor_actor_effect, exit_to_result, extract_single_row, request_actor_effect,
-    take_prepared_command_effect, try_build_sql_statement, try_stage_prepared_sql_statement,
+    ActorQueueSpec, CursorCommand, LiveCursorEntry, RegionalActorQueue, SqlCursorOtel,
+    collect_cursor_rowset_effect, drive_cursor_actor_effect, exit_to_result, extract_single_row,
+    request_actor_effect, take_prepared_command_effect, try_build_sql_statement,
+    try_stage_prepared_sql_statement,
 };
 use crate::sql_migrate::{
-    OwnedMigrationSpec, RuntimeMaintenanceProvider, SqlMigrationPlanSnapshot,
-    build_migration_catalog, dirty_migration_to_abi, verify_catalog_effect,
+    MigrationLogEntry, OwnedMigrationSpec, RuntimeMaintenanceProvider, SqlMigrationPlanSnapshot,
+    build_migration_catalog, dirty_migration_to_abi, log_migration_applied, log_migration_failed,
+    verify_catalog_effect,
 };
-use crate::sql_telemetry::{MandrillSqlObserver, wrap_observed};
+use crate::sql_telemetry::{
+    MandrillSqlObserver, SqlOpTelemetryMeta, mandrill_status_code_str, wrap_observed,
+};
 use crate::tokio_ops::await_with_prepared_timeout;
 use effect::memory::{MetadataLock, RegionAllocator, RegionId, RunFrames};
 use effect::{
-    Deferred, Effect, EffectConstruction, Exit, PreparedQueue, effect, effect_future, effect_map,
-    effect_map_error, effect_try_future, effect_try_sync,
+    Deferred, Effect, EffectConstruction, Exit, LogLevel, PreparedQueue, effect, effect_future,
+    effect_map, effect_map_error, effect_try_future, effect_try_sync,
 };
 use effect_sql::sqlx::{
     PreparedTursoRowMemoryError, TursoConnectOptions, TursoPool, TursoPoolOptions,
@@ -45,11 +49,12 @@ use effect_sql::{
     SqlClient, SqlError, SqlKernel, SqlOperation, SqlStatement, SqlTransactionMode,
     SqlVerificationQuery, sql,
 };
+use effect_tracing::SinkFieldValue;
 use std::error::Error as StdError;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SQL_CURSOR_OP_BASE: u64 = 0x8100_0000_0000_0000;
 const REGION_SQL_TX_QUEUE: RegionId = RegionId::named("mandrill.sql.tx_queue");
@@ -250,6 +255,7 @@ struct PreparedMigrator {
 }
 
 struct TxPoolObs {
+    pool_id: u64,
     queue: RegionalActorQueue<TxCommand>,
     obs: Option<EffectConstruction<MandrillRuntimeEnv, MandrillStatus>>,
     frames: RunFrames,
@@ -260,6 +266,28 @@ type LaunchedTxActor = (
     Deferred<(), MandrillStatus>,
     RegionalActorQueue<TxCommand>,
 );
+
+type PoolObsParts = (
+    Option<EffectConstruction<MandrillRuntimeEnv, MandrillStatus>>,
+    RunFrames,
+);
+
+struct TxActorSpec {
+    pool_id: u64,
+    kernel: SqlKernel,
+    mode: SqlTransactionMode,
+    max_rows_limit: usize,
+    tx_id: u64,
+    cmd_rx: RegionalActorQueue<TxCommand>,
+    ready_for_actor: Deferred<(), MandrillStatus>,
+}
+
+struct TxSessionMeta {
+    pool_id: u64,
+    tx_id: u64,
+    tx_started: Instant,
+    max_rows_limit: usize,
+}
 
 struct LaunchedCursorActor {
     cursor_id: u64,
@@ -340,13 +368,7 @@ impl SqlState {
             .ok_or((MandrillStatus::NotFound, "SQL pool not found"))?
     }
 
-    fn pool_obs_parts(
-        &self,
-        pool_id: u64,
-    ) -> BridgeResult<(
-        Option<EffectConstruction<MandrillRuntimeEnv, MandrillStatus>>,
-        RunFrames,
-    )> {
+    fn pool_obs_parts(&self, pool_id: u64) -> BridgeResult<PoolObsParts> {
         let from_pool = self.pools.get_with(&pool_id, |p| {
             (p.obs_storage.try_clone().ok(), p.obs_run_frames.try_clone())
         });
@@ -422,8 +444,11 @@ impl SqlState {
         cfg: ValidatedPoolConfig,
     ) -> BridgeResult<u64> {
         let alloc = self.require_alloc()?;
-        let is_read_only = cfg.is_read_only;
-        let is_replica = cfg.is_replica;
+        let is_read_only = cfg.is_read_only();
+        let is_replica = cfg.is_replica();
+        let is_wal = cfg.is_wal();
+        let is_encrypted = cfg.is_encrypted();
+        let max_conns = cfg.max_connections;
         let max_rows_limit = cfg.max_rows_limit;
         let assembled = self.connect_and_assemble_pool(
             rt,
@@ -459,10 +484,19 @@ impl SqlState {
             drop(rejected);
             return Err((st, msg));
         }
-        self.env.emit_subsystem_log(
-            effect_otel::Level::DEBUG,
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
             "effect_sql::client",
-            "sql pool client initialized",
+            "sql.pool.opened",
+            &[
+                (
+                    "pool",
+                    SinkFieldValue::I64(i64::try_from(id).unwrap_or(i64::MAX)),
+                ),
+                ("max_conns", SinkFieldValue::I64(i64::from(max_conns))),
+                ("wal", SinkFieldValue::Bool(is_wal)),
+                ("encrypted", SinkFieldValue::Bool(is_encrypted)),
+            ],
         );
         Ok(id)
     }
@@ -535,6 +569,15 @@ impl SqlState {
             },
             "SQL pool close failed",
         )?;
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_sql::client",
+            "sql.pool.closed",
+            &[(
+                "pool",
+                SinkFieldValue::I64(i64::try_from(pool_id).unwrap_or(i64::MAX)),
+            )],
+        );
         drop(live);
         Ok(())
     }
@@ -587,20 +630,59 @@ impl SqlState {
             obs_run_frames,
             ..
         } = self.prepare_migrator(pool_id, journal, specs, allow_maintenance)?;
+        let entries: Vec<MigrationLogEntry> = specs
+            .iter()
+            .map(|s| MigrationLogEntry {
+                version: s.version,
+                name: s.description.clone(),
+                no_tx: s.no_tx,
+            })
+            .collect();
+        let env_log = Arc::clone(&self.env);
         let inner = effect_try_future! {
             once;
             body: move |_cancel| async move {
-                sql! { migrate_up; migrator: migrator }
-                    .await
-                    .map_err(|e| map_sql_error(&e))
+                let started = Instant::now();
+                let pending_versions = migrator.plan_up().await.ok();
+                match sql! { migrate_up; migrator: migrator }.await {
+                    Ok(applied_count) => {
+                        let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                        if applied_count > 0 {
+                            if let Some(pending) = pending_versions {
+                                for ver in pending.into_iter().take(applied_count) {
+                                    if let Some(entry) = entries.iter().find(|e| e.version == ver) {
+                                        log_migration_applied(&env_log, "up", entry, dur_ms);
+                                    }
+                                }
+                            } else if let Some(entry) = entries.last() {
+                                log_migration_applied(&env_log, "up", entry, dur_ms);
+                            }
+                        }
+                        Ok(applied_count)
+                    }
+                    Err(e) => {
+                        let st = map_sql_error(&e);
+                        let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                        let first_entry = pending_versions
+                            .as_ref()
+                            .and_then(|p| p.first())
+                            .and_then(|ver| entries.iter().find(|entry| entry.version == *ver))
+                            .or_else(|| entries.first());
+                        log_migration_failed(&env_log, "up", first_entry, st, dur_ms);
+                        Err(st)
+                    }
+                }
             },
             on_error: core::convert::identity,
         };
+        let mut meta = SqlOpTelemetryMeta::minimal(pool_id, 0, "migrate.up");
+        meta.suppress_failure_log = true;
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Migration,
+                meta,
                 inner,
                 |n| u64::try_from(*n).ok(),
             ),
@@ -624,35 +706,38 @@ impl SqlState {
             obs_storage,
             obs_run_frames,
         } = self.prepare_migrator(pool_id, journal, specs, allow_maintenance)?;
+        let entries: Vec<MigrationLogEntry> = specs
+            .iter()
+            .map(|s| MigrationLogEntry {
+                version: s.version,
+                name: s.description.clone(),
+                no_tx: s.no_tx,
+            })
+            .collect();
+        let env_log = Arc::clone(&self.env);
         let inner = effect_try_future! {
             once;
             body: move |_cancel| async move {
-                let count = if let Some(n) = step_count {
-                    n
-                } else {
-                    let target = target_version.unwrap_or(0);
-                    let pending = migrator.plan_up().await.map_err(|e| map_sql_error(&e))?;
-                    let applied = catalog.steps().len().saturating_sub(pending.len());
-                    catalog
-                        .steps()
-                        .iter()
-                        .take(applied)
-                        .filter(|s| s.up.version > target)
-                        .count()
-                };
-                if count == 0 {
-                    return Ok(0);
-                }
-                let plan = migrator.plan_down(count).await.map_err(|e| map_sql_error(&e))?;
-                migrator.down(plan).await.map_err(|e| map_sql_error(&e))
+                run_migrate_down_async(
+                    migrator,
+                    catalog,
+                    &entries,
+                    target_version,
+                    step_count,
+                    &env_log,
+                )
+                .await
             },
             on_error: core::convert::identity,
         };
+        let mut meta = SqlOpTelemetryMeta::minimal(pool_id, 0, "migrate.down");
+        meta.suppress_failure_log = true;
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Migration,
+                meta,
                 inner,
                 |n| u64::try_from(*n).ok(),
             ),
@@ -715,6 +800,7 @@ impl SqlState {
                 obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Migration,
+                SqlOpTelemetryMeta::minimal(pool_id, 0, "migrate.plan"),
                 inner,
                 |_| None,
             ),
@@ -756,6 +842,7 @@ impl SqlState {
                 obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Migration,
+                SqlOpTelemetryMeta::minimal(pool_id, 0, "migrate.recover"),
                 inner,
                 |()| None,
             ),
@@ -772,12 +859,17 @@ impl SqlState {
         verify_reversibility: bool,
     ) -> BridgeResult<MandrillSqlVerificationReport> {
         let catalog = build_migration_catalog(journal, specs, map_sql_error)?;
-        let eff = verify_catalog_effect(catalog, queries, verify_reversibility);
         let sql_frames = rt.sql.pools.with_entries(|entries| {
             entries
                 .first()
                 .and_then(|(_, pool)| pool.obs_run_frames.try_clone().ok())
         });
+        let eff = verify_catalog_effect(
+            catalog,
+            queries,
+            verify_reversibility,
+            Arc::clone(&rt.env),
+        );
         match sql_frames {
             Some(frames) => rt.sql.run_sql_sync(
                 ObservedSqlEffect {
@@ -803,6 +895,14 @@ impl SqlState {
         params: Vec<OwnedSqlParam>,
     ) -> BridgeResult<ObservedSqlEffect<SqlExecSummary>> {
         let ctx = self.pool_context(pool_id)?;
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id: 0,
+            name: "pool.exec",
+            stmt_sql: Some(sql_text.clone()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         let inner = with_pool_session_effect(ctx.kernel, move |session| {
             exec_on_session_effect(session, sql_text, params)
         });
@@ -811,6 +911,7 @@ impl SqlState {
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Execute,
+                meta,
                 inner,
                 |s| Some(s.rows_affected),
             ),
@@ -829,9 +930,21 @@ impl SqlState {
         let _ = self.require_alloc()?;
         let ctx = self.pool_context(pool_id)?;
         let max_rows = ctx.max_rows_limit;
+        let cursor_otel = Some(SqlCursorOtel {
+            env: Arc::clone(&self.env),
+            cursor_id: 0,
+        });
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id: 0,
+            name: "pool.query",
+            stmt_sql: Some(sql_text.clone()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         let state = Arc::clone(self);
         let inner = with_pool_session_effect(ctx.kernel, move |session| {
-            let query_eff = query_on_session_effect(session, sql_text, params, max_rows);
+            let query_eff = query_on_session_effect(session, sql_text, params, max_rows, cursor_otel);
             effect! {
                 bind;
                 program: query_eff,
@@ -851,6 +964,7 @@ impl SqlState {
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Query,
+                meta,
                 inner,
                 move |rs_id| {
                     state_cnt
@@ -887,6 +1001,18 @@ impl SqlState {
             try_build_sql_statement(sql_text, params)
                 .map_err(|st| (st, "invalid SQL first query statement"))?
         };
+        let cursor_otel = Some(SqlCursorOtel {
+            env: Arc::clone(&self.env),
+            cursor_id: 0,
+        });
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id: 0,
+            name: "pool.first",
+            stmt_sql: Some(sql_text.to_owned()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         let state = Arc::clone(self);
         let inner = with_pool_session_effect(ctx.client.kernel().clone(), move |session| {
             let state_ins = Arc::clone(&state);
@@ -905,13 +1031,14 @@ impl SqlState {
                 program: open_cursor,
                 body: move |mut cursor: effect_sql::NativeCursor| {
                     let state_row = Arc::clone(&state_ins);
+                    let row_otel = cursor_otel.as_ref().map(SqlCursorOtel::clone_shared);
                     effect_try_future! {
                         once;
                         body: move |_cancel| async move {
                             let next = cursor.next_row().await;
                             let _ = cursor.close().await;
                             let row_opt = match next {
-                                Ok(Some(row)) => Some(extract_single_row(&row)?),
+                                Ok(Some(row)) => Some(extract_single_row(&row, row_otel.as_ref())?),
                                 Ok(None) => None,
                                 Err(e) => return Err(map_sql_error(&e)),
                             };
@@ -927,6 +1054,7 @@ impl SqlState {
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::First,
+                meta,
                 inner,
                 |opt| Some(u64::from(opt.is_some())),
             ),
@@ -989,11 +1117,20 @@ impl SqlState {
                 }
             },
         };
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id: 0,
+            name: "pool.scalar",
+            stmt_sql: Some(sql_text.to_owned()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Scalar,
+                meta,
                 inner,
                 |_| Some(1),
             ),
@@ -1011,19 +1148,26 @@ impl SqlState {
         let ctx = self.pool_context(pool_id)?;
         let built = build_batch_sql_statements(statements, ctx.statement_pool.as_deref())
             .map_err(|e| (map_sql_error(&e), "invalid SQL batch statement"))?;
+        let batch_len = built.len();
+        let env_log = Arc::clone(&self.env);
         let inner = with_pool_session_effect(ctx.client.kernel().clone(), move |session| {
             effect_try_future! {
                 once;
                 body: move |_cancel| async move {
                     let mut rows_affected: u64 = 0;
                     let mut last_insert_rowid: i64 = 0;
-                    for stmt in built {
-                        let res = session
-                            .execute(stmt)
-                            .await
-                            .map_err(|e| map_sql_error(&e))?;
-                        rows_affected = rows_affected.saturating_add(res.rows_affected());
-                        last_insert_rowid = res.last_insert_rowid();
+                    for (idx, stmt) in built.into_iter().enumerate() {
+                        match session.execute(stmt).await {
+                            Ok(res) => {
+                                rows_affected = rows_affected.saturating_add(res.rows_affected());
+                                last_insert_rowid = res.last_insert_rowid();
+                            }
+                            Err(e) => {
+                                let st = map_sql_error(&e);
+                                log_batch_failed(&env_log, pool_id, batch_len, idx, st);
+                                return Err(st);
+                            }
+                        }
                     }
                     Ok(SqlExecSummary {
                         rows_affected,
@@ -1033,11 +1177,14 @@ impl SqlState {
                 on_error: core::convert::identity,
             }
         });
+        let mut meta = SqlOpTelemetryMeta::minimal(pool_id, 0, "pool.batch");
+        meta.suppress_failure_log = true;
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Batch,
+                meta,
                 inner,
                 |s| Some(s.rows_affected),
             ),
@@ -1090,46 +1237,25 @@ impl SqlState {
                 "PreparedSqlBatchPool capacity exhausted",
             )
         })?;
+        let env_log = Arc::clone(&self.env);
         let inner = with_pool_session_effect(ctx.client.kernel().clone(), move |session| {
             effect_try_future! {
                 once;
                 body: move |_cancel| async move {
                     let _batch_guard = batch;
-                    let mut rows_affected: u64 = 0;
-                    let mut last_insert_rowid: i64 = 0;
-                    {
-                        let tx = session
-                            .begin_with_mode(SqlTransactionMode::Concurrent)
-                            .await
-                            .map_err(|e| map_sql_error(&e))?;
-                        for stmt in materialized {
-                            match tx.execute(stmt).await {
-                                Ok(res) => {
-                                    rows_affected = rows_affected.saturating_add(res.rows_affected());
-                                    last_insert_rowid = res.last_insert_rowid();
-                                }
-                                Err(e) => {
-                                    let _ = tx.rollback().await;
-                                    return Err(map_sql_error(&e));
-                                }
-                            }
-                        }
-                        tx.commit().await.map_err(|e| map_sql_error(&e))?;
-                        drop(tx);
-                    }
-                    Ok(SqlExecSummary {
-                        rows_affected,
-                        last_insert_rowid,
-                    })
+                    exec_atomic_batch_on_session(&session, pool_id, materialized, &env_log).await
                 },
                 on_error: core::convert::identity,
             }
         });
+        let mut meta = SqlOpTelemetryMeta::minimal(pool_id, 0, "pool.batch_atomic");
+        meta.suppress_failure_log = true;
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Batch,
+                meta,
                 inner,
                 |s| Some(s.rows_affected),
             ),
@@ -1143,73 +1269,69 @@ impl SqlState {
 
     fn build_tx_actor_effect(
         self: &Arc<Self>,
-        kernel: SqlKernel,
-        mode: SqlTransactionMode,
-        max_rows_limit: usize,
-        tx_id: u64,
-        cmd_rx: RegionalActorQueue<TxCommand>,
-        ready_for_actor: Deferred<(), MandrillStatus>,
+        spec: TxActorSpec,
     ) -> Effect<(), MandrillStatus, MandrillRuntimeEnv> {
         let state_clean = Arc::clone(self);
-        let actor_state = Arc::new(MetadataLock::new(Some((kernel, cmd_rx, ready_for_actor))));
+        let actor_state = Arc::new(MetadataLock::new(Some(spec)));
         effect_future! {
             exit_with_context;
             body: move |env_tx: Arc<MandrillRuntimeEnv>, ctx| {
                 let state_clean = Arc::clone(&state_clean);
                 let actor_state = Arc::clone(&actor_state);
                 async move {
-                    let Some((kernel, cmd_rx, ready_for_actor)) = actor_state.with(Option::take)
-                    else {
+                    let Some(spec) = actor_state.with(Option::take) else {
                         return Exit::Fail(MandrillStatus::Closed);
                     };
-                    let root = match kernel.session().await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = env_tx.complete_deferred_now(
-                                &ready_for_actor,
-                                Exit::Fail(map_sql_error(&e)),
-                            );
-                            drop(ready_for_actor);
-                            let _ = state_clean.txs.remove(&tx_id);
-                            cmd_rx.close();
-                            return Exit::Success(());
-                        }
+                    let TxActorSpec {
+                        pool_id,
+                        kernel,
+                        mode,
+                        max_rows_limit,
+                        tx_id,
+                        cmd_rx,
+                        ready_for_actor,
+                    } = spec;
+                    let Ok(root) = kernel.session().await.map_err(|e| {
+                        let _ = env_tx.complete_deferred_now(&ready_for_actor, Exit::Fail(map_sql_error(&e)));
+                    }) else {
+                        drop(ready_for_actor);
+                        let _ = state_clean.txs.remove(&tx_id);
+                        cmd_rx.close();
+                        return Exit::Success(());
                     };
+                    let tx_started = Instant::now();
                     let (settle_reply, settle_res) = {
                         let tx = match root.begin_with_mode(mode).await {
                             Ok(t) => t,
                             Err(e) => {
                                 let _ = root.close().await;
                                 drop(root);
-                                let _ = env_tx.complete_deferred_now(
-                                    &ready_for_actor,
-                                    Exit::Fail(map_sql_error(&e)),
-                                );
+                                let _ = env_tx.complete_deferred_now(&ready_for_actor, Exit::Fail(map_sql_error(&e)));
                                 drop(ready_for_actor);
                                 let _ = state_clean.txs.remove(&tx_id);
                                 cmd_rx.close();
                                 return Exit::Success(());
                             }
                         };
+                        log_tx_begin(&env_tx, pool_id, tx_id, mode);
                         let _ = env_tx.complete_deferred_now(&ready_for_actor, Exit::Success(()));
                         drop(ready_for_actor);
+                        let tx_meta = TxSessionMeta {
+                            pool_id,
+                            tx_id,
+                            tx_started,
+                            max_rows_limit,
+                        };
                         match cmd_rx.queue.try_clone() {
                             Ok(rx_q) => {
                                 let drive_exit = effect! {
                                     run_in_context;
                                     context: ctx,
-                                    program: drive_tx_session_effect(tx, max_rows_limit, rx_q),
+                                    program: drive_tx_session_effect(tx, tx_meta, rx_q),
                                     environment: Arc::clone(&env_tx),
                                 }
                                 .await;
-                                match drive_exit {
-                                    Exit::Success(pair) => pair,
-                                    Exit::Fail(st) => (None, Err(st)),
-                                    Exit::Interrupted => (None, Err(MandrillStatus::Cancelled)),
-                                    Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                                        (None, Err(MandrillStatus::InternalDefect))
-                                    }
-                                }
+                                exit_to_result(drive_exit).unwrap_or_else(|st| (None, Err(st)))
                             }
                             Err(e) => {
                                 let _ = tx.rollback().await;
@@ -1251,8 +1373,13 @@ impl SqlState {
         let inner = effect_try_future! {
             once;
             body: move |cancel| async move {
-                let (tx_id, ready, cmd_queue) =
-                    state.launch_tx_actor(kernel, mode, max_rows, actor_frames)?;
+                let (tx_id, ready, cmd_queue) = state.launch_tx_actor(
+                    pool_id,
+                    kernel,
+                    mode,
+                    max_rows,
+                    actor_frames,
+                )?;
                 let cmd_q = {
                     let queue_guard = effect::effect_drop_guard! {
                         value: cmd_queue,
@@ -1275,11 +1402,6 @@ impl SqlState {
                     rejected.queue.close();
                     return Err(st);
                 }
-                state.env.emit_subsystem_log(
-                    effect_otel::Level::DEBUG,
-                    "effect_sql::kernel",
-                    "sql transaction begun",
-                );
                 Ok(tx_id)
             },
             on_error: core::convert::identity,
@@ -1289,6 +1411,7 @@ impl SqlState {
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Transaction,
+                SqlOpTelemetryMeta::minimal(pool_id, 0, "tx.begin"),
                 inner,
                 |_| None,
             ),
@@ -1298,6 +1421,7 @@ impl SqlState {
 
     fn launch_tx_actor(
         self: &Arc<Self>,
+        pool_id: u64,
         kernel: SqlKernel,
         mode: SqlTransactionMode,
         max_rows: usize,
@@ -1317,23 +1441,24 @@ impl SqlState {
         let ready = Deferred::<(), MandrillStatus>::new();
         let tx_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let env = Arc::clone(&self.env);
-        let actor = self.build_tx_actor_effect(
+        let actor = self.build_tx_actor_effect(TxActorSpec {
+            pool_id,
             kernel,
             mode,
-            max_rows,
+            max_rows_limit: max_rows,
             tx_id,
-            match cmd_queue.try_clone() {
+            cmd_rx: match cmd_queue.try_clone() {
                 Ok(q) => q,
                 Err(st) => {
                     cmd_queue.close();
                     return Err(st);
                 }
             },
-            ready.clone(),
-        );
+            ready_for_actor: ready.clone(),
+        });
         let ready_on_exit = ready.clone();
         let env_on_exit = Arc::clone(&env);
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         if let Err((st, _)) = self.env.spawn_tracked_async_op_with_trace(
             crate::event_ring::InFlightMeta {
                 op_id: crate::event_ring::SQL_TX_OP_BASE | tx_id,
@@ -1382,7 +1507,12 @@ impl SqlState {
             })
             .ok_or((MandrillStatus::NotFound, "SQL transaction not found"))??;
         let (obs, frames) = self.pool_obs_parts(pool_id)?;
-        Ok(TxPoolObs { queue, obs, frames })
+        Ok(TxPoolObs {
+            pool_id,
+            queue,
+            obs,
+            frames,
+        })
     }
 
     pub fn make_tx_exec_effect(
@@ -1391,7 +1521,20 @@ impl SqlState {
         sql_text: String,
         params: Vec<OwnedSqlParam>,
     ) -> BridgeResult<ObservedSqlEffect<SqlExecSummary>> {
-        let TxPoolObs { queue, obs, frames } = self.tx_pool_obs(tx_id)?;
+        let TxPoolObs {
+            pool_id,
+            queue,
+            obs,
+            frames,
+        } = self.tx_pool_obs(tx_id)?;
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id,
+            name: "tx.exec",
+            stmt_sql: Some(sql_text.clone()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         let reply = Deferred::<SqlExecSummary, MandrillStatus>::new();
         let inner = request_actor_effect(
             Arc::clone(&self.env),
@@ -1409,6 +1552,7 @@ impl SqlState {
                 obs.as_ref(),
                 &self.observer,
                 SqlOperation::Execute,
+                meta,
                 inner,
                 |s| Some(s.rows_affected),
             ),
@@ -1423,7 +1567,20 @@ impl SqlState {
         params: Vec<OwnedSqlParam>,
     ) -> BridgeResult<ObservedSqlEffect<u64>> {
         let _ = self.require_alloc()?;
-        let TxPoolObs { queue, obs, frames } = self.tx_pool_obs(tx_id)?;
+        let TxPoolObs {
+            pool_id,
+            queue,
+            obs,
+            frames,
+        } = self.tx_pool_obs(tx_id)?;
+        let meta = SqlOpTelemetryMeta {
+            pool_id,
+            tx_id,
+            name: "tx.query",
+            stmt_sql: Some(sql_text.clone()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         let state = Arc::clone(self);
         let reply = Deferred::<SqlRowset, MandrillStatus>::new();
         let req = request_actor_effect(
@@ -1455,6 +1612,7 @@ impl SqlState {
                 obs.as_ref(),
                 &self.observer,
                 SqlOperation::Query,
+                meta,
                 inner,
                 move |rs_id| {
                     state_cnt
@@ -1476,7 +1634,12 @@ impl SqlState {
         let validated = Identifier::new(name)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid SQL savepoint identifier"))?;
         let quoted = validated.quoted().to_owned();
-        let TxPoolObs { queue, obs, frames } = self.tx_pool_obs(tx_id)?;
+        let TxPoolObs {
+            pool_id,
+            queue,
+            obs,
+            frames,
+        } = self.tx_pool_obs(tx_id)?;
         let reply = Deferred::<(), MandrillStatus>::new();
         let inner = request_actor_effect(
             Arc::clone(&self.env),
@@ -1489,11 +1652,17 @@ impl SqlState {
             reply,
         )
         .map_err(|st| (st, "SQL tx queue clone refused"))?;
+        let op_name = match op {
+            SavepointOp::Create => "tx.savepoint.create",
+            SavepointOp::Release => "tx.savepoint.release",
+            SavepointOp::RollbackTo => "tx.savepoint.rollback_to",
+        };
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 obs.as_ref(),
                 &self.observer,
                 SqlOperation::Savepoint,
+                SqlOpTelemetryMeta::minimal(pool_id, tx_id, op_name),
                 inner,
                 |()| None,
             ),
@@ -1517,7 +1686,6 @@ impl SqlState {
             .remove(&tx_id)
             .ok_or((MandrillStatus::NotFound, "SQL transaction not found"))?;
         let (obs, frames) = self.pool_obs_parts(pool_id)?;
-        let env = Arc::clone(&self.env);
         let req = {
             let reply = Deferred::<(), MandrillStatus>::new();
             let cmd = if commit {
@@ -1532,25 +1700,13 @@ impl SqlState {
             request_actor_effect(Arc::clone(&self.env), queue, cmd, reply)
                 .map_err(|st| (st, "SQL tx queue clone refused"))?
         };
-        let inner = effect_map! {
-            program: req,
-            map: move |()| {
-                env.emit_subsystem_log(
-                    effect_otel::Level::DEBUG,
-                    "effect_sql::kernel",
-                    if commit {
-                        "sql transaction committed"
-                    } else {
-                        "sql transaction rolled back"
-                    },
-                );
-            },
-        };
+        let op_name = if commit { "tx.commit" } else { "tx.rollback" };
         let program = wrap_observed(
             obs.as_ref(),
             &self.observer,
             SqlOperation::Transaction,
-            inner,
+            SqlOpTelemetryMeta::minimal(pool_id, tx_id, op_name),
+            req,
             |()| None,
         );
         drop(obs);
@@ -1675,11 +1831,20 @@ impl SqlState {
                 )
             },
         };
+        let meta = SqlOpTelemetryMeta {
+            pool_id: effective_pool_id,
+            tx_id,
+            name: "cursor.open",
+            stmt_sql: Some(sql_text.to_owned()),
+            param_count: params.len(),
+            suppress_failure_log: false,
+        };
         Ok(ObservedSqlEffect {
             program: wrap_observed(
                 ctx.obs_storage.as_ref(),
                 &self.observer,
                 SqlOperation::Fold,
+                meta,
                 inner,
                 |_| None,
             ),
@@ -1723,6 +1888,10 @@ impl SqlState {
                         cmd_rx.close();
                         return Exit::Success(());
                     };
+                    let cursor_otel = Some(SqlCursorOtel {
+                        env: Arc::clone(&env_cur),
+                        cursor_id,
+                    });
                     match session.incremental_cursor(stmt).await {
                         Ok(cursor) => {
                             let _ = env_cur.complete_deferred_now(&ready_actor, Exit::Success(()));
@@ -1735,6 +1904,7 @@ impl SqlState {
                                     owns_session.then_some(session),
                                     max_rows,
                                     rx_q,
+                                    cursor_otel,
                                 ),
                                 environment: Arc::clone(&env_cur),
                             }
@@ -1788,7 +1958,7 @@ impl SqlState {
         let env = Arc::clone(&self.env);
         let actor =
             self.build_cursor_actor_effect(cursor_id, spec, actor_queue, ready.clone());
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         if let Err((st, _)) = self.env.spawn_tracked_async_op_with_trace(
             crate::event_ring::InFlightMeta {
                 op_id: SQL_CURSOR_OP_BASE | cursor_id,
@@ -1912,6 +2082,7 @@ impl SqlState {
                 obs.as_ref(),
                 &self.observer,
                 SqlOperation::Fold,
+                SqlOpTelemetryMeta::minimal(pool_id, 0, "cursor.next"),
                 inner,
                 |opt| Some(u64::from(opt.is_some())),
             ),
@@ -1981,7 +2152,7 @@ impl SqlState {
         let ObservedSqlEffect { program, frames } = observed;
         let env = Arc::clone(&self.env);
         let state = Arc::clone(self);
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let label = match event_flags {
             MANDRILL_EVENT_FLAG_SQL_ROWSET => "query",
             MANDRILL_EVENT_FLAG_SQL_TX => "tx_begin",
@@ -2033,7 +2204,7 @@ impl SqlState {
                 };
                 let _ = env
                     .event_ring
-                    .push_async(MandrillEvent {
+                    .push_async(&env, MandrillEvent {
                         kind: MandrillEventKind::SqlOpComplete as u32,
                         status: status.as_i32(),
                         op_id,
@@ -2323,9 +2494,10 @@ fn tx_query_active_effect(
     sql_text: String,
     params: Vec<OwnedSqlParam>,
     max_rows_limit: usize,
+    cursor_otel: Option<SqlCursorOtel>,
 ) -> Effect<SqlRowset, MandrillStatus, MandrillRuntimeEnv> {
     match clone_active_tx_session(savepoints, tx) {
-        Ok(sess) => query_on_session_effect(sess, sql_text, params, max_rows_limit),
+        Ok(sess) => query_on_session_effect(sess, sql_text, params, max_rows_limit, cursor_otel),
         Err(st) => effect_try_sync! {
             once;
             body: move || Err::<SqlRowset, MandrillStatus>(st),
@@ -2352,29 +2524,222 @@ fn tx_take_next_command_effect(
 
 type TxSessionOutcome = (Option<Deferred<(), MandrillStatus>>, Result<(), MandrillStatus>);
 
+fn log_batch_failed(
+    env: &MandrillRuntimeEnv,
+    pool_id: u64,
+    batch_len: usize,
+    failed_index: usize,
+    st: MandrillStatus,
+) {
+    let code = mandrill_status_code_str(st);
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_sql::prepared_batch",
+        "sql.batch.failed",
+        &[
+            (
+                "pool",
+                SinkFieldValue::I64(i64::try_from(pool_id).unwrap_or(i64::MAX)),
+            ),
+            (
+                "batch_len",
+                SinkFieldValue::I64(i64::try_from(batch_len).unwrap_or(i64::MAX)),
+            ),
+            (
+                "failed_index",
+                SinkFieldValue::I64(i64::try_from(failed_index).unwrap_or(i64::MAX)),
+            ),
+            ("code", SinkFieldValue::Str(code)),
+            ("err", SinkFieldValue::Str(code)),
+        ],
+    );
+}
+
+async fn exec_atomic_batch_on_session(
+    session: &NativeSession,
+    pool_id: u64,
+    materialized: Vec<SqlStatement>,
+    env_log: &MandrillRuntimeEnv,
+) -> Result<SqlExecSummary, MandrillStatus> {
+    let batch_len = materialized.len();
+    let mut rows_affected: u64 = 0;
+    let mut last_insert_rowid: i64 = 0;
+    let tx = match session.begin_with_mode(SqlTransactionMode::Concurrent).await {
+        Ok(t) => t,
+        Err(e) => {
+            let st = map_sql_error(&e);
+            log_batch_failed(env_log, pool_id, batch_len, 0, st);
+            return Err(st);
+        }
+    };
+    for (idx, stmt) in materialized.into_iter().enumerate() {
+        match tx.execute(stmt).await {
+            Ok(res) => {
+                rows_affected = rows_affected.saturating_add(res.rows_affected());
+                last_insert_rowid = res.last_insert_rowid();
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                let st = map_sql_error(&e);
+                log_batch_failed(env_log, pool_id, batch_len, idx, st);
+                return Err(st);
+            }
+        }
+    }
+    if let Err(e) = tx.commit().await {
+        let st = map_sql_error(&e);
+        log_batch_failed(env_log, pool_id, batch_len, batch_len, st);
+        return Err(st);
+    }
+    drop(tx);
+    Ok(SqlExecSummary {
+        rows_affected,
+        last_insert_rowid,
+    })
+}
+
+async fn run_migrate_down_async(
+    migrator: effect_sql::SqlMigrator,
+    catalog: effect_sql::MigrationCatalog,
+    entries: &[MigrationLogEntry],
+    target_version: Option<i64>,
+    step_count: Option<usize>,
+    env_log: &MandrillRuntimeEnv,
+) -> Result<usize, MandrillStatus> {
+    let started = Instant::now();
+    let count = if let Some(n) = step_count {
+        n
+    } else {
+        let target = target_version.unwrap_or(0);
+        let pending = match migrator.plan_up().await {
+            Ok(p) => p,
+            Err(e) => {
+                let st = map_sql_error(&e);
+                log_migration_failed(
+                    env_log,
+                    "down",
+                    entries.first(),
+                    st,
+                    started.elapsed().as_secs_f64() * 1_000.0,
+                );
+                return Err(st);
+            }
+        };
+        let applied = catalog.steps().len().saturating_sub(pending.len());
+        catalog
+            .steps()
+            .iter()
+            .take(applied)
+            .filter(|s| s.up.version > target)
+            .count()
+    };
+    if count == 0 {
+        return Ok(0);
+    }
+    let plan = match migrator.plan_down(count).await {
+        Ok(p) => p,
+        Err(e) => {
+            let st = map_sql_error(&e);
+            log_migration_failed(
+                env_log,
+                "down",
+                entries.first(),
+                st,
+                started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            return Err(st);
+        }
+    };
+    let versions: Vec<i64> = plan.versions().collect();
+    match migrator.down(plan).await {
+        Ok(reverted) => {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            for ver in versions.into_iter().take(reverted) {
+                if let Some(entry) = entries.iter().find(|e| e.version == ver) {
+                    log_migration_applied(env_log, "down", entry, dur_ms);
+                }
+            }
+            Ok(reverted)
+        }
+        Err(e) => {
+            let st = map_sql_error(&e);
+            let first_entry = versions
+                .first()
+                .and_then(|ver| entries.iter().find(|entry| entry.version == *ver))
+                .or_else(|| entries.first());
+            log_migration_failed(
+                env_log,
+                "down",
+                first_entry,
+                st,
+                started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            Err(st)
+        }
+    }
+}
+
+fn log_tx_begin(env: &MandrillRuntimeEnv, pool_id: u64, tx_id: u64, mode: SqlTransactionMode) {
+    env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_sql::kernel",
+        "sql.tx.begin",
+        &[
+            (
+                "pool",
+                SinkFieldValue::I64(i64::try_from(pool_id).unwrap_or(i64::MAX)),
+            ),
+            (
+                "tx",
+                SinkFieldValue::I64(i64::try_from(tx_id).unwrap_or(i64::MAX)),
+            ),
+            ("mode", SinkFieldValue::Str(tx_mode_label(mode))),
+        ],
+    );
+}
+
+fn log_tx_settled(env: &MandrillRuntimeEnv, meta: &TxSessionMeta, event_name: &'static str) {
+    let dur_ms = meta.tx_started.elapsed().as_secs_f64() * 1_000.0;
+    env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_sql::kernel",
+        event_name,
+        &[
+            (
+                "pool",
+                SinkFieldValue::I64(i64::try_from(meta.pool_id).unwrap_or(i64::MAX)),
+            ),
+            (
+                "tx",
+                SinkFieldValue::I64(i64::try_from(meta.tx_id).unwrap_or(i64::MAX)),
+            ),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+}
+
 fn drive_tx_session_effect(
     tx: NativeSession,
-    max_rows_limit: usize,
+    meta: TxSessionMeta,
     cmd_rx: PreparedQueue<TxCommand>,
 ) -> Effect<TxSessionOutcome, MandrillStatus, MandrillRuntimeEnv> {
-    let state = Arc::new(MetadataLock::new(Some((tx, cmd_rx))));
+    let state = Arc::new(MetadataLock::new(Some((tx, meta, cmd_rx))));
     effect_future! {
         exit_with_context;
         body: move |env: Arc<MandrillRuntimeEnv>, ctx| {
             let state = Arc::clone(&state);
             async move {
-                let Some((tx, cmd_rx)) = state.with(Option::take) else {
+                let Some((tx, meta, cmd_rx)) = state.with(Option::take) else {
                     return Exit::Fail(MandrillStatus::Closed);
                 };
                 let mut savepoints: Vec<(String, NativeSession)> = Vec::new();
                 loop {
-                    let cmd_exit = effect! {
-                        run_in_context; context: ctx, program: tx_take_next_command_effect(&cmd_rx), environment: Arc::clone(&env),
-                    }.await;
+                    let cmd_exit = effect! { run_in_context; context: ctx, program: tx_take_next_command_effect(&cmd_rx), environment: Arc::clone(&env) }.await;
                     let cmd = match exit_to_result(cmd_exit) {
                         Ok(c) => c,
                         Err(st) => {
                             let _ = effect! { run_in_context; context: ctx, program: rollback_all_frames_effect(savepoints, tx), environment: Arc::clone(&env) }.await;
+                            log_tx_settled(&env, &meta, "sql.tx.rollback");
                             return Exit::Success((None, Err(st)));
                         }
                     };
@@ -2385,7 +2750,11 @@ fn drive_tx_session_effect(
                             finish_tx_reply(&env, &reply, exit_to_result(exit));
                         }
                         TxCommand::Query { sql, params, reply } => {
-                            let prog = tx_query_active_effect(&savepoints, &tx, sql, params, max_rows_limit);
+                            let cursor_otel = Some(SqlCursorOtel {
+                                env: Arc::clone(&env),
+                                cursor_id: 0,
+                            });
+                            let prog = tx_query_active_effect(&savepoints, &tx, sql, params, meta.max_rows_limit, cursor_otel);
                             let exit = effect! { run_in_context; context: ctx, program: prog, environment: Arc::clone(&env) }.await;
                             finish_tx_reply(&env, &reply, exit_to_result(exit));
                         }
@@ -2399,23 +2768,23 @@ fn drive_tx_session_effect(
                             };
                             let sp_exit = effect! { run_in_context; context: ctx, program: handle_savepoint_op_effect(tx_ref, savepoints, name, op), environment: Arc::clone(&env) }.await;
                             match exit_to_result(sp_exit) {
-                                Ok((next_sp, res)) => {
-                                    savepoints = next_sp;
-                                    finish_tx_reply(&env, &reply, res);
-                                }
+                                Ok((next_sp, res)) => { savepoints = next_sp; finish_tx_reply(&env, &reply, res); }
                                 Err(st) => {
                                     finish_tx_reply(&env, &reply, Err(st));
                                     let _ = tx.rollback().await;
+                                    log_tx_settled(&env, &meta, "sql.tx.rollback");
                                     return Exit::Success((None, Err(st)));
                                 }
                             }
                         }
                         TxCommand::Commit { reply } => {
                             let res = exit_to_result(effect! { run_in_context; context: ctx, program: commit_all_frames_effect(savepoints, tx), environment: Arc::clone(&env) }.await);
+                            if res.is_ok() { log_tx_settled(&env, &meta, "sql.tx.committed"); }
                             return Exit::Success((Some(reply), res));
                         }
                         TxCommand::Rollback { reply } => {
                             let _ = effect! { run_in_context; context: ctx, program: rollback_all_frames_effect(savepoints, tx), environment: Arc::clone(&env) }.await;
+                            log_tx_settled(&env, &meta, "sql.tx.rollback");
                             return Exit::Success((Some(reply), Ok(())));
                         }
                     }
@@ -2572,6 +2941,7 @@ fn query_on_session_effect(
     sql_text: String,
     params: Vec<OwnedSqlParam>,
     max_rows_limit: usize,
+    cursor_otel: Option<SqlCursorOtel>,
 ) -> Effect<SqlRowset, MandrillStatus, MandrillRuntimeEnv> {
     let open_cursor: Effect<effect_sql::NativeCursor, MandrillStatus, MandrillRuntimeEnv> =
         effect_try_future! {
@@ -2588,7 +2958,22 @@ fn query_on_session_effect(
     effect! {
         bind;
         program: open_cursor,
-        body: move |cursor| collect_cursor_rowset_effect(cursor, max_rows_limit),
+        body: move |cursor| {
+            collect_cursor_rowset_effect(
+                cursor,
+                max_rows_limit,
+                cursor_otel.as_ref().map(SqlCursorOtel::clone_shared),
+            )
+        },
+    }
+}
+
+const fn tx_mode_label(mode: SqlTransactionMode) -> &'static str {
+    match mode {
+        SqlTransactionMode::Concurrent => "concurrent",
+        SqlTransactionMode::Deferred => "deferred",
+        SqlTransactionMode::Immediate => "immediate",
+        SqlTransactionMode::Exclusive => "exclusive",
     }
 }
 

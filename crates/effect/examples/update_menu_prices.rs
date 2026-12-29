@@ -24,6 +24,7 @@ use effect::{
     SharedValue, dependency_cache, effect, effect_scope, memory, service, weak_cache,
 };
 use menu::{Drink, MenuBoard, MenuProblem};
+use std::io::Write;
 use std::sync::{
     Arc,
     atomic::{AtomicI64, Ordering},
@@ -44,12 +45,12 @@ fn update_prices(
     dependencies: Arc<PreparedDependencyPool<Dependency>>,
     price_refusals: PriceRefusals,
     quote_refusals: PriceRefusals,
-    control: Arc<
+    control: &Arc<
         program_memory::ScopedExecution<CoffeeShop, SharedValue<DependencyCacheError<MenuProblem>>>,
     >,
 ) -> Effect<(), SharedValue<DependencyCacheError<MenuProblem>>, CoffeeShop> {
     let storage = effect_sync! { once; body: move || (prices, quotes), };
-    let body_control = Arc::clone(&control);
+    let body_control = Arc::clone(control);
     effect_scope! {
         storage: &control.storage, execution: &control.execution,
         body: move |scope: Scope<SharedValue<DependencyCacheError<MenuProblem>>>| {
@@ -58,22 +59,35 @@ fn update_prices(
             let price_refusals = price_refusals.clone();
             let quote_refusals = quote_refusals.clone();
             let body_control = Arc::clone(&body_control);
+            let shared_scope = Arc::new(scope);
             effect! {
                 storage: &body_control.storage;
                 scopes: &body_control.scopes;
-                let scope = scope.clone();
+                let shared_scope = Arc::clone(&shared_scope);
                 let storage = storage.clone();
                 let dependencies = dependencies.clone();
                 let price_refusals = price_refusals.clone();
                 let quote_refusals = quote_refusals.clone();
+                let public_scope = effect::effect_from_result! {
+                    once;
+                    result: shared_scope.try_clone().map_err(|error| {
+                        SharedValue::new(DependencyCacheError::Memory(error))
+                    }),
+                }?;
+                let weak_scope = effect::effect_from_result! {
+                    once;
+                    result: shared_scope.try_clone().map_err(|error| {
+                        SharedValue::new(DependencyCacheError::Memory(error))
+                    }),
+                }?;
                 let (prices, quotes) = storage?;
                 let public = dependency_cache! {
-                    scope: scope.clone(), policy: retention(),
+                    scope: public_scope, policy: retention(),
                     memory: prices, dependency_pool: dependencies, refusals: price_refusals,
-                    load: price_with_board,
+                    load: |drink, writer| price_with_board(&drink, writer),
                 }?;
                 let quotes = weak_cache! {
-                    scope: scope, memory: quotes, refusals: quote_refusals,
+                    scope: weak_scope, memory: quotes, refusals: quote_refusals,
                 }?;
                 let visit = Arc::new("Maya's visit".to_owned());
                 let agreed = weak_cache! {
@@ -99,7 +113,8 @@ fn update_prices(
                 let retained = match agreed.with(|price| *price) { Ok(value) => value, Err(error) => effect_die! { defect: effect::Defect::new(format!("original retained quote: {error:?}")), }?, };
                 assert_eq!(retained, 475);
                 assert_eq!((accepted, current), (475, 500));
-                { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "New oat-latte price: {current} cents; {} retains its accepted {accepted}-cent quote.", visit); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+                let written = writeln!(std::io::stdout().lock(), "New oat-latte price: {current} cents; {visit} retains its accepted {accepted}-cent quote.");
+                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
             }
         },
     }
@@ -114,10 +129,10 @@ fn menu_price(drink: Drink) -> Effect<i64, MenuProblem, CoffeeShop> {
 }
 /// A public price depends on the board staff can update.
 fn price_with_board(
-    drink: CacheKey<Drink>,
+    drink: &CacheKey<Drink>,
     mut writer: PreparedDependencyWriter<Dependency>,
 ) -> Effect<(i64, PreparedDependencyWriter<Dependency>), MenuProblem, CoffeeShop> {
-    let drink = (*drink).clone();
+    let drink = (**drink).clone();
     // The writer records any overflow and refuses to publish it.
     let _ = writer.push(Dependency::Board);
     let writer = effect_sync! { once; body: move || writer, };
@@ -183,13 +198,20 @@ fn prepare_refusals(
     )?;
     Ok(PreparedCacheRefusals::new(
         move |error| {
-            if error == MemoryError::Busy {
-                busy.clone()
+            let selected = if error == MemoryError::Busy {
+                &busy
             } else {
-                capacity.clone()
-            }
+                &capacity
+            };
+            selected.try_clone().unwrap_or_else(|clone_error| {
+                SharedValue::new(DependencyCacheError::Memory(clone_error))
+            })
         },
-        move || active_error.clone(),
+        move || {
+            active_error.try_clone().unwrap_or_else(|clone_error| {
+                SharedValue::new(DependencyCacheError::Memory(clone_error))
+            })
+        },
     ))
 }
 
@@ -267,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dependencies,
         price_refusals,
         quote_refusals,
-        Arc::clone(&control),
+        &control,
     );
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),

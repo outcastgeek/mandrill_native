@@ -598,7 +598,11 @@
   (%run-domain-24-fiber-span-context-conformance)
   (cl:format cl:t "  [PASS] Group 28: Domain 24 fiber-local active span context stack (parent inheritance, 5-channel Exit restoration, fork isolation, correlated logs, OTel-off best-effort; 0 leaks)~%")
 
-  (cl:format cl:t "[PASS] All 28 ACL2 Formal Conformance Groups PASSED!~%")
+  ;; Group 29 (Domain 25): Addendum 15 Observability Policy, Nested Spans, Redaction, Protected Ring & Task Isolation
+  (%run-domain-25-observability-conformance)
+  (cl:format cl:t "  [PASS] Group 29: Domain 25 observability policy (single-gate non-bypass, span forest acyclicity, redaction non-leakage, protected ERROR/WARN lane, ordered shutdown, task lifecycle & trace isolation; 0 leaks)~%")
+
+  (cl:format cl:t "[PASS] All 29 ACL2 Formal Conformance Groups PASSED!~%")
   cl:t)
 
 ;;; Domains 7, 8, 9, 11 Live Cross-FFI Conformance Drivers --------------------
@@ -5400,20 +5404,24 @@
                     (match outer-res
                       ((Err msg) (Err msg))
                       ((Ok outer-tid-hex)
-                       (let ((outer-log-needle
-                               (lisp (-> String) (outer-tid-hex)
-                                 (cl:format cl:nil "~A~Couter-correlated-log" outer-tid-hex #\Tab)))
-                             (inner-log-needle
-                               (lisp (-> String) (outer-tid-hex)
-                                 (cl:format cl:nil "~A~Cinner-correlated-log" outer-tid-hex #\Tab))))
+                       (let ((has-correlated-line?
+                               (fn (msg)
+                                 (lisp (-> Boolean) (recent-logs outer-tid-hex msg)
+                                   (cl:not
+                                    (cl:null
+                                     (cl:some
+                                      (cl:lambda (line)
+                                        (cl:and (cl:search outer-tid-hex line)
+                                                (cl:search msg line)))
+                                      (uiop:split-string recent-logs :separator '(#\Newline)))))))))
                          (cond
                            ((match after-outer-opt ((None) False) ((Some _) True))
                             (Err "Domain 24: current-span was not cleared after outer with-span exited"))
                            ((== outer-tid-hex "00000000000000000000000000000000")
                             (Err "Domain 24: outer trace ID hex was all zeros"))
-                           ((not (eff:str-contains? recent-logs outer-log-needle))
+                           ((not (has-correlated-line? "outer-correlated-log"))
                             (Err "Domain 24: recent logs missing outer-correlated-log with outer trace ID"))
-                           ((not (eff:str-contains? recent-logs inner-log-needle))
+                           ((not (has-correlated-line? "inner-correlated-log"))
                             (Err "Domain 24: recent logs missing inner-correlated-log with outer trace ID"))
                            (True (Ok Unit)))))))))))
       (match (eff:run-budget
@@ -5525,6 +5533,201 @@
                       "Domain 24 live fiber-span conformance (OTel enabled)")
   (%assert-coalton-ok (coalton:coalton (%run-domain-24-live-disabled))
                       "Domain 24 live fiber-span conformance (OTel disabled)"))
+
+;;; Domain 25 (Addendum 15): Observability Policy, Span Forest Acyclicity,
+;;; Redaction Non-Leakage, Protected ERROR/WARN Ring Lane, Ordered Shutdown,
+;;; & InFlightOp/TrackedTask State-Machine Conservation
+
+(cl:defun %d25-assert-pure-kernel ()
+  ;; 1. Single-gate non-bypass & sidecar absence
+  (cl:assert (cl:equal (fk:obs-single-gate-emit cl:nil :error cl:t) '(0 0)))
+  (cl:assert (cl:equal (fk:obs-single-gate-emit cl:t :info cl:t) '(1 1)))
+  (cl:assert (cl:null (fk:obs-sidecar-hook-allowed-p (cl:concatenate 'cl:string "subsystem" "_log"))))
+  (cl:assert (cl:null (fk:obs-sidecar-hook-allowed-p (cl:concatenate 'cl:string "ring_trace" "_emitter"))))
+  (cl:assert (cl:null (fk:obs-sidecar-hook-allowed-p (cl:concatenate 'cl:string "active" "_trace"))))
+  ;; 2. Parent->child span forest acyclicity & cross-FFI trace conservation
+  (cl:let* ((r-res (fk:obs-open-root-span cl:nil 100 111 222))
+            (f1 (cl:second r-res))
+            (c-res (fk:obs-open-child-span f1 200 100))
+            (f2 (cl:second c-res)))
+    (cl:assert (cl:eq (cl:first r-res) :ok))
+    (cl:assert (cl:eq (cl:first c-res) :ok))
+    (cl:assert (fk:obs-span-forest-acyclic-p f2))
+    (cl:assert (fk:obs-trace-conserved-p f2))
+    (cl:assert (fk:obs-child-trace-pair-valid-p 111 222 100 111 222 200))
+    (cl:assert (cl:not (fk:obs-child-trace-pair-valid-p 111 222 100 111 222 100)))
+    (cl:assert (cl:eq (cl:first (fk:obs-open-child-span f2 200 100)) :err)))
+  ;; 3. Redaction non-leakage, idempotence & 1:1 sensitive/non-sensitive vectors
+  (cl:let* ((sensitive-keys '("csrf" "X-CSRF-Token" "client_secret" "mfa_code" "totp"
+                              "sql_param" "bind_param" "param" "pii" "email" "ssn"
+                              "credit_card" "session_id_raw" "Authorization" "user_password"))
+            (nonsensitive-keys '("params" "pool" "rows" "dur_ms" "http.route"))
+            (raw (cl:append
+                  (cl:mapcar (cl:lambda (k) (cl:cons k (cl:concatenate 'cl:string "val-" k)))
+                             sensitive-keys)
+                  (cl:mapcar (cl:lambda (k) (cl:cons k (cl:concatenate 'cl:string "ok-" k)))
+                             nonsensitive-keys)))
+            (red (fk:obs-redact-fields raw)))
+    (cl:dolist (k sensitive-keys)
+      (cl:assert (fk:obs-sensitive-key-p k))
+      (cl:assert (cl:string= (cl:cdr (cl:assoc k red :test #'cl:string=)) "[REDACTED]")))
+    (cl:dolist (k nonsensitive-keys)
+      (cl:assert (cl:not (fk:obs-sensitive-key-p k)))
+      (cl:assert (cl:string= (cl:cdr (cl:assoc k red :test #'cl:string=))
+                             (cl:concatenate 'cl:string "ok-" k))))
+    (cl:assert (fk:obs-record-safe-p red))
+    (cl:assert (cl:equal (fk:obs-redact-fields red) red)))
+  ;; 4. Severity preservation & protected ERROR/WARN ring lane
+  (cl:let* ((e-err (fk:make-obs-ring-entry 1 :error "disk-full"))
+            (e-dbg (fk:make-obs-ring-entry 2 :debug "noise"))
+            (e-inf (fk:make-obs-ring-entry 3 :info "chatter"))
+            (r1 (fk:obs-ring-push-protected (fk:make-obs-ring 2 1) e-err))
+            (r2 (fk:obs-ring-push-protected r1 e-dbg))
+            (r3 (fk:obs-ring-push-protected r2 e-inf)))
+    (cl:assert (cl:equal (fk:obs-ring-protected-lane r3) (cl:list e-err)))
+    (cl:assert (cl:eq (fk:obs-ring-entry-level (cl:first (fk:obs-ring-protected-lane r3))) :error))
+    (cl:assert (cl:= (cl:length (fk:obs-ring-low-lane r3)) 1)))
+  ;; 5. Ordered OTel shutdown conservation
+  (cl:assert (fk:obs-shutdown-order-valid-p '(:logs :traces :metrics)))
+  (cl:assert (cl:not (fk:obs-shutdown-order-valid-p '(:traces :logs :metrics))))
+  (cl:let ((fin (fk:obs-drain-finalize 10 7)))
+    (cl:assert (cl:eq (cl:first fin) :ok))
+    (cl:assert (fk:obs-drain-conserved-p 10 7 3)))
+  ;; 6. InFlightOp/TrackedTask lifecycle & per-execution trace isolation
+  (cl:assert (cl:eq (cl:first (fk:obs-task-step :pending-worker :complete)) :err))
+  (cl:assert (cl:equal (fk:obs-task-step :pending-worker :worker-start) '(:ok :running)))
+  (cl:assert (cl:equal (fk:obs-task-step :running :await-cl-reverse) '(:ok :awaiting-cl-reverse)))
+  (cl:assert (cl:equal (fk:obs-task-step :awaiting-cl-reverse :cl-reverse-resume) '(:ok :running)))
+  (cl:assert (cl:equal (fk:obs-task-step :running :complete) '(:ok :completed-unclaimed)))
+  (cl:assert (cl:equal (fk:obs-task-step :completed-unclaimed :claim) '(:ok :retired)))
+  (cl:assert (fk:obs-tasks-can-seal-p '(:retired :retired)))
+  (cl:assert (cl:not (fk:obs-tasks-can-seal-p '(:retired :running))))
+  (cl:let ((m0 (fk:obs-exec-set-trace 2 (fk:make-obs-trace-quad 10 20 30 0) cl:nil)))
+    (cl:assert (fk:obs-trace-isolated-p 1 2 (fk:make-obs-trace-quad 99 88 77 0) m0))))
+
+(cl:defun %d25-assert-live-boundary ()
+  (cl:multiple-value-bind (st rt)
+      (effect-internal:ffi-runtime-create *telemetry-conformance-budget*)
+    (cl:assert (cl:= st mandrill-ffi:+mandrill-status-ok+))
+    (cl:unwind-protect
+         (cl:progn
+           (cl:assert (cl:= (mandrill-ffi:otel-configure-tracing
+                             rt "warn,d25_probe=info,effect_otel=info" :trace-event-ring cl:nil)
+                            mandrill-ffi:+mandrill-status-ok+))
+           ;; Quiet default denies effect::fiber DEBUG, allows d25_probe INFO
+           (cl:assert (cl:not (mandrill-ffi:otel-filter-allows
+                               rt "effect::fiber" mandrill-ffi:+mandrill-otel-log-debug+)))
+           (cl:assert (mandrill-ffi:otel-filter-allows
+                       rt "d25_probe" mandrill-ffi:+mandrill-otel-log-info+))
+           ;; Parent -> child span trace conservation & distinct span_id
+           (cl:multiple-value-bind (pst ph phi plo psid)
+               (mandrill-ffi:otel-span-start
+                rt "d25.parent"
+                :traceparent "00-11223344556677889900aabbccddeeff-0011223344556677-01"
+                :span-kind mandrill-ffi:+mandrill-otel-span-server+
+                :log-level mandrill-ffi:+mandrill-otel-log-info+)
+             (cl:assert (cl:= pst mandrill-ffi:+mandrill-status-ok+))
+             (cl:multiple-value-bind (tpst ptp)
+                 (mandrill-ffi:otel-span-traceparent rt ph)
+               (cl:assert (cl:= tpst mandrill-ffi:+mandrill-status-ok+))
+               (cl:multiple-value-bind (ch chi clo csid)
+                   (mandrill-ffi:otel-span-start-child
+                    rt "d25.child"
+                    :traceparent ptp
+                    :parent-span-id psid
+                    :span-kind mandrill-ffi:+mandrill-otel-span-internal+
+                    :log-level mandrill-ffi:+mandrill-otel-log-info+)
+                 (cl:assert (fk:obs-child-trace-pair-valid-p phi plo psid chi clo csid))
+                 ;; Live Rust<->ACL2 1:1 redaction conformance on span attrs & structured logs
+                 (cl:let ((sens-pairs '(("csrf" . "SPAN_SEC_CSRF")
+                                        ("X-CSRF-Token" . "SPAN_SEC_XCSRF")
+                                        ("client_secret" . "SPAN_SEC_CLIENT")
+                                        ("mfa_code" . "SPAN_SEC_MFA")
+                                        ("totp" . "SPAN_SEC_TOTP")
+                                        ("sql_param" . "SPAN_SEC_SQLP")
+                                        ("bind_param" . "SPAN_SEC_BINDP")
+                                        ("param" . "SPAN_SEC_PARAM")
+                                        ("pii" . "SPAN_SEC_PII")
+                                        ("email" . "SPAN_SEC_EMAIL")
+                                        ("ssn" . "SPAN_SEC_SSN")
+                                        ("credit_card" . "SPAN_SEC_CC")
+                                        ("session_id_raw" . "SPAN_SEC_SRAW")
+                                        ("Authorization" . "SPAN_SEC_AUTH")
+                                        ("user_password" . "SPAN_SEC_UPW")))
+                          (keep-pairs '(("params" . "SPAN_KEEP_PARAMS")
+                                        ("pool" . "SPAN_KEEP_POOL")
+                                        ("rows" . "SPAN_KEEP_ROWS")
+                                        ("dur_ms" . "SPAN_KEEP_DUR"))))
+                   (cl:dolist (kv sens-pairs)
+                     (cl:assert (fk:obs-sensitive-key-p (cl:car kv)))
+                     (cl:assert (cl:= (mandrill-ffi:otel-span-set-attr rt ch (cl:car kv) (cl:cdr kv))
+                                      mandrill-ffi:+mandrill-status-ok+)))
+                   (cl:dolist (kv keep-pairs)
+                     (cl:assert (cl:not (fk:obs-sensitive-key-p (cl:car kv))))
+                     (cl:assert (cl:= (mandrill-ffi:otel-span-set-attr rt ch (cl:car kv) (cl:cdr kv))
+                                      mandrill-ffi:+mandrill-status-ok+)))
+                   (cl:dolist (msg '("csrf=LOG_SEC_CSRF X-CSRF-Token=LOG_SEC_XCSRF client_secret=LOG_SEC_CLIENT mfa_code=LOG_SEC_MFA totp=LOG_SEC_TOTP"
+                                     "sql_param=LOG_SEC_SQLP bind_param=LOG_SEC_BINDP param=LOG_SEC_PARAM pii=LOG_SEC_PII email=LOG_SEC_EMAIL"
+                                     "ssn=LOG_SEC_SSN credit_card=LOG_SEC_CC session_id_raw=LOG_SEC_SRAW Authorization=LOG_SEC_AUTH user_password=LOG_SEC_UPW"
+                                     "params=LOG_KEEP_PARAMS pool=LOG_KEEP_POOL rows=LOG_KEEP_ROWS dur_ms=LOG_KEEP_DUR"))
+                     (cl:assert (cl:= (mandrill-ffi:otel-log-structured
+                                       rt mandrill-ffi:+mandrill-otel-log-info+
+                                       "d25_probe" "d25.event" msg
+                                       :trace-id-hi chi :trace-id-lo clo
+                                       :span-id csid :parent-span-id psid)
+                                      mandrill-ffi:+mandrill-status-ok+)))
+                   ;; Submit short timer and verify 14-col InFlightOp TSV
+                   (cl:assert (cl:= (mandrill-ffi:tokio-submit-timer rt 25001 50)
+                                    mandrill-ffi:+mandrill-status-ok+))
+                   (cl:multiple-value-bind (ist tsv)
+                       (mandrill-ffi:runtime-inflight-ops rt)
+                     (cl:assert (cl:= ist mandrill-ffi:+mandrill-status-ok+))
+                     (cl:assert (cl:search "25001" tsv)))
+                   (cl:loop :repeat 40
+                            :with done = cl:nil
+                            :while (cl:not done)
+                            :do (cl:multiple-value-bind (wst evs)
+                                    (mandrill-ffi:runtime-wait-batch rt 8 100)
+                                  (cl:when (cl:= wst mandrill-ffi:+mandrill-status-ok+)
+                                    (cl:loop :for ev :across evs
+                                             :when (cl:= (mandrill-ffi:runtime-event-op-id ev) 25001)
+                                             :do (cl:setf done cl:t))))
+                            :finally (cl:assert done))
+                   (cl:assert (cl:= (mandrill-ffi:otel-span-end rt ch :status-code 0)
+                                    mandrill-ffi:+mandrill-status-ok+))
+                   (cl:assert (cl:= (mandrill-ffi:otel-span-end rt ph :status-code 0)
+                                    mandrill-ffi:+mandrill-status-ok+))
+                   (cl:multiple-value-bind (rst spans)
+                       (mandrill-ffi:otel-read-recent-spans rt)
+                     (cl:assert (cl:= rst mandrill-ffi:+mandrill-status-ok+))
+                     (cl:assert (cl:search "d25.parent" spans))
+                     (cl:assert (cl:search "d25.child" spans))
+                     (cl:dolist (kv sens-pairs)
+                       (cl:assert (cl:not (cl:search (cl:cdr kv) spans))))
+                     (cl:dolist (kv keep-pairs)
+                       (cl:assert (cl:search (cl:cdr kv) spans))))
+                   (cl:multiple-value-bind (lst logs)
+                       (mandrill-ffi:otel-read-recent-logs rt)
+                     (cl:assert (cl:= lst mandrill-ffi:+mandrill-status-ok+))
+                     (cl:assert (cl:search "[REDACTED]" logs))
+                     (cl:dolist (leak '("LOG_SEC_CSRF" "LOG_SEC_XCSRF" "LOG_SEC_CLIENT"
+                                        "LOG_SEC_MFA" "LOG_SEC_TOTP" "LOG_SEC_SQLP"
+                                        "LOG_SEC_BINDP" "LOG_SEC_PARAM" "LOG_SEC_PII"
+                                        "LOG_SEC_EMAIL" "LOG_SEC_SSN" "LOG_SEC_CC"
+                                        "LOG_SEC_SRAW" "LOG_SEC_AUTH" "LOG_SEC_UPW"))
+                       (cl:assert (cl:not (cl:search leak logs))))
+                     (cl:dolist (keep '("params=LOG_KEEP_PARAMS" "pool=LOG_KEEP_POOL"
+                                        "rows=LOG_KEEP_ROWS" "dur_ms=LOG_KEEP_DUR"))
+                       (cl:assert (cl:search keep logs)))))))))
+      (cl:multiple-value-bind (dst rep)
+          (effect-internal:ffi-runtime-destroy rt)
+        (cl:assert (cl:= dst mandrill-ffi:+mandrill-status-ok+))
+        (cl:assert (cl:zerop (cl:getf rep :leaked-bytes)))
+        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles)))))))
+
+(cl:defun %run-domain-25-observability-conformance ()
+  (%d25-assert-pure-kernel)
+  (%d25-assert-live-boundary))
 
 (cl:eval-when (:execute)
   (cl:when (cl:member "--run" sb-ext:*posix-argv* :test #'cl:string=)

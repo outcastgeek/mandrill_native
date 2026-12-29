@@ -94,21 +94,21 @@ fn action(
 }
 /// Polls the contract-check interpreter until its expected terminal step is reached.
 fn drive<A: Send + 'static>(
-    program: Effect<A, Failure, ()>,
+    program: &Effect<A, Failure, ()>,
     frames: &RunFrames,
     environment: &Arc<()>,
-) -> Exit<A, Failure> {
+) -> Result<Exit<A, Failure>, Box<dyn std::error::Error>> {
     let mut future =
-        pin!(program.run_with_frames(Arc::clone(environment), frames.try_clone().unwrap()));
+        pin!(program.run_with_frames(Arc::clone(environment), frames.try_clone()?));
     for _ in 0..4096 {
         if let Poll::Ready(outcome) = future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            return outcome;
+            return Ok(outcome);
         }
     }
-    panic!("scope regression exceeded cooperative poll bound")
+    Err("scope regression exceeded cooperative poll bound".into())
 }
 /// Extracts the canonical cleanup outcome for assertions without changing registration order.
 fn canonical(
@@ -120,7 +120,7 @@ fn canonical(
         let owner=pending.lock().take();
         async move {
             let context=match native.into_admitted(){Ok(context)=>context,Err(error)=>return Exit::Fail(Failure::Memory(error))};
-            let owner=match owner{Some(owner)=>owner,None=>return Exit::Die(LibraryDefect::FutureFactoryConsumed.into())};
+            let Some(owner)=owner else {return Exit::Die(LibraryDefect::FutureFactoryConsumed.into())};
             let prepare=(|| {
                 let pool=context.frames().ok_or(MemoryError::MissingRuntimeStorage)?;
                 let terminal=runtime::PreparedNestedReservation::<(),Failure>::reserve(pool)?;
@@ -133,10 +133,27 @@ fn canonical(
         }
     },}
 }
-#[test]
-/// Verifies prepared retirement preserves checkpoint sequence generation and canonical error.
-fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_error()
--> Result<(), MemoryError> {
+/// Fixture pools retained across prepared scope retirement checks.
+struct PreparedFixture {
+    /// Sealed memory backing kept alive for the test duration.
+    memory: crate::memory::Memory<'static>,
+    /// Frame pool supplying recipe construction storage.
+    recipes: FramePool<'static>,
+    /// Frame pool supplying runtime work frames.
+    work: FramePool<'static>,
+    /// Frame pool supplying finalizer callback frames.
+    callbacks: FramePool<'static>,
+    /// Cleanup configuration shared by scopes in this fixture.
+    cleanup: PreparedCleanupConfig<Failure>,
+    /// Run frames shared across test executions.
+    frames: RunFrames,
+    /// Prepared scope pool with capacity one.
+    pool: crate::PreparedScopePool<Failure>,
+    /// Effect construction handle backed by `recipes`.
+    storage: EffectConstruction<(), Failure>,
+}
+/// Builds a prepared scope fixture for retirement and generation tests.
+fn prepare_fixture() -> Result<PreparedFixture, MemoryError> {
     /// Region identifier used by the fixture's explicitly provisioned memory.
     const REGION: RegionId = RegionId(184);
     let bytes = Bytes::new(16 * 1024 * 1024);
@@ -165,18 +182,169 @@ fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_er
     limits:PreparedScopeLimits{finalizers:4,segments:1},callbacks:callbacks.try_clone()?,cleanup:cleanup.try_clone()?,}?;
     let storage: EffectConstruction<(), Failure> =
         crate::effect! {construction;pool:&recipes,on_capacity:Failure::Memory,}?;
-    let _memory = memory.seal();
+    let memory = memory.seal();
+    Ok(PreparedFixture {
+        memory,
+        recipes,
+        work,
+        callbacks,
+        cleanup,
+        frames,
+        pool,
+        storage,
+    })
+}
+/// Checks that two concurrent closes join one deferred drain without allocating.
+fn check_concurrent_close(
+    fixture: &PreparedFixture,
+    scope: &crate::Scope<Failure>,
+    environment: &Arc<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let first = scope.close::<()>();
+    let second = scope.close::<()>();
+    let (outcomes, allocations) = crate::telemetry::counted_test_allocations(|| {
+        let mut first = pin!(first.run_with_frames(
+            Arc::clone(environment),
+            fixture.frames.try_clone()?,
+        ));
+        let mut second = pin!(second.run_with_frames(
+            Arc::clone(environment),
+            fixture.frames.try_clone()?,
+        ));
+        let mut a = None;
+        let mut b = None;
+        for _ in 0..4096 {
+            if a.is_none()
+                && let Poll::Ready(outcome) =
+                    first.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            {
+                a = Some(outcome);
+            }
+            if b.is_none()
+                && let Poll::Ready(outcome) = second
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                b = Some(outcome);
+            }
+            if a.is_some() && b.is_some() {
+                return Ok::<_, MemoryError>((a, b));
+            }
+        }
+        Err(MemoryError::Busy)
+    });
+    let outcomes = outcomes?;
+    assert_eq!(allocations, 0);
+    assert!(matches!(
+        outcomes,
+        (
+            Some(Exit::Success(ScopeCloseStatus::Failed)),
+            Some(Exit::Success(ScopeCloseStatus::Failed))
+        )
+    ));
+    drop(first);
+    drop(second);
+    Ok(())
+}
+/// Checks that a stale weak retirement cannot remove a reused generation's tag.
+fn check_stale_retirement(
+    fixture: &PreparedFixture,
+    stale: crate::scope::UnitRetirement<Failure>,
+    environment: &Arc<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner = fixture.pool.checkout()?;
+    let prepared = owner.handle()?;
+    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&fixture.storage,}?;
+    scope
+        .try_register(action(&fixture.callbacks, 4, 2)?)
+        .map_err(|_| MemoryError::NoSlot)?;
+    stale.retire();
+    assert_eq!(
+        scope.inner.state.lock().finalizers.len(),
+        1,
+        "stale weak retirement removed the reused generation's tag"
+    );
+    assert!(matches!(
+        drive(&scope.close(), &fixture.frames, environment)?,
+        Exit::Success(ScopeCloseStatus::Clean)
+    ));
+    assert!(matches!(
+        drive(&canonical(owner, &fixture.storage), &fixture.frames, environment)?,
+        Exit::Success(())
+    ));
+    drop(scope);
+    drop(prepared);
+    assert_eq!(fixture.pool.active(), 0);
+    assert_eq!(ORDER.load(Ordering::Relaxed), 324);
+    Ok(())
+}
+/// Checks that a pending native promise reserves sequence headroom as well as a slot.
+fn check_sequence_headroom(
+    fixture: &PreparedFixture,
+    environment: &Arc<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner = fixture.pool.checkout()?;
+    let prepared = owner.handle()?;
+    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&fixture.storage,}?;
+    {
+        let mut scope_state = scope.inner.state.lock();
+        let FinalizerBatch::Prepared(batch) = &mut scope_state.finalizers else {
+            return Err("expected regional batch".into());
+        };
+        batch.next_sequence = usize::MAX - 1;
+        drop(scope_state);
+    }
+    let promise = prepared.reserve_entry_preflight()?;
+    let rejected = scope.try_register(action(&fixture.callbacks, 9, 9)?);
+    assert!(rejected.is_err());
+    drop(rejected);
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&acquired);
+    let attempt = crate::effect_scope_acquire! {future;storage:&fixture.storage,cleanup:&fixture.cleanup,scope:&scope,
+    acquire:crate::effect_sync!{storage:&fixture.storage,body:move||{observed.fetch_add(1,Ordering::Relaxed);},},
+    release:|(),_,_,_|std::future::ready(Exit::Success(())),};
+    assert!(matches!(
+        drive(&attempt, &fixture.frames, environment)?,
+        Exit::Fail(Failure::Memory(MemoryError::NoSlot))
+    ));
+    assert_eq!(acquired.load(Ordering::Relaxed), 0);
+    promise
+        .commit_prepared(action(&fixture.callbacks, 5, 5)?)
+        .map_err(|_| MemoryError::NoSlot)?;
+    assert!(matches!(
+        prepared.reserve_entry_preflight(),
+        Err(MemoryError::NoSlot)
+    ));
+    assert!(matches!(
+        drive(&scope.close(), &fixture.frames, environment)?,
+        Exit::Success(ScopeCloseStatus::Clean)
+    ));
+    assert!(matches!(
+        drive(&canonical(owner, &fixture.storage), &fixture.frames, environment)?,
+        Exit::Success(())
+    ));
+    drop(scope);
+    drop(prepared);
+    Ok(())
+}
+#[test]
+/// Verifies prepared retirement preserves checkpoint sequence generation and canonical error.
+fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_fixture()?;
+    let _ = &fixture.memory;
+    let _ = &fixture.recipes;
     let environment = Arc::new(());
     ORDER.store(0, Ordering::Relaxed);
-    let owner = pool.checkout()?;
+    let owner = fixture.pool.checkout()?;
     let prepared = owner.handle()?;
-    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&storage,}?;
+    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&fixture.storage,}?;
     scope
-        .try_register(action(&callbacks, 1, 1)?)
+        .try_register(action(&fixture.callbacks, 1, 1)?)
         .map_err(|_| MemoryError::NoSlot)?;
     let mut delayed = crate::scope::Registered::from_prepared(
-        callbacks.reserve()?,
-        DeferredAction(FutureReservation::reserve(&work)?),
+        fixture.callbacks.reserve()?,
+        DeferredAction(FutureReservation::reserve(&fixture.work)?),
     );
     delayed.set_retirement_tag(2);
     scope
@@ -186,7 +354,7 @@ fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_er
     let stale = scope.unit_retirement(2)?;
     scope.unit_retirement(1)?.retire();
     scope
-        .try_register(action(&callbacks, 3, 3)?)
+        .try_register(action(&fixture.callbacks, 3, 3)?)
         .map_err(|_| MemoryError::NoSlot)?;
     let mut suffix = checkpoint.take_suffix().map_err(|_| MemoryError::Closed)?;
     assert_eq!(
@@ -194,7 +362,7 @@ fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_er
         1,
         "retiring A shifted the B/C checkpoint boundary"
     );
-    let finish = work.reserve::<FinishAction>()?;
+    let finish = fixture.work.reserve::<FinishAction>()?;
     let step = suffix
         .pop()
         .ok_or(MemoryError::NoSlot)?
@@ -210,125 +378,20 @@ fn prepared_retirement_preserves_checkpoint_sequence_generation_and_canonical_er
     drop(suffix);
     assert_eq!(ORDER.load(Ordering::Relaxed), 3);
     assert_eq!(scope.inner.state.lock().finalizers.len(), 1);
-    // Both observers join one actual deferred drain; neither takes non-Clone E.
-    let first = scope.close::<()>();
-    let second = scope.close::<()>();
-    let (outcomes, allocations) = crate::telemetry::counted_test_allocations(|| {
-        let mut first =
-            pin!(first.run_with_frames(Arc::clone(&environment), frames.try_clone().unwrap()));
-        let mut second =
-            pin!(second.run_with_frames(Arc::clone(&environment), frames.try_clone().unwrap()));
-        let mut a = None;
-        let mut b = None;
-        for _ in 0..4096 {
-            if a.is_none() {
-                if let Poll::Ready(outcome) =
-                    first.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-                {
-                    a = Some(outcome);
-                }
-            }
-            if b.is_none() {
-                if let Poll::Ready(outcome) = second
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                {
-                    b = Some(outcome);
-                }
-            }
-            if a.is_some() && b.is_some() {
-                return (a, b);
-            }
-        }
-        panic!("concurrent scope close exceeded cooperative poll bound")
-    });
-    assert_eq!(allocations, 0);
-    assert!(matches!(
-        outcomes,
-        (
-            Some(Exit::Success(ScopeCloseStatus::Failed)),
-            Some(Exit::Success(ScopeCloseStatus::Failed))
-        )
-    ));
+    check_concurrent_close(&fixture, &scope, &environment)?;
     assert_eq!(ORDER.load(Ordering::Relaxed), 32);
-    drop(first);
-    drop(second);
-    let outcome = drive(canonical(owner, &storage), &frames, &environment);
+    let outcome = drive(&canonical(owner, &fixture.storage), &fixture.frames, &environment)?;
     assert!(
         matches!(outcome,Exit::FinalizationFailed(details) if matches!(&details.first,crate::CleanupFailure::ReleaseFailure(Failure::Release(value)) if value.get()==15)&&details.rest.is_empty())
     );
     drop(scope);
     drop(prepared);
-    assert_eq!(pool.active(), 0);
-    let owner = pool.checkout()?;
-    let prepared = owner.handle()?;
-    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&storage,}?;
-    scope
-        .try_register(action(&callbacks, 4, 2)?)
-        .map_err(|_| MemoryError::NoSlot)?;
-    stale.retire();
-    assert_eq!(
-        scope.inner.state.lock().finalizers.len(),
-        1,
-        "stale weak retirement removed the reused generation's tag"
-    );
-    assert!(matches!(
-        drive(scope.close(), &frames, &environment),
-        Exit::Success(ScopeCloseStatus::Clean)
-    ));
-    assert!(matches!(
-        drive(canonical(owner, &storage), &frames, &environment),
-        Exit::Success(())
-    ));
-    drop(scope);
-    drop(prepared);
-    assert_eq!(pool.active(), 0);
-    assert_eq!(ORDER.load(Ordering::Relaxed), 324);
-    // A pending native promise reserves sequence headroom as well as a slot.
-    let owner = pool.checkout()?;
-    let prepared = owner.handle()?;
-    let scope = crate::effect_scope! {from_prepared;scope:prepared.try_clone()?,storage:&storage,}?;
-    {
-        let mut state = scope.inner.state.lock();
-        let FinalizerBatch::Prepared(batch) = &mut state.finalizers else {
-            panic!("expected regional batch")
-        };
-        batch.next_sequence = usize::MAX - 1;
-    }
-    let promise = prepared.reserve_entry_preflight()?;
-    let rejected = scope.try_register(action(&callbacks, 9, 9)?);
-    assert!(rejected.is_err());
-    drop(rejected);
-    let acquired = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&acquired);
-    let attempt = crate::effect_scope_acquire! {future;storage:&storage,cleanup:&cleanup,scope:&scope,
-    acquire:crate::effect_sync!{storage:&storage,body:move||{observed.fetch_add(1,Ordering::Relaxed);()},},
-    release:|(),_,_,_|std::future::ready(Exit::Success(())),};
-    assert!(matches!(
-        drive(attempt, &frames, &environment),
-        Exit::Fail(Failure::Memory(MemoryError::NoSlot))
-    ));
-    assert_eq!(acquired.load(Ordering::Relaxed), 0);
-    promise
-        .commit_prepared(action(&callbacks, 5, 5)?)
-        .map_err(|_| MemoryError::NoSlot)?;
-    assert!(matches!(
-        prepared.reserve_entry_preflight(),
-        Err(MemoryError::NoSlot)
-    ));
-    assert!(matches!(
-        drive(scope.close(), &frames, &environment),
-        Exit::Success(ScopeCloseStatus::Clean)
-    ));
-    assert!(matches!(
-        drive(canonical(owner, &storage), &frames, &environment),
-        Exit::Success(())
-    ));
-    drop(scope);
-    drop(prepared);
+    assert_eq!(fixture.pool.active(), 0);
+    check_stale_retirement(&fixture, stale, &environment)?;
+    check_sequence_headroom(&fixture, &environment)?;
     assert_eq!(ORDER.load(Ordering::Relaxed), 3245);
-    assert_eq!(pool.active(), 0);
-    assert_eq!(work.active(), 0);
-    assert_eq!(callbacks.active(), 0);
+    assert_eq!(fixture.pool.active(), 0);
+    assert_eq!(fixture.work.active(), 0);
+    assert_eq!(fixture.callbacks.active(), 0);
     Ok(())
 }

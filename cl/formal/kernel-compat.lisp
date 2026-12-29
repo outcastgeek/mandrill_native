@@ -529,7 +529,71 @@
    #:fsc-fork-snapshot
    #:fsc-exit-kind-p
    #:fsc-span-end-status
-   #:fsc-bracket-step))
+   #:fsc-bracket-step
+   ;; Domain 25: Observability Policy, Span Conservation, Redaction, Protected Ring, Shutdown, & Task Isolation kernel
+   #:obs-u64-limit
+   #:obs-level-p
+   #:obs-level-rank
+   #:obs-protected-severity-p
+   #:obs-single-gate-emit
+   #:obs-sidecar-hook-allowed-p
+   #:obs-span-node-p
+   #:make-obs-span-node
+   #:obs-span-id
+   #:obs-span-parent-id
+   #:obs-span-trace-hi
+   #:obs-span-trace-lo
+   #:obs-span-depth
+   #:obs-span-forest-p
+   #:obs-find-span
+   #:obs-span-ids-unique-p
+   #:obs-open-root-span
+   #:obs-open-child-span
+   #:obs-node-acyclic-link-p
+   #:obs-all-nodes-acyclic-p
+   #:obs-span-forest-acyclic-p
+   #:obs-node-trace-conserved-p
+   #:obs-all-nodes-trace-conserved-p
+   #:obs-trace-conserved-p
+   #:obs-child-trace-pair-valid-p
+   #:obs-sensitive-key-stems
+   #:obs-sensitive-key-p
+   #:obs-redacted-placeholder
+   #:obs-kv-p
+   #:obs-kv-list-p
+   #:obs-redact-kv
+   #:obs-redact-fields
+   #:obs-record-safe-p
+   #:obs-ring-entry-p
+   #:make-obs-ring-entry
+   #:obs-ring-entry-seq
+   #:obs-ring-entry-level
+   #:obs-ring-entry-payload
+   #:obs-protected-lane-p
+   #:obs-low-lane-p
+   #:obs-ring-p
+   #:make-obs-ring
+   #:obs-ring-protected-lane
+   #:obs-ring-low-lane
+   #:obs-ring-protected-cap
+   #:obs-ring-low-cap
+   #:obs-ring-push-protected
+   #:obs-shutdown-order-valid-p
+   #:obs-drain-conserved-p
+   #:obs-drain-finalize
+   #:obs-task-state-p
+   #:obs-task-event-p
+   #:obs-task-step
+   #:obs-task-active-p
+   #:obs-task-state-list-p
+   #:obs-task-active-count
+   #:obs-tasks-can-seal-p
+   #:obs-trace-quad-p
+   #:make-obs-trace-quad
+   #:obs-exec-trace-map-p
+   #:obs-exec-get-trace
+   #:obs-exec-set-trace
+   #:obs-trace-isolated-p))
 
 #-acl2
 (cl:in-package #:mandrill-formal-kernels)

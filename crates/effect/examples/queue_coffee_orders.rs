@@ -25,11 +25,11 @@ use effect::{
     workflow_definition,
 };
 use std::num::NonZeroUsize;
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{io::Write, num::NonZeroU32, sync::Arc, time::Duration};
 
 /// The producer admits a ticket; the consumer records pickup before acknowledging it.
 fn serve_queued_ticket(
-    control: Arc<program_memory::ScopedExecution<Cafe, DeliveryError>>,
+    control: &program_memory::ScopedExecution<Cafe, DeliveryError>,
 ) -> Effect<(), DeliveryError, Cafe> {
     effect! {
         storage: &control.storage;
@@ -99,7 +99,6 @@ fn serve_queued_ticket(
             handler: |ticket: Ticket| -> Effect<Pickup, TicketError, Cafe> {
                 let output = effect::effect_sync! {
                     once; body: move || {
-                use std::io::Write;
                 match writeln!(std::io::stdout().lock(), "Issue pickup instructions: {} cup for {}, ticket {}.", ticket.cups, ticket.customer, ticket.number) {
                     Ok(()) => Exit::Success(Pickup { number: ticket.number, customer: ticket.customer, cups: ticket.cups }),
                     Err(error) => Exit::Die(effect::Defect::from_io(error)),
@@ -110,13 +109,15 @@ fn serve_queued_ticket(
         }, map: DeliveryError::Worker, }?;
         match effect_map_error! { program: workflow! { wait_deferred; deferred: pickup, }, map: DeliveryError::Pickup, }? {
             DurableSignalWait::Ready(pickup) => {
-                use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Recorded pickup: {} cup for {}, ticket {}.",
-                pickup.cups, pickup.customer, pickup.number); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } },
+                let written = writeln!(std::io::stdout().lock(), "Recorded pickup: {} cup for {}, ticket {}.", pickup.cups, pickup.customer, pickup.number);
+                match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
+            }
             DurableSignalWait::Waiting => effect_die! { defect: effect::Defect::new("worker returned before recording pickup"), }?,
         }
         let remaining = effect_map_error! { program: durable_queue! { claim; queue: queue, options: claim, }, map: DeliveryError::Queue, }?;
         assert!(remaining.is_empty());
-        { use std::io::Write; let written = writeln!(std::io::stdout().lock(), "Acknowledged; no ticket remains to claim."); match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, } };
+        let written = writeln!(std::io::stdout().lock(), "Acknowledged; no ticket remains to claim.");
+        match written { Ok(()) => (), Err(error) => effect_die! { defect: effect::Defect::from_io(error), }?, }
     }
 }
 /// Each queue phase retains its own failure type.
@@ -171,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "queued-ticket",
         DeliveryError::Memory,
     )?);
-    let program = serve_queued_ticket(control.clone());
+    let program = serve_queued_ticket(&control);
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );

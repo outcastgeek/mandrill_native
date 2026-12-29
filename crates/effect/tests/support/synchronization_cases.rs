@@ -19,7 +19,7 @@ struct Payload(Cell<Marker>); // Neither Clone nor Sync.
 )]
 /// Run shared synchronization scenarios using local fixture backing.
 pub async fn synchronization_cases() -> Result<(), fx::memory::MemoryError> {
-    exercise(ScopeMemory::prepare_parallel(8, 4).unwrap()).await
+    exercise(ScopeMemory::prepare_parallel(8, 4)?).await
 }
 
 #[allow(
@@ -30,7 +30,7 @@ pub async fn synchronization_cases() -> Result<(), fx::memory::MemoryError> {
 pub async fn synchronization_cases_in(
     backing: &'static fx::memory::RegionAllocator<'static>,
 ) -> Result<(), fx::memory::MemoryError> {
-    exercise(ScopeMemory::prepare_in(8, 4, true, backing).unwrap()).await
+    exercise(ScopeMemory::prepare_in(8, 4, true, backing)?).await
 }
 
 async fn exercise(memory: ScopeMemory<Payload>) -> Result<(), fx::memory::MemoryError> {
@@ -79,13 +79,12 @@ async fn exercise(memory: ScopeMemory<Payload>) -> Result<(), fx::memory::Memory
 
     let env = Arc::new(super::tasks::Environment::try_default()?);
     let storage = memory
-        .construction(|_| Payload(Cell::new(Marker::Error)))
-        .unwrap();
+        .construction(|_| Payload(Cell::new(Marker::Error)))?;
     let workflow: Effect<(), Payload, super::tasks::Environment> = effect_scope! {
     storage: &storage, execution: &memory.execution,
     body: |scope| {
             effect! {
-                let scope = scope.try_clone().expect("test clone"); // Per-run ownership handle for the continuation.
+                let scope = fx::effect_from_result! { once; result: scope.try_clone().map_err(|_| Payload(Cell::new(Marker::Error))), }?; // Per-run ownership handle for the continuation.
                 let latch = Latch::make()?;
                 let waiter = scope.fork(latch.await_open())?;
                 let first = latch.open()?;
@@ -99,7 +98,7 @@ async fn exercise(memory: ScopeMemory<Payload>) -> Result<(), fx::memory::Memory
     };
     assert_eq!(
         workflow
-            .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap())
+            .run_with_frames(Arc::clone(&env), memory.frames.try_clone()?)
             .await,
         Exit::Success(()),
     );

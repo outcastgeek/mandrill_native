@@ -1952,6 +1952,10 @@
    #:otel-export-snapshot
    #:otel-shutdown-providers
    #:runtime-inflight-ops
+   #:otel-filter-allows
+   #:otel-read-recent-spans
+   #:otel-log-structured
+   #:otel-span-start-child
 
    ;; Phase R16a/R16b opt-in zero-cost `crates/effect` Group A & B engines (`engines.lisp`)
    #:+mandrill-queue-settle-ack+

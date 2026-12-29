@@ -327,7 +327,7 @@ mod tests {
             assert!(
                 acknowledgement
                     .value()
-                    .poll(&mut Context::from_waker(&waker))
+                    .poll(&Context::from_waker(&waker))
                     .is_pending()
             );
             Ok(ClockTick {
@@ -364,7 +364,11 @@ mod tests {
         .metadata(region)?
         .alignment(64)?
         .prepare()?;
-        let frames = memory.frames(region, 3, Layout::from_size_align(4096, 64).unwrap())?;
+        let frames = memory.frames(
+            region,
+            3,
+            Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?,
+        )?;
         let cancellations = crate::PreparedCancellationPool::prepare(&memory, region, 1, 1)?;
         let _memory = memory.seal();
         let clock = TestClock::default();

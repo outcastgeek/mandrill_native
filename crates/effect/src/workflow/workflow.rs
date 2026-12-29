@@ -904,7 +904,7 @@ mod correction_tests {
         assert_eq!(body, "body");
         assert_eq!(failed_run, run);
         let crate::Exit::Success(Some(snapshot)) =
-            futures_executor::block_on(env.0.inspect(run.clone()).run(Arc::new(())))
+            futures_executor::block_on(env.0.inspect(run).run(Arc::new(())))
         else {
             return Err(String::from("expected the retained run"));
         };

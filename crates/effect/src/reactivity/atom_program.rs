@@ -418,8 +418,17 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    #[test]
-    fn atom_program_recipes_refuse_before_callbacks_and_refund_after_repeated_runs() {
+    struct AtomProgramFixture {
+        _memory: crate::memory::PreparedMemory<'static>,
+        recipes: crate::memory::FramePool<'static>,
+        limited_recipes: crate::memory::FramePool<'static>,
+        frames: RunFrames,
+        cleanup: PreparedCleanupConfig<MemoryError>,
+        scopes: crate::PreparedScopePool<MemoryError>,
+        registry: super::super::AtomRegistry,
+    }
+
+    fn atom_program_fixture() -> Result<AtomProgramFixture, Box<dyn std::error::Error>> {
         let region = RegionId::named("atom-program-recipes");
         let bytes = Bytes::new(4 * 1024 * 1024);
         let memory = MemoryPlan::new(
@@ -428,64 +437,145 @@ mod tests {
                 id: region,
                 capacity: bytes,
             }],
-        )
-        .unwrap()
-        .metadata(region)
-        .unwrap()
-        .alignment(64)
-        .unwrap()
-        .prepare()
-        .unwrap();
-        let layout = Layout::from_size_align(8192, 64).unwrap();
-        let recipes = memory.frames(region, 64, layout).unwrap();
-        let limited_recipes = memory.frames(region, 1, layout).unwrap();
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = Layout::from_size_align(8192, 64)?;
+        let recipes = memory.frames(region, 64, layout)?;
+        let limited_recipes = memory.frames(region, 1, layout)?;
         let frames = RunFrames::new(
-            memory.frames(region, 128, layout).unwrap(),
-            memory.frames(region, 64, layout).unwrap(),
-        )
-        .unwrap()
-        .with_cancellation(&memory, region, 8, 8)
-        .unwrap();
+            memory.frames(region, 128, layout)?,
+            memory.frames(region, 64, layout)?,
+        )?
+        .with_cancellation(&memory, region, 8, 8)?;
         let cleanup = PreparedCleanupConfig::new(
-            PreparedCleanupPool::prepare(&memory, region, 16, 4).unwrap(),
-            memory
-                .frames(
-                    region,
-                    16,
-                    PreparedCleanupPool::<MemoryError>::frame_layout(),
-                )
-                .unwrap(),
+            PreparedCleanupPool::prepare(&memory, region, 16, 4)?,
+            memory.frames(
+                region,
+                16,
+                PreparedCleanupPool::<MemoryError>::frame_layout(),
+            )?,
         );
         let scopes = effect_scope! { prepare_pool;
             memory: &memory, metadata: region, scopes: 1,
             limits: PreparedScopeLimits { finalizers: 1, segments: 0 },
-            callbacks: memory.frames(region, 8, layout).unwrap(), cleanup: cleanup.try_clone().unwrap(),
-        }.unwrap();
-        let storage: EffectConstruction<(), MemoryError> =
-            effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }.unwrap();
-        let limited: EffectConstruction<(), MemoryError> =
-            effect! { construction; pool: &limited_recipes, on_capacity: std::convert::identity, }
-                .unwrap();
+            callbacks: memory.frames(region, 8, layout)?, cleanup: cleanup.try_clone()?,
+        }?;
         let registry = super::super::AtomRegistry::new(PubSubOptions {
             capacity: NonZeroUsize::MIN,
             overflow: PubSubOverflow::DropNewest,
             replay: ReplayPolicy::None,
         })
-        .unwrap();
-        let run = |program: &AtomProgram<usize, MemoryError, ()>| {
-            let tracking = AtomReadContext::new(registry.try_clone().unwrap()).unwrap();
-            futures_executor::block_on(
+        .map_err(|error| format!("atom registry: {error:?}"))?;
+        Ok(AtomProgramFixture {
+            _memory: memory,
+            recipes,
+            limited_recipes,
+            frames,
+            cleanup,
+            scopes,
+            registry,
+        })
+    }
+
+    fn verify_mapped_error_refund(
+        fixture: &AtomProgramFixture,
+        storage: &EffectConstruction<(), MemoryError>,
+        calls: &Arc<AtomicUsize>,
+        run: &impl Fn(&AtomProgram<usize, MemoryError, ()>) -> Result<Exit<usize, MemoryError>, Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let observed = Arc::clone(calls);
+        let (native, allocations) = crate::telemetry::counted_test_allocations(|| {
+            atom! {
+                storage: storage; scopes: &fixture.scopes;
+                let observed = observed.clone();
+                observed.fetch_add(1, Ordering::SeqCst);
+                let failure: Effect<usize, MemoryError> = crate::effect_fail! { error: MemoryError::InvalidLayout, };
+                failure?
+            }
+        });
+        assert_eq!(allocations, 0);
+        let (mapped, allocations) = crate::telemetry::counted_test_allocations(|| {
+            atom! {
+                map_error; storage: storage, cleanup: &fixture.cleanup, program: native,
+                map: |error| match error {
+                    MemoryError::InvalidLayout => MemoryError::OwnerLimit,
+                    other @ (MemoryError::ArithmeticOverflow
+                    | MemoryError::OwnerLimit
+                    | MemoryError::NoSlot
+                    | MemoryError::CollectionReservationFailed
+                    | MemoryError::Busy
+                    | MemoryError::InvalidUtf8Boundary
+                    | MemoryError::InvalidRange
+                    | MemoryError::MissingRuntimeStorage
+                    | MemoryError::UnsupportedRunContract
+                    | MemoryError::ConstructionAlreadyBound
+                    | MemoryError::ConstructionUnbound
+                    | MemoryError::ConstructionDuplicateKey(_)
+                    | MemoryError::ConstructionMissingKey(_)
+                    | MemoryError::ConstructionTypeMismatch(_)
+                    | MemoryError::ConstructionAlreadyClaimed(_)
+                    | MemoryError::ControlPoolAlias
+                    | MemoryError::ValueTooLarge { .. }
+                    | MemoryError::CapacityExceeded { .. }
+                    | MemoryError::DuplicateRegion(_)
+                    | MemoryError::UnknownRegion(_)
+                    | MemoryError::BudgetExceeded { .. }
+                    | MemoryError::BackingAllocationFailed
+                    | MemoryError::BackingExceedsBudget { .. }
+                    | MemoryError::UnsupportedAlignment { .. }
+                    | MemoryError::Sealed
+                    | MemoryError::NotSealed
+                    | MemoryError::PreparedOnly
+                    | MemoryError::Closed
+                    | MemoryError::Exhausted { .. }) => other,
+                },
+            }
+        });
+        assert_eq!(allocations, 0);
+        let held = fixture.scopes.checkout()?;
+        assert_eq!(run(&mapped)?, Exit::Fail(MemoryError::NoSlot));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(held);
+        assert_eq!(run(&mapped)?, Exit::Fail(MemoryError::OwnerLimit));
+        assert_eq!(run(&mapped)?, Exit::Fail(MemoryError::OwnerLimit));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        drop(mapped);
+        assert_eq!(fixture.recipes.active(), 0);
+        assert_eq!(fixture.scopes.active(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn atom_program_recipes_refuse_before_callbacks_and_refund_after_repeated_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = atom_program_fixture()?;
+        let storage: EffectConstruction<(), MemoryError> = effect! {
+            construction;
+            pool: &fixture.recipes,
+            on_capacity: std::convert::identity,
+        }?;
+        let limited: EffectConstruction<(), MemoryError> = effect! {
+            construction;
+            pool: &fixture.limited_recipes,
+            on_capacity: std::convert::identity,
+        }?;
+        let run = |program: &AtomProgram<usize, MemoryError, ()>| -> Result<_, Box<dyn std::error::Error>> {
+            let tracking = AtomReadContext::new(fixture.registry.try_clone()?)
+                .map_err(|error| format!("atom read context: {error:?}"))?;
+            Ok(futures_executor::block_on(
                 program
                     .evaluate(tracking)
-                    .run_with_frames(Arc::new(()), frames.try_clone().unwrap()),
-            )
+                    .run_with_frames(Arc::new(()), fixture.frames.try_clone()?),
+            ))
         };
 
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         let (refused, allocations) = crate::telemetry::counted_test_allocations(|| {
             atom! {
-                storage: &limited; scopes: &scopes;
+                storage: &limited; scopes: &fixture.scopes;
                 let observed = observed.clone();
                 observed.fetch_add(1, Ordering::SeqCst);
                 1usize
@@ -493,11 +583,11 @@ mod tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(
-            limited_recipes.active(),
+            fixture.limited_recipes.active(),
             0,
             "partial body admission retained the captured callback"
         );
-        assert_eq!(run(&refused), Exit::Fail(MemoryError::NoSlot));
+        assert_eq!(run(&refused)?, Exit::Fail(MemoryError::NoSlot));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let observed = Arc::clone(&calls);
@@ -517,7 +607,7 @@ mod tests {
         });
         assert_eq!(allocations, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let retained = storage.try_clone().unwrap();
+        let retained = storage.try_clone()?;
         let (composed, allocations) = crate::telemetry::counted_test_allocations(|| {
             atom! {
                 flat_map; storage: &storage, program: mapped,
@@ -527,40 +617,12 @@ mod tests {
         assert_eq!(allocations, 0);
         let alias = composed.clone();
         drop(composed);
-        assert_eq!(run(&alias), Exit::Success(12));
-        assert_eq!(run(&alias), Exit::Success(12));
+        assert_eq!(run(&alias)?, Exit::Success(12));
+        assert_eq!(run(&alias)?, Exit::Success(12));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(recipes.active() > 0);
+        assert!(fixture.recipes.active() > 0);
         drop(alias);
-        assert_eq!(recipes.active(), 0);
-
-        let observed = Arc::clone(&calls);
-        let (native, allocations) = crate::telemetry::counted_test_allocations(|| {
-            atom! {
-                storage: &storage; scopes: &scopes;
-                let observed = observed.clone();
-                observed.fetch_add(1, Ordering::SeqCst);
-                let failure: Effect<usize, MemoryError> = crate::effect_fail! { error: MemoryError::InvalidLayout, };
-                failure?
-            }
-        });
-        assert_eq!(allocations, 0);
-        let (mapped, allocations) = crate::telemetry::counted_test_allocations(|| {
-            atom! {
-                map_error; storage: &storage, cleanup: &cleanup, program: native,
-                map: |error| match error { MemoryError::InvalidLayout => MemoryError::OwnerLimit, other => other },
-            }
-        });
-        assert_eq!(allocations, 0);
-        let held = scopes.checkout().unwrap();
-        assert_eq!(run(&mapped), Exit::Fail(MemoryError::NoSlot));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        drop(held);
-        assert_eq!(run(&mapped), Exit::Fail(MemoryError::OwnerLimit));
-        assert_eq!(run(&mapped), Exit::Fail(MemoryError::OwnerLimit));
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
-        drop(mapped);
-        assert_eq!(recipes.active(), 0);
-        assert_eq!(scopes.active(), 0);
+        assert_eq!(fixture.recipes.active(), 0);
+        verify_mapped_error_refund(&fixture, &storage, &calls, &run)
     }
 }

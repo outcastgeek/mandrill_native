@@ -303,7 +303,8 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
             .map_err(|_| MemoryError::InvalidLayout)?
             .pad_to_align();
         // O(1) physical frames: 1 Drain + 1 Resume (reused across all sequential LIFO
-        // finalizers) + 1 waiter + 2 waiting (pending/complete) + 1 joined + 1 terminal.
+        // finalizers) + 1 waiter + 2 waiting (pending/complete) + 1 joined + 1 terminal +
+        // 2 CloseFrames continuations (BodyComplete/CloseComplete).
         let frames = layouts.len();
         Ok(PreparedScopeCloseDemand {
             frame_layout,
@@ -447,19 +448,123 @@ impl<E: Send + 'static> super::PreparedScope<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{Bytes, MemoryPlan, Partition, RegionId, RunFrames};
+    use crate::memory::{Bytes, MemoryPlan, Partition, PreparedMemory, RegionId, RunFrames};
     use crate::{
-        Effect, EffectConstruction, PreparedCleanupConfig, PreparedCleanupPool, PreparedScopeLimits,
+        Effect, EffectConstruction, PreparedCleanupConfig, PreparedCleanupPool,
+        PreparedScopeLimits, PreparedScopePool, PreparedScopedExecution,
     };
     use std::sync::{Arc, Mutex};
+
+    /// Pre-admitted regional scope and frame pools for O(1) scope-close verification.
+    struct CloseTestPools {
+        /// Prepared scope pool configured for 16 LIFO finalizers.
+        scopes: PreparedScopePool<MemoryError>,
+        /// Execution and bounded 30-slot cleanup frame pools.
+        frames: RunFrames,
+        /// Cloned callback pool handle retained for failure diagnostics.
+        callbacks_diag: FramePool<'static>,
+    }
+
+    /// Prepares the regional scope pool and bounded 30-slot cleanup `RunFrames`.
+    fn prepare_close_test_pools(
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        layout: Layout,
+    ) -> Result<CloseTestPools, MemoryError> {
+        let cleanup = PreparedCleanupConfig::new(
+            PreparedCleanupPool::prepare(memory, region, 32, 16)?,
+            memory.frames(
+                region,
+                32,
+                PreparedCleanupPool::<MemoryError>::frame_layout(),
+            )?,
+        );
+        let callbacks = memory.frames(region, 80, layout)?;
+        let panic_pool = crate::PreparedPanicPool::prepare(
+            memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 64,
+                bytes_per_message: Bytes::new(128),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let callbacks_diag = callbacks.try_clone()?;
+        let scopes = crate::effect_scope! {
+            prepare_pool;
+            memory: memory,
+            metadata: region,
+            scopes: 2,
+            limits: PreparedScopeLimits {
+                finalizers: 16,
+                segments: 1,
+            },
+            panic_diagnostics: panic_pool,
+            callbacks: callbacks,
+            cleanup: cleanup,
+        }?;
+        // Only 30 cleanup frames total: enough for 9 O(1) PreparedScopeClose frames +
+        // 16 live finalizer operation frames + scratch, and far below the old 56 + 16 = 72+ demand!
+        let frames = RunFrames::new(
+            memory.frames(region, 256, layout)?,
+            memory.frames(region, 30, layout)?,
+        )?
+        .with_cancellation(memory, region, 64, 16)?;
+        Ok(CloseTestPools {
+            scopes,
+            frames,
+            callbacks_diag,
+        })
+    }
+
+    /// Builds a scoped `Effect` registering `count` LIFO finalizers onto the active scope.
+    fn lifo_finalizers_program(
+        storage: &EffectConstruction<(), MemoryError>,
+        execution: &PreparedScopedExecution<MemoryError>,
+        recorded: &Arc<Mutex<Vec<usize>>>,
+        count: usize,
+    ) -> Effect<usize, MemoryError> {
+        let recorded = Arc::clone(recorded);
+        crate::effect_scope! {
+            storage: storage,
+            execution: execution,
+            body: move |scope| {
+                let mut program: Effect<usize, MemoryError> =
+                    crate::effect_sync! { body: move || count, };
+                for idx in (0..count).rev() {
+                    let log = Arc::clone(&recorded);
+                    let Ok(handle) = scope.try_clone() else {
+                        return crate::effect_fail! { error: MemoryError::OwnerLimit, };
+                    };
+                    let reg = crate::effect_finalizer! {
+                        release;
+                        scope: handle,
+                        release: move || {
+                            log.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(idx);
+                            crate::effect_resource! { release_sync; body: || (), }
+                        },
+                    };
+                    let next = program;
+                    program = crate::effect! {
+                        bind;
+                        program: reg,
+                        body: move |()| next.clone(),
+                    };
+                }
+                program
+            },
+        }
+    }
 
     #[test]
     fn prepared_scope_close_reuses_o1_frames_across_many_lifo_finalizers() -> Result<(), MemoryError>
     {
         let demand_zero = PreparedScopeClose::<(), MemoryError, ()>::demand(0)?;
         let demand_many = PreparedScopeClose::<(), MemoryError, ()>::demand(64)?;
-        assert_eq!(demand_zero.frames, 7);
-        assert_eq!(demand_many.frames, 7);
+        assert_eq!(demand_zero.frames, 9);
+        assert_eq!(demand_many.frames, 9);
 
         let region = RegionId::named("o1-scope-close");
         let bytes = Bytes::new(4 * 1024 * 1024);
@@ -477,45 +582,11 @@ mod tests {
         let recipes = memory.frames(region, 64, layout)?;
         let storage: EffectConstruction<(), MemoryError> =
             crate::effect! { construction; pool: &recipes, on_capacity: std::convert::identity, }?;
-        let cleanup = PreparedCleanupConfig::new(
-            PreparedCleanupPool::prepare(&memory, region, 32, 16)?,
-            memory.frames(
-                region,
-                32,
-                PreparedCleanupPool::<MemoryError>::frame_layout(),
-            )?,
-        );
-        let callbacks = memory.frames(region, 80, layout)?;
-        let panic_pool = crate::PreparedPanicPool::prepare(
-            &memory,
-            region,
-            crate::PreparedPanicConfig {
-                slots: 64,
-                bytes_per_message: Bytes::new(128),
-                overflow: crate::PanicMessageOverflow::Utf8Prefix,
-            },
-        )?;
-        let callbacks_diag = callbacks.try_clone()?;
-        let scopes = crate::effect_scope! {
-            prepare_pool;
-            memory: &memory,
-            metadata: region,
-            scopes: 2,
-            limits: PreparedScopeLimits {
-                finalizers: 16,
-                segments: 1,
-            },
-            panic_diagnostics: panic_pool,
-            callbacks: callbacks,
-            cleanup: cleanup,
-        }?;
-        // Only 30 cleanup frames total: enough for 7 O(1) PreparedScopeClose frames +
-        // 16 live finalizer operation frames + scratch, and far below the old 56 + 16 = 72+ demand!
-        let frames = RunFrames::new(
-            memory.frames(region, 256, layout)?,
-            memory.frames(region, 30, layout)?,
-        )?
-        .with_cancellation(&memory, region, 64, 16)?;
+        let CloseTestPools {
+            scopes,
+            frames,
+            callbacks_diag,
+        } = prepare_close_test_pools(&memory, region, layout)?;
         let execution = crate::effect_scope! {
             prepare_execution;
             scopes: &scopes,
@@ -536,36 +607,7 @@ mod tests {
 
         // Case 2: 16 LIFO finalizers ping-ponging across the 2 reusable Drain/Resume frames
         let order = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&order);
-        let many: Effect<usize, MemoryError> = crate::effect_scope! {
-            storage: &storage,
-            execution: &execution,
-            body: move |scope| {
-                let recorded = Arc::clone(&recorded);
-                let mut program: Effect<usize, MemoryError> = crate::effect_sync! { body: || 16usize, };
-                for idx in (0..16usize).rev() {
-                    let log = Arc::clone(&recorded);
-                    let Ok(handle) = scope.try_clone() else {
-                        return crate::effect_fail! { error: MemoryError::OwnerLimit, };
-                    };
-                    let reg = crate::effect_finalizer! {
-                        release;
-                        scope: handle,
-                        release: move || {
-                            log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(idx);
-                            crate::effect_resource! { release_sync; body: || (), }
-                        },
-                    };
-                    let next = program;
-                    program = crate::effect! {
-                        bind;
-                        program: reg,
-                        body: move |()| next.clone(),
-                    };
-                }
-                program
-            },
-        };
+        let many = lifo_finalizers_program(&storage, &execution, &order, 16);
         let exit =
             futures_executor::block_on(many.run_with_frames(Arc::new(()), frames.try_clone()?));
         assert_eq!(

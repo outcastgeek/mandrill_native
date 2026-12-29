@@ -93,8 +93,7 @@ fn tail_branches_blocks_and_unit_statements_use_the_same_effect_channels() {
 /// Verify ordinary Rust branching preserves mutation and nested native closure behavior.
 fn pure_rust_control_flow_preserves_mutation_and_nested_native_closures() {
     let program: Effect<usize, ()> = effect! {
-        let mut value = 0;
-        if true { value = 40; }
+        let mut value = if true { 40 } else { 0 };
         let extra = { value += 1; value };
         let native = (|| -> Result<_, ()> { let delta = Ok::<_, ()>(1)?; Ok(extra + delta) })();
         let finish = effect_try_sync! { body: { let __dsl_result = native; move || __dsl_result }, on_error: ::core::convert::identity, }?;

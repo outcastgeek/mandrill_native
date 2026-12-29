@@ -15,25 +15,30 @@ use crate::ffi::{BridgeResult, RegionalHandleTable, RegionalMap, map_memory_stat
 pub use crate::identity_config::{IdentityExtConfig, IdentityPolicyConfig};
 use crate::identity_config::{
     FLASH_PURPOSE, SessionEnvelope, check_identity_result, conflict_identity_err,
-    make_identity_claim, map_identity_error_ref, mint_csrf_proof, protect_cookie_set_header,
-    protect_session_set_cookie, push_str, push_u32, unprotect_cookie_from_header,
+    log_identity_access_denied_sync, log_identity_capability_missing,
+    log_identity_csrf_rejected_sync, log_identity_grant_stale_sync,
+    log_identity_login_failed_sync, log_identity_mfa_failed_sync,
+    log_identity_session_revoked_sync, make_identity_claim, map_identity_error_ref,
+    mint_csrf_proof, protect_cookie_set_header, protect_session_set_cookie, push_str, push_u32,
+    record_identity_login_metric_sync, unprotect_cookie_from_header,
     unprotect_session_from_header, uuid_bytes_to_u64, verify_csrf_proof,
 };
 use crate::identity_keyring::{
-    DurableRequestCodec, DurableRequestDoc, KeyRingSource, MandrillBrowserPolicy,
-    MandrillExternalVerifier, MandrillNativeComponents, MandrillPasskeyPolicy,
-    MandrillProtectedStore, PersonalDataJobCodec, PersonalDataJobDoc, PreferenceCodec,
-    PreferenceDoc, RotatingTicketFormat, RotatingTokenProvider, SharedKeyRepository,
-    bind_protected_user_store, bootstrap_or_reload_keyring_effect, open_key_repository,
-    validate_browser_origins,
+    DurableRequestCodec, DurableRequestDoc, IdentityComponentOtel, KeyRingSource,
+    MandrillBrowserPolicy, MandrillExternalVerifier, MandrillNativeComponents,
+    MandrillPasskeyPolicy, MandrillProtectedStore, PersonalDataJobCodec, PersonalDataJobDoc,
+    PreferenceCodec, PreferenceDoc, RotatingTicketFormat, RotatingTokenProvider,
+    SharedKeyRepository, bind_protected_user_store, bootstrap_or_reload_keyring_effect,
+    open_key_repository, validate_browser_origins,
 };
 use crate::memory::REGION_IDENTITY;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::memory::{Bytes, FramePool, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
 use effect::{
-    Effect, EffectConstruction, Exit, PreparedProviderAdmission, effect, effect_fail,
+    Effect, EffectConstruction, Exit, LogLevel, PreparedProviderAdmission, effect, effect_fail,
     effect_from_result, effect_map, effect_try_future, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::{fixed_index_demand, frame_pool_demand, run_frames_demand};
 use effect_server_identity::authority::{
     EnrollmentGrant, GrantPolicy, IdentityAuthority, IdentityClock, PendingLoginGrant,
@@ -84,7 +89,7 @@ use std::alloc::Layout;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 const IDENTITY_RECIPE_FRAME_BYTES: usize = 8 * 1024;
 const IDENTITY_WORK_FRAME_BYTES: usize = 4 * 1024;
@@ -529,10 +534,10 @@ impl IdentityState {
         self.pending_logins
             .remove(&token.trim().to_owned())
             .ok_or_else(|| {
-                emit_auth_failure(
+                log_identity_mfa_failed_sync(
                     &self.env,
-                    MandrillStatus::Unauthorized,
-                    "identity pending 2fa token rejected",
+                    "pending_token",
+                    "invalid_or_expired_token",
                 );
                 (MandrillStatus::Unauthorized, "invalid or expired pending 2FA token")
             })
@@ -566,10 +571,18 @@ impl IdentityState {
             return Err((MandrillStatus::Unauthorized, "anonymous session cookie"));
         }
         let sid = env_data.session_id;
-        let recent = self.recent_grants.remove(&sid).ok_or((
-            MandrillStatus::StaleGrant,
-            "recent authentication required (call step-up or re-login)",
-        ))?;
+        let recent = self.recent_grants.remove(&sid).ok_or_else(|| {
+            log_identity_grant_stale_sync(
+                &self.env,
+                "recent_required",
+                "missing",
+                "recent_grant_missing",
+            );
+            (
+                MandrillStatus::StaleGrant,
+                "recent authentication required (call step-up or re-login)",
+            )
+        })?;
         Ok((engine, sid, recent))
     }
 
@@ -646,7 +659,7 @@ impl IdentityState {
             self.pending_enrollment_capacity(),
             self.env.handle_capacity(),
         )?;
-        let engine = assemble_identity_engine(
+        let engine = Arc::new(assemble_identity_engine(
             rt,
             EngineInitParts {
                 backend,
@@ -660,9 +673,39 @@ impl IdentityState {
                 external_verifier: self.external_verifier.clone(),
                 browser_origins: Arc::clone(&self.browser_origins),
             },
-        )?;
-        self.engine.with(|slot| *slot = Some(Arc::new(engine)));
+        )?);
+        self.engine.with(|slot| *slot = Some(Arc::clone(&engine)));
+        self.log_identity_initialized(&engine);
+        drop(engine);
         Ok(())
+    }
+
+    fn log_identity_initialized(&self, engine: &IdentityEngine) {
+        let durable_sessions = engine.policy.enable_durable_sessions;
+        let cookie_secure = engine.policy.cookie_secure;
+        let same_site = engine.policy.same_site_str();
+        let lockout_enabled = engine.policy.lockout.on_failure;
+        let max_failed_attempts = engine.policy.lockout.max_failed_attempts;
+        let pbkdf2_iterations = engine.policy.pbkdf2_iterations;
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_server_identity::init",
+            "identity.initialized",
+            &[
+                ("durable_sessions", SinkFieldValue::Bool(durable_sessions)),
+                ("cookie_secure", SinkFieldValue::Bool(cookie_secure)),
+                ("same_site", SinkFieldValue::Str(same_site)),
+                ("lockout_enabled", SinkFieldValue::Bool(lockout_enabled)),
+                (
+                    "max_failed_attempts",
+                    SinkFieldValue::I64(i64::from(max_failed_attempts)),
+                ),
+                (
+                    "pbkdf2_iterations",
+                    SinkFieldValue::I64(i64::from(pbkdf2_iterations)),
+                ),
+            ],
+        );
     }
 
     /// Configure explicit `WebAuthn`/Passkey relying-party ID, display name, trusted origins,
@@ -761,7 +804,11 @@ impl IdentityState {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity RunFrames clone refused"))?;
         drop(engine);
-        run_effect_with_frames(&self.env, program, frames, context)
+        let res = run_effect_with_frames(&self.env, program, frames, context);
+        if let Err((MandrillStatus::MissingCapability, _)) = res {
+            log_identity_capability_missing(&self.env, "policy_or_capability", context);
+        }
+        res
     }
 
     /// Initialize `SqlxIdentityStore` and prepared `identity!` definition with default policy.
@@ -810,7 +857,7 @@ impl IdentityState {
             let pool = rt.sql.pool_kernel(sql_pool_id)?.pool().clone();
             self.bootstrap_backend_and_keyring(pool, &policy, &pools, cookie_key)?
         };
-        let engine = assemble_identity_engine(
+        let engine = Arc::new(assemble_identity_engine(
             rt,
             EngineInitParts {
                 backend,
@@ -824,13 +871,10 @@ impl IdentityState {
                 external_verifier: self.external_verifier.clone(),
                 browser_origins: Arc::clone(&self.browser_origins),
             },
-        )?;
-        self.engine.with(|slot| *slot = Some(Arc::new(engine)));
-        self.env.emit_subsystem_log(
-            effect_otel::Level::DEBUG,
-            "effect_server_identity::service",
-            "identity engine initialized",
-        );
+        )?);
+        self.engine.with(|slot| *slot = Some(Arc::clone(&engine)));
+        self.log_identity_initialized(&engine);
+        drop(engine);
         Ok(())
     }
 
@@ -886,7 +930,8 @@ impl IdentityState {
             .run_frames
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity keyring RunFrames clone refused"))?;
-        let keyring_eff = bootstrap_or_reload_keyring_effect(key_repo.clone(), seed_key);
+        let keyring_eff =
+            bootstrap_or_reload_keyring_effect(key_repo.clone(), seed_key, Arc::clone(&self.env));
         let initial_snap = run_effect_with_frames(
             &self.env,
             &keyring_eff,
@@ -970,12 +1015,18 @@ impl IdentityState {
         };
         let eng_for_body = Arc::clone(&engine);
         let state = Arc::clone(self);
+        let subject_for_log = uname.to_string();
         let bound = effect! {
             bind;
             storage: &engine.backing.construction,
             program: login_eff,
             body: move |outcome: LoginOutcome| {
-                finish_login_outcome_effect(&state, Arc::clone(&eng_for_body), outcome)
+                finish_login_outcome_effect(
+                    &state,
+                    Arc::clone(&eng_for_body),
+                    outcome,
+                    subject_for_log.clone(),
+                )
             },
         };
         drop(engine);
@@ -994,6 +1045,8 @@ impl IdentityState {
             && !env_data.session_id.is_empty()
             && !env_data.user_id.is_empty()
         {
+            let sid_str = env_data.session_id.clone();
+            let owner_str = env_data.user_id.clone();
             let _ = self.recent_grants.remove(&env_data.session_id);
             if let (Ok(sid), Ok(rev)) = (
                 UserId::parse(&env_data.session_id),
@@ -1020,6 +1073,7 @@ impl IdentityState {
                 drop(engine);
                 self.run_sync(&eff, "durable session revoke failed")?;
             }
+            log_identity_session_revoked_sync(&self.env, &sid_str, &owner_str, "logout");
         }
         Ok(clear)
     }
@@ -1105,19 +1159,11 @@ impl IdentityState {
         let env_data =
             unprotect_session_from_header(&engine.protector, &engine.policy, cookie_header)
                 .map_err(|_| {
-                    emit_auth_failure(
-                        &self.env,
-                        MandrillStatus::Unauthorized,
-                        "identity csrf verification failed",
-                    );
+                    log_identity_csrf_rejected_sync(&self.env, "invalid_session_cookie", method);
                     (MandrillStatus::Unauthorized, "invalid session cookie for CSRF")
                 })?;
         if env_data.session_id.is_empty() || env_data.user_id.is_empty() {
-            emit_auth_failure(
-                &self.env,
-                MandrillStatus::Forbidden,
-                "identity csrf verification failed",
-            );
+            log_identity_csrf_rejected_sync(&self.env, "missing_session", method);
             return Err((MandrillStatus::Forbidden, "missing session for CSRF check"));
         }
         let res = verify_csrf_proof(
@@ -1129,8 +1175,8 @@ impl IdentityState {
             token,
         );
         drop(engine);
-        if let Err((st, _)) = res {
-            emit_auth_failure(&self.env, st, "identity csrf verification failed");
+        if res.is_err() {
+            log_identity_csrf_rejected_sync(&self.env, "proof_mismatch", method);
         }
         res
     }
@@ -1148,8 +1194,8 @@ impl IdentityState {
             Arc::clone(&engine),
             cookie_header.to_owned(),
         );
-        let eng_check = Arc::clone(&engine);
-        let rt_env_check = Arc::clone(&self.env);
+        let engine_ref = Arc::clone(&engine);
+        let rt_env = Arc::clone(&self.env);
         let perm = permission.to_owned();
         let eff = effect! {
             bind;
@@ -1157,8 +1203,8 @@ impl IdentityState {
             program: auth_eff,
             body: move |(_actor, session): (SelfGrant, Arc<(IdentityUser, SessionEnvelope)>)| {
                 check_user_permission_live_effect(
-                    Arc::clone(&rt_env_check),
-                    Arc::clone(&eng_check),
+                    Arc::clone(&rt_env),
+                    Arc::clone(&engine_ref),
                     session,
                     perm.clone(),
                     expected_min_revision,
@@ -1602,42 +1648,19 @@ impl IdentityState {
         let uname = UserName::parse(username)
             .map_err(|_| (MandrillStatus::Unauthorized, "invalid username"))?;
         let pw = password.to_owned();
+        let rt_env = Arc::clone(&self.env);
         let eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
-            invoke_once((uname, pw)),
-            native |native, (uname, pw), authority, policies| {
-                let _ = validate_invocation_policies(&authority, &policies)?;
-                let now = authority.clock().now();
-                let user = native
-                    .inner
-                    .sign_in
-                    .user_manager()
-                    .find_by_name(uname.as_str())
-                    .await
-                    .map_err(IdentityError::Native)?
-                    .ok_or(IdentityError::Unauthorized)?;
-                if user.lockout_end().is_some_and(|end| end > now) {
-                    return Err(IdentityError::Unauthorized);
-                }
-                let valid = native
-                    .inner
-                    .sign_in
-                    .user_manager()
-                    .check_password_bounded(&user, &pw)
-                    .await
-                    .map_err(IdentityError::Native)?;
-                if valid {
-                    Ok(())
-                } else {
-                    Err(IdentityError::Unauthorized)
-                }
+            invoke_once((uname, pw, rt_env)),
+            native |native, (uname, pw, rt_env), authority, policies| {
+                verify_password_native(&native, &uname, &pw, &rt_env, &authority, &policies).await
             },
         };
         drop(engine);
         let res = self.run_sync(&eff, "verify_password failed");
-        if let Err((st, _)) = res {
-            emit_auth_failure(&self.env, st, "identity password verification failed");
+        if res.is_ok() {
+            record_identity_login_metric_sync(&self.env, "succeeded", "verify_password");
         }
         res
     }
@@ -1809,7 +1832,7 @@ impl IdentityState {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity RunFrames clone refused"))?;
         drop(engine);
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         self.env.spawn_tracked_async_op_with_trace(
             crate::event_ring::InFlightMeta {
                 op_id,
@@ -1831,7 +1854,13 @@ impl IdentityState {
                 let (status, resource_id) = match exit {
                     Exit::Success(val) => on_success(&state, val),
                     Exit::Fail(st) => {
-                        emit_auth_failure(&env, st, "identity async auth failed");
+                        if st == MandrillStatus::MissingCapability {
+                            log_identity_capability_missing(
+                                &env,
+                                "policy_or_capability",
+                                "identity async_op failed",
+                            );
+                        }
                         (st, 0)
                     }
                     Exit::Interrupted => (MandrillStatus::Cancelled, 0),
@@ -1839,15 +1868,18 @@ impl IdentityState {
                 };
                 let _ = env
                     .event_ring
-                    .push_async(MandrillEvent {
-                        kind: MandrillEventKind::IdentityOpComplete as u32,
-                        status: status.as_i32(),
-                        op_id,
-                        resource_id,
-                        trace_id_hi: trace_hi,
-                        trace_id_lo: trace_lo,
-                        ..MandrillEvent::empty()
-                    })
+                    .push_async(
+                        &env,
+                        MandrillEvent {
+                            kind: MandrillEventKind::IdentityOpComplete as u32,
+                            status: status.as_i32(),
+                            op_id,
+                            resource_id,
+                            trace_id_hi: trace_hi,
+                            trace_id_lo: trace_lo,
+                            ..MandrillEvent::empty()
+                        },
+                    )
                     .await;
             },
         )
@@ -2066,11 +2098,15 @@ fn assemble_identity_engine(
         cookie_policy,
         key_source,
     } = build_stores_and_policies(&backend, &key_repo, &policy, native_options.tokens.clone())?;
+    let component_otel = Some(IdentityComponentOtel {
+        env: Arc::clone(&rt.env),
+    });
     let components = MandrillNativeComponents::build(
         String::from("Mandrill.Session"),
         native_options,
         policy.pbkdf2_iterations,
         pools.crypto,
+        component_otel,
     )
     .map_err(|e| (map_identity_error_ref(&e), "identity components setup failed"))?;
     let browser_policy = MandrillBrowserPolicy::new(
@@ -2139,6 +2175,62 @@ pub fn run_effect_with_frames<A: Send + 'static>(
     }
 }
 
+async fn verify_password_native(
+    native: &crate::identity_keyring::MandrillNativeManager<SqlxIdentityStore>,
+    uname: &UserName,
+    pw: &str,
+    rt_env: &Arc<MandrillRuntimeEnv>,
+    authority: &IdentityAuthority<SqlxIdentityStore>,
+    policies: &Arc<RuntimeIdentityPolicies>,
+) -> Result<(), IdentityError> {
+    let _ = validate_invocation_policies(authority, policies)?;
+    let now = authority.clock().now();
+    let Some(user) = native
+        .inner
+        .sign_in
+        .user_manager()
+        .find_by_name(uname.as_str())
+        .await
+        .map_err(IdentityError::Native)?
+    else {
+        log_identity_login_failed_sync(rt_env, uname.as_str(), "user_not_found", 0, false);
+        return Err(IdentityError::Unauthorized);
+    };
+    let attempts = user.access_failed_count();
+    if user.lockout_end().is_some_and(|end| end > now) {
+        log_identity_login_failed_sync(rt_env, uname.as_str(), "locked_out", attempts, true);
+        return Err(IdentityError::Unauthorized);
+    }
+    let started = Instant::now();
+    let valid = native
+        .inner
+        .sign_in
+        .user_manager()
+        .check_password_bounded(&user, pw)
+        .await
+        .map_err(IdentityError::Native)?;
+    let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    rt_env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_server_identity::components",
+        "identity.crypto.argon2",
+        &[
+            ("op", SinkFieldValue::Str("verify_password")),
+            (
+                "outcome",
+                SinkFieldValue::Str(if valid { "ok" } else { "mismatch" }),
+            ),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+    if valid {
+        Ok(())
+    } else {
+        log_identity_login_failed_sync(rt_env, uname.as_str(), "invalid_credentials", attempts, false);
+        Err(IdentityError::Unauthorized)
+    }
+}
+
 pub fn validate_invocation_policies(
     authority: &IdentityAuthority<SqlxIdentityStore>,
     policies: &Arc<RuntimeIdentityPolicies>,
@@ -2163,19 +2255,6 @@ fn parse_optional_stamp(expected_stamp: &str) -> BridgeResult<Option<Concurrency
         ConcurrencyStamp::parse(expected_stamp)
             .map(Some)
             .map_err(|_| (MandrillStatus::Conflict, "invalid concurrency stamp"))
-    }
-}
-
-fn emit_auth_failure(env: &MandrillRuntimeEnv, status: MandrillStatus, message: &'static str) {
-    if matches!(
-        status,
-        MandrillStatus::Unauthorized | MandrillStatus::Forbidden | MandrillStatus::StaleGrant
-    ) {
-        env.emit_subsystem_log(
-            effect_otel::Level::DEBUG,
-            "effect_server_identity::service",
-            message,
-        );
     }
 }
 
@@ -2236,30 +2315,59 @@ fn store_completed_session_effect(
     }
 }
 
+/// Inspect live user lockout state after a rejected login to emit accurate redacted telemetry.
+pub async fn record_rejected_login_telemetry(
+    env: &Arc<MandrillRuntimeEnv>,
+    engine: &IdentityEngine,
+    subject_name: &str,
+) {
+    let now = OffsetDateTime::now_utc();
+    let (attempts, locked) = if let Ok(uname) = UserName::parse(subject_name)
+        && let Ok(norm) = NormalizedUserName::normalize(&uname)
+        && let Ok(Some(user)) = engine.backend.find_user_by_normalized_name(&norm).await
+    {
+        let is_locked = user.lockout_end().is_some_and(|end| end > now);
+        (user.access_failed_count(), is_locked)
+    } else {
+        (0_u32, false)
+    };
+    let reason = if locked {
+        "locked_out"
+    } else {
+        "invalid_credentials"
+    };
+    log_identity_login_failed_sync(env, subject_name, reason, attempts, locked);
+}
+
 /// Complete a `LoginOutcome` into either durable session + `Set-Cookie` (`Ok`) or
 /// retained `PendingLoginGrant` (`RequiresTwoFactor`). NEVER mints a cookie on `Pending`.
 pub fn finish_login_outcome_effect(
     state: &IdentityState,
     engine: Arc<IdentityEngine>,
     outcome: LoginOutcome,
+    subject_name: String,
 ) -> Effect<(MandrillStatus, RetainedAuthOutcome), MandrillStatus, MandrillRuntimeEnv> {
     match outcome {
         LoginOutcome::Rejected(_) => {
-            let log_eff = MandrillRuntimeEnv::log_effect(
-                effect_otel::Level::DEBUG,
-                "effect_server_identity::service",
-                "identity login rejected",
-            );
-            let bound = effect! {
-                bind;
-                storage: &engine.backing.construction,
-                program: log_eff,
-                body: |()| effect_fail! { error: MandrillStatus::Unauthorized, },
-            };
-            drop(engine);
-            bound
+            let rt_env = Arc::clone(&state.env);
+            let engine_ref = Arc::clone(&engine);
+            effect_try_future! {
+                once;
+                body: move |_cancel| async move {
+                    record_rejected_login_telemetry(&rt_env, &engine_ref, &subject_name).await;
+                    Err::<(MandrillStatus, RetainedAuthOutcome), MandrillStatus>(
+                        MandrillStatus::Unauthorized,
+                    )
+                },
+                on_error: core::convert::identity,
+            }
         }
         LoginOutcome::Pending(pending) => {
+            record_identity_login_metric_sync(
+                &state.env,
+                "pending_mfa",
+                "requires_two_factor",
+            );
             let res = state
                 .retain_pending_login(pending)
                 .map(|tok| (MandrillStatus::RequiresTwoFactor, RetainedAuthOutcome::pending_2fa(tok)))
@@ -2267,6 +2375,7 @@ pub fn finish_login_outcome_effect(
             effect_from_result! { once; result: res, }
         }
         LoginOutcome::Completed { session, actor, recent } => {
+            record_identity_login_metric_sync(&state.env, "succeeded", "ok");
             let uid = actor.user_id();
             let sid_id = UserId::new();
             let sid_str = sid_id.to_string();
@@ -2398,11 +2507,7 @@ pub fn authenticate_cookie_session_effect(
     engine: Arc<IdentityEngine>,
     cookie_header: String,
 ) -> CookieAuthEffect {
-    let preflight = preflight_cookie_session_effect(
-        Arc::clone(&env),
-        Arc::clone(&engine),
-        cookie_header,
-    );
+    let preflight = preflight_cookie_session_effect(Arc::clone(&env), Arc::clone(&engine), cookie_header);
     let eng_bind = Arc::clone(&engine);
     let bound = effect! {
         bind;
@@ -2441,14 +2546,7 @@ fn complete_cookie_preflight(
                 program: auth_eff,
                 body: move |actor_opt: Option<SelfGrant>| {
                     actor_opt.map_or_else(
-                        || {
-                            emit_auth_failure(
-                                &env,
-                                MandrillStatus::Unauthorized,
-                                "identity cookie auth failed",
-                            );
-                            effect_fail! { error: MandrillStatus::Unauthorized, }
-                        },
+                        || effect_fail! { error: MandrillStatus::Unauthorized, },
                         |actor| {
                             let sess = Arc::clone(&session);
                             effect_from_result! {
@@ -2473,60 +2571,60 @@ fn preflight_cookie_session_effect(
     effect_try_future! {
         once;
         body: move |_cancel| async move {
-            let res: Result<CookiePreflight, MandrillStatus> = async {
-                let env_data =
-                    unprotect_session_from_header(&engine.protector, &engine.policy, &cookie_header)?;
-                if env_data.session_id.is_empty() || env_data.user_id.is_empty() {
-                    return Err(MandrillStatus::Unauthorized);
-                }
-                let uid =
-                    UserId::parse(&env_data.user_id).map_err(|_| MandrillStatus::Unauthorized)?;
-                let sid_id =
-                    UserId::parse(&env_data.session_id).map_err(|_| MandrillStatus::Unauthorized)?;
-                let now = OffsetDateTime::now_utc();
-                if now.unix_timestamp().saturating_sub(env_data.issued_unix)
-                    > engine.policy.session_ttl_secs
-                {
-                    return Err(MandrillStatus::Unauthorized);
-                }
-                let Some(user) = engine
-                    .backend
-                    .find_user_by_id(&uid)
+            let env_data =
+                unprotect_session_from_header(&engine.protector, &engine.policy, &cookie_header)?;
+            if env_data.session_id.is_empty() || env_data.user_id.is_empty() {
+                return Err(MandrillStatus::Unauthorized);
+            }
+            let uid =
+                UserId::parse(&env_data.user_id).map_err(|_| MandrillStatus::Unauthorized)?;
+            let sid_id =
+                UserId::parse(&env_data.session_id).map_err(|_| MandrillStatus::Unauthorized)?;
+            let now = OffsetDateTime::now_utc();
+            if now.unix_timestamp().saturating_sub(env_data.issued_unix)
+                > engine.policy.session_ttl_secs
+            {
+                return Err(MandrillStatus::Unauthorized);
+            }
+            let Some(user) = engine
+                .backend
+                .find_user_by_id(&uid)
+                .await
+                .map_err(|_| MandrillStatus::IoError)?
+            else {
+                return Err(MandrillStatus::Unauthorized);
+            };
+            if engine.policy.enable_durable_sessions {
+                let stored_ticket = engine
+                    .sessions
+                    .load(&env_data.user_id, sid_id.as_uuid(), now)
                     .await
-                    .map_err(|_| MandrillStatus::IoError)?
-                else {
-                    return Err(MandrillStatus::Unauthorized);
-                };
-                if engine.policy.enable_durable_sessions {
-                    let stored_ticket = engine
-                        .sessions
-                        .load(&env_data.user_id, sid_id.as_uuid(), now)
-                        .await
-                        .map_err(|_| MandrillStatus::Unauthorized)?
-                        .ok_or(MandrillStatus::Unauthorized)?;
-                    let stored_stamp = stored_ticket
-                        .principal()
-                        .find_first_value(&engine.claims_options.security_stamp_claim_type);
-                    if stored_stamp != Some(user.security_stamp().as_str()) {
-                        return Err(MandrillStatus::StaleGrant);
-                    }
-                    Ok(CookiePreflight::Durable {
-                        uid,
-                        sid_id,
-                        session: Arc::new((user, env_data)),
-                    })
-                } else {
-                    Ok(CookiePreflight::Stateless {
-                        uid,
-                        session: Arc::new((user, env_data)),
-                    })
+                    .map_err(|_| MandrillStatus::Unauthorized)?
+                    .ok_or(MandrillStatus::Unauthorized)?;
+                let stored_stamp = stored_ticket
+                    .principal()
+                    .find_first_value(&engine.claims_options.security_stamp_claim_type);
+                let live_stamp = user.security_stamp().as_str();
+                if stored_stamp != Some(live_stamp) {
+                    log_identity_grant_stale_sync(
+                        &env,
+                        live_stamp,
+                        stored_stamp.unwrap_or(""),
+                        "security_stamp_mismatch",
+                    );
+                    return Err(MandrillStatus::StaleGrant);
                 }
+                Ok(CookiePreflight::Durable {
+                    uid,
+                    sid_id,
+                    session: Arc::new((user, env_data)),
+                })
+            } else {
+                Ok(CookiePreflight::Stateless {
+                    uid,
+                    session: Arc::new((user, env_data)),
+                })
             }
-            .await;
-            if let Err(st) = res {
-                emit_auth_failure(&env, st, "identity cookie auth failed");
-            }
-            res
         },
         on_error: core::convert::identity,
     }
@@ -2541,45 +2639,43 @@ fn authenticate_stateless_session_effect(
     effect_try_future! {
         once;
         body: move |_cancel| async move {
-            let res: Result<(SelfGrant, Arc<(IdentityUser, SessionEnvelope)>), MandrillStatus> =
-                async {
-                    let user = &session.0;
-                    let envelope_stamp = &session.1.security_stamp;
-                    if !envelope_stamp.is_empty() && envelope_stamp != user.security_stamp().as_str()
-                    {
-                        return Err(MandrillStatus::StaleGrant);
-                    }
-                    let tok_body = engine
-                        .token_provider
-                        .generate(
-                            effect_server_identity::native::identity::tokens::ACCESS_TOKEN_PURPOSE,
-                            user,
-                        )
-                        .await
-                        .map_err(|_| MandrillStatus::InternalDefect)?;
-                    if tok_body.len() > 460 {
-                        return Err(MandrillStatus::MemoryUnderbudget);
-                    }
-                    let mut bearer = StackFmt::<512>::new();
-                    memory_write! {
-                        into: bearer,
-                        format: format_args!("v1.{uid}.{tok_body}"),
-                    }
-                    .map_err(|_| MandrillStatus::InternalDefect)?;
-                    let actor = engine
-                        .definition
-                        .authority()
-                        .bearer(&engine.token_provider, bearer.as_str())
-                        .await
-                        .map_err(|e| map_identity_error_ref(&e))?
-                        .ok_or(MandrillStatus::Unauthorized)?;
-                    Ok((actor, session))
-                }
-                .await;
-            if let Err(st) = res {
-                emit_auth_failure(&env, st, "identity cookie auth failed");
+            let user = &session.0;
+            let envelope_stamp = &session.1.security_stamp;
+            let live_stamp = user.security_stamp().as_str();
+            if !envelope_stamp.is_empty() && envelope_stamp != live_stamp {
+                log_identity_grant_stale_sync(
+                    &env,
+                    live_stamp,
+                    envelope_stamp,
+                    "security_stamp_mismatch",
+                );
+                return Err(MandrillStatus::StaleGrant);
             }
-            res
+            let tok_body = engine
+                .token_provider
+                .generate(
+                    effect_server_identity::native::identity::tokens::ACCESS_TOKEN_PURPOSE,
+                    user,
+                )
+                .await
+                .map_err(|_| MandrillStatus::InternalDefect)?;
+            if tok_body.len() > 460 {
+                return Err(MandrillStatus::MemoryUnderbudget);
+            }
+            let mut bearer = StackFmt::<512>::new();
+            memory_write! {
+                into: bearer,
+                format: format_args!("v1.{uid}.{tok_body}"),
+            }
+            .map_err(|_| MandrillStatus::InternalDefect)?;
+            let actor = engine
+                .definition
+                .authority()
+                .bearer(&engine.token_provider, bearer.as_str())
+                .await
+                .map_err(|e| map_identity_error_ref(&e))?
+                .ok_or(MandrillStatus::Unauthorized)?;
+            Ok((actor, session))
         },
         on_error: core::convert::identity,
     }
@@ -2612,7 +2708,8 @@ fn check_user_permission_live_effect(
                 AuthorizationDecision::Allowed
             );
             if !allowed {
-                emit_auth_failure(&env, MandrillStatus::Forbidden, "identity authorization denied");
+                let actor_id = session.0.id().to_string();
+                log_identity_access_denied_sync(&env, "permission_denied", &actor_id);
                 return Ok((MandrillStatus::Forbidden, live_rev));
             }
             if expected_min_revision > 0 && live_rev != expected_min_revision {
@@ -2638,64 +2735,69 @@ fn preflight_live_authz_effect(
     effect_try_future! {
         once;
         body: move |_cancel| async move {
-            let res: Result<LiveAuthzPreflight, MandrillStatus> = async {
-                let now = OffsetDateTime::now_utc();
-                let Some(user) = engine
-                    .backend
-                    .find_user_by_id(&uid)
-                    .await
-                    .map_err(|_| MandrillStatus::IoError)?
-                else {
+            let now = OffsetDateTime::now_utc();
+            let Some(user) = engine
+                .backend
+                .find_user_by_id(&uid)
+                .await
+                .map_err(|_| MandrillStatus::IoError)?
+            else {
+                return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
+            };
+            if !req.session_id.is_empty() && engine.policy.enable_durable_sessions {
+                let Ok(sid_parsed) = UserId::parse(&req.session_id) else {
                     return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
                 };
-                if !req.session_id.is_empty() && engine.policy.enable_durable_sessions {
-                    let Ok(sid_parsed) = UserId::parse(&req.session_id) else {
+                let ticket_opt = engine
+                    .sessions
+                    .load(&req.user_id, sid_parsed.as_uuid(), now)
+                    .await
+                    .map_err(|_| MandrillStatus::Unauthorized)?;
+                let Some(ticket) = ticket_opt else {
+                    return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
+                };
+                let stored_stamp = ticket
+                    .principal()
+                    .find_first_value(&engine.claims_options.security_stamp_claim_type);
+                let live_stamp = user.security_stamp().as_str();
+                if stored_stamp != Some(live_stamp) {
+                    log_identity_grant_stale_sync(
+                        &env,
+                        live_stamp,
+                        stored_stamp.unwrap_or(""),
+                        "security_stamp_mismatch",
+                    );
+                    return Ok(LiveAuthzPreflight::Denied(MandrillStatus::StaleGrant));
+                }
+                if req.require_recent_auth {
+                    let recent_ok = ticket.properties().issued_utc().is_some_and(|issued| {
+                        now.unix_timestamp().saturating_sub(issued.unix_timestamp())
+                            <= engine.policy.recent_auth_window_secs
+                    });
+                    if !recent_ok {
                         return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
-                    };
-                    let ticket_opt = engine
-                        .sessions
-                        .load(&req.user_id, sid_parsed.as_uuid(), now)
-                        .await
-                        .map_err(|_| MandrillStatus::Unauthorized)?;
-                    let Some(ticket) = ticket_opt else {
-                        return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
-                    };
-                    let stored_stamp = ticket
-                        .principal()
-                        .find_first_value(&engine.claims_options.security_stamp_claim_type);
-                    if stored_stamp != Some(user.security_stamp().as_str()) {
-                        return Ok(LiveAuthzPreflight::Denied(MandrillStatus::StaleGrant));
-                    }
-                    if req.require_recent_auth {
-                        let recent_ok = ticket.properties().issued_utc().is_some_and(|issued| {
-                            now.unix_timestamp().saturating_sub(issued.unix_timestamp())
-                                <= engine.policy.recent_auth_window_secs
-                        });
-                        if !recent_ok {
-                            return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Unauthorized));
-                        }
                     }
                 }
-                if !req.csrf_token.is_empty()
-                    && verify_csrf_proof(
-                        &engine.protector,
-                        &req.session_id,
-                        &req.user_id,
-                        &req.method,
-                        &req.uri,
-                        &req.csrf_token,
-                    )
-                    .is_err()
-                {
-                    return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Forbidden));
-                }
-                Ok(LiveAuthzPreflight::Evaluate(Box::new((user, req))))
             }
-            .await;
-            if let Err(st) = res {
-                emit_auth_failure(&env, st, "identity authorization denied");
+            if !req.csrf_token.is_empty()
+                && verify_csrf_proof(
+                    &engine.protector,
+                    &req.session_id,
+                    &req.user_id,
+                    &req.method,
+                    &req.uri,
+                    &req.csrf_token,
+                )
+                .is_err()
+            {
+                log_identity_csrf_rejected_sync(
+                    &env,
+                    "live_authz_csrf_mismatch",
+                    &req.method,
+                );
+                return Ok(LiveAuthzPreflight::Denied(MandrillStatus::Forbidden));
             }
-            res
+            Ok(LiveAuthzPreflight::Evaluate(Box::new((user, req))))
         },
         on_error: core::convert::identity,
     }
@@ -2715,7 +2817,6 @@ fn authorize_live_effect(
         program: preflight,
         body: move |step: LiveAuthzPreflight| match step {
             LiveAuthzPreflight::Denied(st) => {
-                emit_auth_failure(&env, st, "identity authorization denied");
                 effect_from_result! { once; result: Ok::<_, MandrillStatus>((st, 0)), }
             }
             LiveAuthzPreflight::Evaluate(payload) => {
@@ -2737,59 +2838,52 @@ fn evaluate_live_rbac_effect(
     effect_try_future! {
         once;
         body: move |_cancel| async move {
-            let res: Result<(MandrillStatus, u64), MandrillStatus> = async {
-                let (principal, rev_uuid) = build_principal_with_role_claims_and_revision(
-                    &engine.backend,
-                    &user,
-                    &engine.claims_options,
-                )
-                .await
-                .map_err(|e| map_identity_error_ref(&e))?;
-                let live_rev = uuid_bytes_to_u64(rev_uuid.as_bytes());
-                if !req.permission.is_empty() {
-                    let policy = RoleClaimAuthorizationPolicy::require_claim(
-                        engine.policy.permission_claim_type.clone(),
-                        req.permission.clone(),
+            let (principal, rev_uuid) = build_principal_with_role_claims_and_revision(
+                &engine.backend,
+                &user,
+                &engine.claims_options,
+            )
+            .await
+            .map_err(|e| map_identity_error_ref(&e))?;
+            let live_rev = uuid_bytes_to_u64(rev_uuid.as_bytes());
+            if !req.permission.is_empty() {
+                let policy = RoleClaimAuthorizationPolicy::require_claim(
+                    engine.policy.permission_claim_type.clone(),
+                    req.permission.clone(),
+                );
+                if !matches!(
+                    policy.authorize(Some(&principal)).await,
+                    AuthorizationDecision::Allowed
+                ) {
+                    log_identity_access_denied_sync(&env, "permission_denied", &req.user_id);
+                    return Ok((MandrillStatus::Forbidden, live_rev));
+                }
+            }
+            if !req.role.is_empty() {
+                let exact = RoleClaimAuthorizationPolicy::require_role(req.role.clone());
+                let allowed = if matches!(
+                    exact.authorize(Some(&principal)).await,
+                    AuthorizationDecision::Allowed
+                ) {
+                    true
+                } else {
+                    let norm = RoleClaimAuthorizationPolicy::require_role(
+                        req.role.to_ascii_uppercase(),
                     );
-                    if !matches!(
-                        policy.authorize(Some(&principal)).await,
+                    matches!(
+                        norm.authorize(Some(&principal)).await,
                         AuthorizationDecision::Allowed
-                    ) {
-                        return Ok((MandrillStatus::Forbidden, live_rev));
-                    }
-                }
-                if !req.role.is_empty() {
-                    let exact = RoleClaimAuthorizationPolicy::require_role(req.role.clone());
-                    let allowed = if matches!(
-                        exact.authorize(Some(&principal)).await,
-                        AuthorizationDecision::Allowed
-                    ) {
-                        true
-                    } else {
-                        let norm = RoleClaimAuthorizationPolicy::require_role(
-                            req.role.to_ascii_uppercase(),
-                        );
-                        matches!(
-                            norm.authorize(Some(&principal)).await,
-                            AuthorizationDecision::Allowed
-                        )
-                    };
-                    if !allowed {
-                        return Ok((MandrillStatus::Forbidden, live_rev));
-                    }
-                }
-                if req.expected_revision > 0 && live_rev != req.expected_revision {
-                    return Ok((MandrillStatus::Conflict, live_rev));
-                }
-                Ok((MandrillStatus::Ok, live_rev))
-            }
-            .await;
-            match res {
-                Ok((st, _)) | Err(st) => {
-                    emit_auth_failure(&env, st, "identity authorization denied");
+                    )
+                };
+                if !allowed {
+                    log_identity_access_denied_sync(&env, "role_denied", &req.user_id);
+                    return Ok((MandrillStatus::Forbidden, live_rev));
                 }
             }
-            res
+            if req.expected_revision > 0 && live_rev != req.expected_revision {
+                return Ok((MandrillStatus::Conflict, live_rev));
+            }
+            Ok((MandrillStatus::Ok, live_rev))
         },
         on_error: core::convert::identity,
     }

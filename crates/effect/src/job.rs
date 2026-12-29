@@ -393,65 +393,6 @@ fn discarded<A, E>(callback: impl Send, primary: Exit<A, E>) -> Exit<A, E> {
     }
 }
 
-#[cfg(test)]
-mod settlement_tests {
-    use super::*;
-    use crate::telemetry::counted_test_allocations;
-    use crate::{
-        AdmissionCapacity, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, ProviderAdmission,
-    };
-    use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn provider_attaches_a_job_permit_without_allocating() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let provider = ProviderAdmission::new(AdmissionCapacity::Bounded(NonZeroUsize::MIN));
-        let callbacks = Arc::new(AtomicUsize::new(0));
-        let settled = Arc::new(AtomicUsize::new(0));
-        for run in [true, false] {
-            let permit = provider.admit().map_err(|_| "provider admission refused")?;
-            let published = provider.try_clone()?;
-            let completions = Arc::clone(&settled);
-            let settling = provider.try_clone()?;
-            let calls = Arc::clone(&callbacks);
-            let job = ScheduledJob {
-                pending: Some(PendingJob {
-                    cancellation: Cancellation::try_new()?,
-                    action: Once::system(
-                        move |(action, settlement): (JobAction, JobSettlement)| {
-                            assert_eq!(matches!(action, JobAction::Run(_)), run);
-                            settlement.finish();
-                            assert_eq!(published.active(), 0);
-                            completions.fetch_add(1, Ordering::SeqCst);
-                        },
-                    ),
-                    settlement: JobSettlement::default(),
-                }),
-            }
-            .on_settled(move || {
-                assert_eq!(settling.active(), 1);
-                calls.fetch_add(1, Ordering::SeqCst);
-            });
-            let diagnostics = Diagnostics::new(
-                DiagnosticCapacity::Unbounded,
-                DiagnosticOverflow::DiscardOldest,
-            );
-            let (job, allocations) = counted_test_allocations(|| permit.job(job, diagnostics));
-            assert_eq!(allocations, 0);
-            if run {
-                job.run();
-            } else {
-                drop(job);
-            }
-            assert_eq!(provider.active(), 0);
-        }
-        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
-        assert_eq!(settled.load(Ordering::SeqCst), 2);
-        Ok(())
-    }
-}
-
 ///
 /// # Type parameters
 /// - `A`: Successful application-value type. Additional bound: `Send + 'static`.
@@ -1253,5 +1194,64 @@ impl<A: Send + 'static, E: Send + 'static, R: HasBlockingExecutor + Send + Sync 
                     .map(|callback| move |cancel| Exit::Success(callback(cancel, trace)))
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+    use crate::telemetry::counted_test_allocations;
+    use crate::{
+        AdmissionCapacity, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, ProviderAdmission,
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn provider_attaches_a_job_permit_without_allocating() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let provider = ProviderAdmission::new(AdmissionCapacity::Bounded(NonZeroUsize::MIN));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let settled = Arc::new(AtomicUsize::new(0));
+        for run in [true, false] {
+            let permit = provider.admit().map_err(|_| "provider admission refused")?;
+            let published = provider.try_clone()?;
+            let completions = Arc::clone(&settled);
+            let settling = provider.try_clone()?;
+            let calls = Arc::clone(&callbacks);
+            let job = ScheduledJob {
+                pending: Some(PendingJob {
+                    cancellation: Cancellation::try_new()?,
+                    action: Once::system(
+                        move |(action, settlement): (JobAction, JobSettlement)| {
+                            assert_eq!(matches!(action, JobAction::Run(_)), run);
+                            settlement.finish();
+                            assert_eq!(published.active(), 0);
+                            completions.fetch_add(1, Ordering::SeqCst);
+                        },
+                    ),
+                    settlement: JobSettlement::default(),
+                }),
+            }
+            .on_settled(move || {
+                assert_eq!(settling.active(), 1);
+                calls.fetch_add(1, Ordering::SeqCst);
+            });
+            let diagnostics = Diagnostics::new(
+                DiagnosticCapacity::Unbounded,
+                DiagnosticOverflow::DiscardOldest,
+            );
+            let (job, allocations) = counted_test_allocations(|| permit.job(job, diagnostics));
+            assert_eq!(allocations, 0);
+            if run {
+                job.run();
+            } else {
+                drop(job);
+            }
+            assert_eq!(provider.active(), 0);
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+        assert_eq!(settled.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 }

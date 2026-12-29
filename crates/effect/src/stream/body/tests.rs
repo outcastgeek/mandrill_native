@@ -96,28 +96,29 @@ fn drive<A: Send + 'static>(
     program: &Effect<A, Error, Environment>,
     environment: &Arc<Environment>,
     frames: &RunFrames,
-) -> Exit<A, Error> {
-    let mut future = pin!(
-        program.run_cancellable_with_frames(Arc::clone(environment), frames.try_clone().unwrap())
-    );
+) -> Result<Exit<A, Error>, Box<dyn std::error::Error>> {
+    let mut future =
+        pin!(program.run_cancellable_with_frames(Arc::clone(environment), frames.try_clone()?));
     for _ in 0..16384 {
         if let Poll::Ready(outcome) = future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            return outcome;
+            return Ok(outcome);
         }
     }
-    panic!("body fixture exceeded cooperative poll bound")
+    Err("body fixture exceeded cooperative poll bound".into())
 }
-/// Extracts the success value and prints the actual terminal category on unexpected failure.
-fn success<A>(outcome: Exit<A, Error>) -> A {
+/// Extracts the success value and returns the actual terminal category on unexpected failure.
+fn success<A>(outcome: Exit<A, Error>) -> Result<A, Box<dyn std::error::Error>> {
     match outcome {
-        Exit::Success(value) => value,
-        Exit::Fail(error) => panic!("body fixture failed: {error:?}"),
-        Exit::Die(defect) => panic!("body fixture defect: {defect:?}"),
-        Exit::Interrupted => panic!("body fixture interrupted"),
-        Exit::FinalizationFailed(details) => panic!("body fixture cleanup failed: {details:?}"),
+        Exit::Success(value) => Ok(value),
+        Exit::Fail(error) => Err(format!("body fixture failed: {error:?}").into()),
+        Exit::Die(defect) => Err(format!("body fixture defect: {defect:?}").into()),
+        Exit::Interrupted => Err("body fixture interrupted".into()),
+        Exit::FinalizationFailed(details) => {
+            Err(format!("body fixture cleanup failed: {details:?}").into())
+        }
     }
 }
 /// Emits two items while verifying its pinned body local remains at the same address between pulls.
@@ -138,10 +139,24 @@ fn basic(
     }, }
 }
 
-#[test]
-/// Checks cold refusal, pinned local destruction, and append interleavings on selected storage.
-fn production_bodies_preflight_and_keep_suspended_locals_in_selected_storage()
--> Result<(), MemoryError> {
+struct BodyFixture {
+    _memory: crate::memory::Memory<'static>,
+    work: crate::memory::FramePool<'static>,
+    cleanup_work: crate::memory::FramePool<'static>,
+    frames: RunFrames,
+    scopes: crate::PreparedScopePool<Error>,
+    execution: crate::PreparedScopedExecution<Error>,
+    children: crate::PreparedScopePool<Error>,
+    panics: PreparedPanicPool,
+    bodies: StreamBodyMemory<Item, Error>,
+    one_child: StreamBodyMemory<Item, Error>,
+    two_bodies: StreamBodyMemory<Item, Error>,
+    output: crate::PreparedChunkPool<Item>,
+    storage: EffectConstruction<Environment, Error>,
+    environment: Arc<Environment>,
+}
+
+fn prepare_body_fixture() -> Result<BodyFixture, MemoryError> {
     /// Selected region providing both suspended body and runtime fixture storage.
     const REGION: RegionId = RegionId(187);
     let bytes = Bytes::new(32 * 1024 * 1024);
@@ -180,7 +195,7 @@ fn production_bodies_preflight_and_keep_suspended_locals_in_selected_storage()
         },
     )?;
     let body_layout =
-        Layout::from_size_align(131072, 64).map_err(|_| MemoryError::InvalidLayout)?;
+        Layout::from_size_align(131_072, 64).map_err(|_| MemoryError::InvalidLayout)?;
     let bodies = StreamBodyMemory::prepare(
         &memory,
         REGION,
@@ -221,111 +236,146 @@ fn production_bodies_preflight_and_keep_suspended_locals_in_selected_storage()
     let environment = Arc::new(Environment {
         cancellation: cancellations.reserve()?,
     });
-    let _memory = memory.seal();
-    FACTORIES.store(0, Ordering::Relaxed);
-    LOCALS.store(0, Ordering::Relaxed);
-    ITEMS.store(0, Ordering::Relaxed);
-    ORDER.store(0, Ordering::Relaxed);
-    ERROR_DROPS.store(0, Ordering::Relaxed);
+    let sealed = memory.seal();
+    Ok(BodyFixture {
+        _memory: sealed,
+        work,
+        cleanup_work,
+        frames,
+        scopes,
+        execution,
+        children,
+        panics,
+        bodies,
+        one_child,
+        two_bodies,
+        output,
+        storage,
+        environment,
+    })
+}
+
+fn assert_body_no_slot_refusal<A: Send + 'static>(
+    program: &Effect<A, Error, Environment>,
+    f: &BodyFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (outcome, allocations) =
+        crate::telemetry::counted_test_allocations(|| drive(program, &f.environment, &f.frames));
+    assert_eq!(allocations, 0);
+    assert!(matches!(
+        outcome?,
+        Exit::Fail(Error::Memory(MemoryError::NoSlot))
+    ));
+    assert_eq!(FACTORIES.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+fn check_basic_body_runs(f: &BodyFixture) -> Result<(), Box<dyn std::error::Error>> {
     let ((source, program), allocations) = crate::telemetry::counted_test_allocations(|| {
-        let source = basic(&storage, &bodies);
-        let program = crate::stream! { collect; stream: &source, storage: &storage, execution: &execution, output: &output, limit: None, };
+        let source = basic(&f.storage, &f.bodies);
+        let program = crate::stream! { collect; stream: &source, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
         (source, program)
     });
     assert_eq!(allocations, 0);
     assert_eq!(FACTORIES.load(Ordering::Relaxed), 0);
-    let held = bodies.bodies.reserve::<()>()?;
-    let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &environment, &frames));
-    assert_eq!(allocations, 0);
-    assert!(matches!(
-        outcome,
-        Exit::Fail(Error::Memory(MemoryError::NoSlot))
-    ));
-    assert_eq!(FACTORIES.load(Ordering::Relaxed), 0);
+    let held = f.bodies.bodies.reserve::<()>()?;
+    assert_body_no_slot_refusal(&program, f)?;
     drop(held);
-    let held = panics.try_reserve_group::<32>()?;
+    let held = f.panics.try_reserve_group::<32>()?;
     assert!(held.iter().all(Option::is_some));
-    let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &environment, &frames));
-    assert_eq!(allocations, 0);
-    assert!(matches!(
-        outcome,
-        Exit::Fail(Error::Memory(MemoryError::NoSlot))
-    ));
-    assert_eq!(FACTORIES.load(Ordering::Relaxed), 0);
+    assert_body_no_slot_refusal(&program, f)?;
     drop(held);
     for expected in 1..=2 {
-        let (outcome, allocations) =
-            crate::telemetry::counted_test_allocations(|| drive(&program, &environment, &frames));
+        let (outcome, allocations) = crate::telemetry::counted_test_allocations(|| {
+            drive(&program, &f.environment, &f.frames)
+        });
         assert_eq!(allocations, 0);
-        let values = success(outcome);
+        let values = success(outcome?)?;
         assert_eq!(values.len(), 2);
-        assert_eq!(values[0].0.get(), 1);
-        assert_eq!(values[1].0.get(), 2);
+        assert_eq!(values.first().ok_or("missing first value")?.0.get(), 1);
+        assert_eq!(values.get(1).ok_or("missing second value")?.0.get(), 2);
         assert_eq!(FACTORIES.load(Ordering::Relaxed), expected);
         assert_eq!(LOCALS.load(Ordering::Relaxed), expected);
         drop(values);
         assert_eq!(ITEMS.load(Ordering::Relaxed), expected * 2);
-        assert_eq!(bodies.bodies.active(), 0);
-        assert_eq!(bodies.emissions.active(), 0);
-        assert_eq!(scopes.active(), 0);
-        assert_eq!(children.active(), 0);
-        assert_eq!(work.active(), 0);
-        assert_eq!(cleanup_work.active(), 0);
+        assert_eq!(f.bodies.bodies.active(), 0);
+        assert_eq!(f.bodies.emissions.active(), 0);
+        assert_eq!(f.scopes.active(), 0);
+        assert_eq!(f.children.active(), 0);
+        assert_eq!(f.work.active(), 0);
+        assert_eq!(f.cleanup_work.active(), 0);
     }
     drop(program);
     drop(source);
-    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &storage, memory: &bodies, body: {
+    Ok(())
+}
+
+fn check_yield_error_and_panic_bodies(f: &BodyFixture) -> Result<(), Box<dyn std::error::Error>> {
+    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &f.storage, memory: &f.bodies, body: {
         for value in 1..=2 { yield Item(Cell::new(value)); }
     }, };
-    let program = crate::stream! { collect; stream: &source, storage: &storage, execution: &execution, output: &output, limit: None, };
+    let program = crate::stream! { collect; stream: &source, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
     let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &environment, &frames));
+        crate::telemetry::counted_test_allocations(|| drive(&program, &f.environment, &f.frames));
     assert_eq!(allocations, 0);
-    let values = success(outcome);
+    let values = success(outcome?)?;
     assert_eq!(values.len(), 2);
-    assert_eq!(values[0].0.get(), 1);
-    assert_eq!(values[1].0.get(), 2);
+    assert_eq!(values.first().ok_or("missing first value")?.0.get(), 1);
+    assert_eq!(values.get(1).ok_or("missing second value")?.0.get(), 2);
     drop(values);
     drop(program);
     drop(source);
-    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &storage, memory: &bodies,
+    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &f.storage, memory: &f.bodies,
     factory: |_context| async { Err(Exit::Fail(Error::User(Cell::new(7)))) }, };
-    let program = crate::stream! { collect; stream: &source, storage: &storage, execution: &execution, output: &output, limit: None, };
-    let outcome = drive(&program, &environment, &frames);
+    let program = crate::stream! { collect; stream: &source, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
+    let outcome = drive(&program, &f.environment, &f.frames)?;
     assert!(matches!(&outcome, Exit::Fail(Error::User(value)) if value.get() == 7));
     assert_eq!(ERROR_DROPS.load(Ordering::Relaxed), 0);
     drop(outcome);
     assert_eq!(ERROR_DROPS.load(Ordering::Relaxed), 1);
     drop(program);
     drop(source);
-    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &storage, memory: &bodies,
-    factory: |_context| -> std::future::Ready<Result<(), Exit<(), Error>>> { panic!("bounded producer factory diagnostic") }, };
-    let program = crate::stream! { collect; stream: &source, storage: &storage, execution: &execution, output: &output, limit: None, };
-    let outcome = drive(&program, &environment, &frames);
+    let source: Stream<Item, Error, Environment> = crate::stream! { body; storage: &f.storage, memory: &f.bodies,
+    factory: |_context| -> std::future::Ready<Result<(), Exit<(), Error>>> { std::panic::resume_unwind(Box::new("bounded producer factory diagnostic")) }, };
+    let program = crate::stream! { collect; stream: &source, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
+    let outcome = drive(&program, &f.environment, &f.frames)?;
     assert!(
         matches!(&outcome, Exit::Die(defect) if defect.message().contains("bounded producer factory diagnostic"))
     );
     drop(outcome);
     drop(program);
     drop(source);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(work.active(), 0);
-    assert_eq!(cleanup_work.active(), 0);
-    interleaving::verify(
-        &storage,
-        &bodies,
-        &one_child,
-        &two_bodies,
-        &scopes,
-        &execution,
-        &output,
-        &environment,
-        &frames,
-    )?;
-    assert_eq!(work.active(), 0);
-    assert_eq!(cleanup_work.active(), 0);
+    Ok(())
+}
+
+#[test]
+/// Checks cold refusal, pinned local destruction, and append interleavings on selected storage.
+fn production_bodies_preflight_and_keep_suspended_locals_in_selected_storage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = prepare_body_fixture()?;
+    FACTORIES.store(0, Ordering::Relaxed);
+    LOCALS.store(0, Ordering::Relaxed);
+    ITEMS.store(0, Ordering::Relaxed);
+    ORDER.store(0, Ordering::Relaxed);
+    ERROR_DROPS.store(0, Ordering::Relaxed);
+    check_basic_body_runs(&f)?;
+    check_yield_error_and_panic_bodies(&f)?;
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.work.active(), 0);
+    assert_eq!(f.cleanup_work.active(), 0);
+    interleaving::verify(&interleaving::InterleavingFixture {
+        storage: &f.storage,
+        bodies: &f.bodies,
+        one_child: &f.one_child,
+        two_bodies: &f.two_bodies,
+        scopes: &f.scopes,
+        execution: &f.execution,
+        output: &f.output,
+        environment: &f.environment,
+        frames: &f.frames,
+    })?;
+    assert_eq!(f.work.active(), 0);
+    assert_eq!(f.cleanup_work.active(), 0);
     Ok(())
 }
 #[path = "interleaving_tests.rs"]

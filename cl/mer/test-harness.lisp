@@ -62,11 +62,8 @@
                                  (%register-app-routes-and-pipeline! rt-raw app-spec route-id->name)
                                  (bootstrap-app-web-runtime! rt-raw app-spec)
                                  (bootstrap-app-cms-runtime! rt-handle cancel-tok app-spec))
-                 :env-fn (lambda (rt-handle _rt-raw sched cancel-tok)
-                           (declare (ignore _rt-raw))
-                           (let ((tcfg (mer-app-spec-telemetry-config app-spec)))
-                             (when (and tcfg (getf tcfg :trace-event-ring))
-                               (effect-internal:scheduler-set-trace-fibers sched t)))
+                 :env-fn (lambda (rt-handle _rt-raw _sched cancel-tok)
+                           (declare (ignore _rt-raw _sched))
                            (setf live-router
                                  (or router
                                      (mer:compile-app-router

@@ -12,7 +12,8 @@ use effect::{
 };
 use effect_otel::{
     BorrowedProviders, LatencyUnit, LogRouting, MetricDefinition, MetricPolicy,
-    NativeInstrumentKind, OtelBackend, OtelContext, OtelMetricRecorder, Redaction,
+    NativeInstrumentKind, OtelBackend, OtelBackendConfig, OtelContext, OtelMetricRecorder,
+    Redaction,
 };
 use effect_tokio::{TokioBlocking, TokioClock, TokioProviders, TokioTasks};
 use std::num::NonZeroUsize;
@@ -149,19 +150,19 @@ impl Environment {
         let storage =
             effect_otel::TracingStorage::prepare(controls, memory, region, capacity.active_spans)
                 .map_err(|error| error.to_string())?;
-        let otel = OtelBackend::new(
+        let otel = OtelBackend::new(OtelBackendConfig {
             dispatch,
-            &effect_otel::OtelBackendStorage {
+            storage: &effect_otel::OtelBackendStorage {
                 tracing: &storage,
                 controls,
             },
             diagnostics,
             providers,
-            OtelContext::default(),
+            context: OtelContext::default(),
             redaction,
             metrics,
-            effect_otel::Level::INFO,
-        )
+            span_level: effect_otel::Level::INFO,
+        })
         .map_err(|error| error.to_string())?;
         let tracer = otel.tracer().map_err(|error| error.to_string())?;
         let otel = effect::memory::RegionalOwner::try_new_in(

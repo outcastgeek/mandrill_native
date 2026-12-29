@@ -18,7 +18,7 @@ pub struct StreamMemory<A: Send + 'static, E: Send + 'static> {
     /// Prepared scoped execution authority for source and sink cleanup.
     pub execution: PreparedScopedExecution<E>,
     /// Scope pool retained for the lifetime of stream fixture operations.
-    pub _scopes: effect::PreparedScopePool<E>,
+    pub scopes: effect::PreparedScopePool<E>,
     /// Prepared output chunk quota shared by stream consumers.
     pub output: PreparedChunkPool<A>,
     _memory: Memory<'static>,
@@ -66,7 +66,7 @@ impl<A: Send + 'static, E: Send + 'static> StreamMemory<A, E> {
             recipes,
             frames,
             execution,
-            _scopes: scopes,
+            scopes,
             output,
             _memory: memory.seal(),
         })

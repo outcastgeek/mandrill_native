@@ -7,7 +7,7 @@ use crate::engines_a::{exact_payload_demand, prepare_engine_region};
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, u64_to_i64_sat};
 use core::fmt::Write as _;
 use effect::cluster::{
     AcceptancePolicy, ActivationId, ActivationOutcome, ActivationPhase, ClusterActivationStore,
@@ -23,10 +23,11 @@ use effect::encoding::FramePolicy;
 use effect::memory::{Bytes, Memory, MemoryError, RegionId};
 use effect::rpc::{OperationId, RpcEnvelopePolicy, RpcVersion};
 use effect::{
-    Effect, Exit, KeyDomain, KeyNamespace, KeySegment, ParseLimits, StableKey, UtcMillis, cluster,
-    effect_provide_some, effect_sync, effect_try_future, entity, entity_resource, json_string,
-    rpc_operation,
+    Effect, Exit, KeyDomain, KeyNamespace, KeySegment, LogLevel, ParseLimits, StableKey, UtcMillis,
+    cluster, effect_provide_some, effect_sync, effect_try_future, entity, entity_resource,
+    json_string, rpc_operation,
 };
+use effect_tracing::SinkFieldValue;
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -418,10 +419,22 @@ impl ClusterHandle {
                 )?;
                 Ok(renewed.owner.generation.value().get())
             }
-            ActivationOutcome::Busy(_) => Err((
-                MandrillStatus::Conflict,
-                "cluster entity currently leased by another active owner",
-            )),
+            ActivationOutcome::Busy(_) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::cluster",
+                    "cluster.lease.fenced",
+                    &[
+                        ("entity_type", SinkFieldValue::Str(entity_type)),
+                        ("generation", SinkFieldValue::I64(0_i64)),
+                        ("reason", SinkFieldValue::Str("busy")),
+                    ],
+                );
+                Err((
+                    MandrillStatus::Conflict,
+                    "cluster entity currently leased by another active owner",
+                ))
+            }
         }
     }
 
@@ -473,6 +486,22 @@ impl ClusterHandle {
             || status.lease.owner.generation != req_gen
             || now >= status.lease.lease_until
         {
+            let gen_val = req_gen.value().get();
+            let reason = if now >= status.lease.lease_until {
+                "lease_expired"
+            } else {
+                "stale_generation"
+            };
+            rt.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect::cluster",
+                "cluster.lease.fenced",
+                &[
+                    ("entity_type", SinkFieldValue::Str(address.entity_type.as_str())),
+                    ("generation", SinkFieldValue::I64(u64_to_i64_sat(gen_val))),
+                    ("reason", SinkFieldValue::Str(reason)),
+                ],
+            );
             return Err((
                 MandrillStatus::Conflict,
                 "cluster dispatch fenced: stale generation or expired lease",

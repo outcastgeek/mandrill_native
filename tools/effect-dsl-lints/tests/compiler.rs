@@ -155,12 +155,11 @@ fn cargo_artifacts(output: &str, manifest: &Path) -> io::Result<(PathBuf, Vec<Pa
                 && path
                     .extension()
                     .is_some_and(|extension| extension == "rmeta")
+                && artifact.replace(path.to_path_buf()).is_some()
             {
-                if artifact.replace(path.to_path_buf()).is_some() {
-                    return Err(io::Error::other(
-                        "Cargo reported ambiguous Effect library metadata",
-                    ));
-                }
+                return Err(io::Error::other(
+                    "Cargo reported ambiguous Effect library metadata",
+                ));
             }
         }
     }
@@ -494,13 +493,20 @@ fn main() {
             vec! { 1u8, 2u8 }
         };
         let _ = fx::AtomicRef::new(1u8);
-        let _ = fx::SynchronizedRef::new(String::from("ordinary state"));
-        let state = fx::SynchronizedRef::new(String::from("native transition"));
-        let _: fx::Effect<usize, ()> = effect_ref! {
-            synchronized_pure;
-            reference: state,
-            modify: |old| (old.len(), old.as_ref().clone()),
-            on_error: |_| (),
+        let _sync_ref_check = |storage: &fx::EffectConstruction<(), ()>,
+                               execution: &fx::PreparedScopedExecution<()>,
+                               mem: &fx::SynchronizedRefMemory<String>| {
+            let _ = fx::SynchronizedRef::new(String::from("ordinary state"), mem);
+            if let Ok(state) = fx::SynchronizedRef::new(String::from("native transition"), mem) {
+                let _: fx::Effect<usize, ()> = effect_ref! {
+                    synchronized_pure;
+                    reference: state,
+                    storage: storage,
+                    execution: execution,
+                    modify: |old| (old.len(), old.as_ref().clone()),
+                    on_error: |_| (),
+                };
+            }
         };
         let _: fx::ResourceBinding<String, ()> = effect_using! {
             binding;
@@ -1190,7 +1196,8 @@ fn command_line_options_cannot_weaken_construction_enforcement() -> io::Result<(
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(
             diagnostics.contains("manual DSL construction through")
-                || diagnostics.contains("compiler flags cannot weaken manual_dsl_construction"),
+                || diagnostics.contains("compiler flags cannot weaken manual_dsl_construction")
+                || diagnostics.contains("compiler flags cannot weaken effect-dsl-lints Forbid rules"),
             "{diagnostics}"
         );
         let response = env::temp_dir().join(format!(
@@ -1210,7 +1217,8 @@ fn command_line_options_cannot_weaken_construction_enforcement() -> io::Result<(
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(
             diagnostics.contains("manual DSL construction through")
-                || diagnostics.contains("compiler flags cannot weaken manual_dsl_construction"),
+                || diagnostics.contains("compiler flags cannot weaken manual_dsl_construction")
+                || diagnostics.contains("compiler flags cannot weaken effect-dsl-lints Forbid rules"),
             "{diagnostics}"
         );
     }
@@ -1706,7 +1714,7 @@ fn main() {}
 fn bridge_boundary_forbid_lints_reject_reinventions_and_unframed_runs() -> io::Result<()> {
     let valid = compile_crate(
         r#"
-use fx::memory::{Bytes, MemoryPlan, MetadataLock, Partition, RegionId, RunFrames};
+use fx::memory::{Bytes, MetadataLock, Partition, RegionId, RunFrames};
 use fx::{Effect, effect, effect_drop_guard, effect_sync};
 use std::alloc::Layout;
 use std::sync::Arc;
@@ -1729,7 +1737,7 @@ fn clean_bridge_code(frames: RunFrames) -> impl core::future::Future<Output = fx
 }
 
 fn main() {
-    let _ = (Bytes::new(0), Layout::new::<u8>(), RegionId::named("r"), MemoryPlan::new, Partition { id: RegionId::named("r"), capacity: Bytes::new(0) });
+    let _ = (Bytes::new(0), Layout::new::<u8>(), RegionId::named("r"), Partition { id: RegionId::named("r"), capacity: Bytes::new(0) });
 }
 "#,
         "mandrill_runtime",
@@ -1794,6 +1802,606 @@ fn main() { let _ = bad; }
         assert!(
             stderr.contains(expected_diag),
             "forbidden bridge pattern ({label}) failed with unexpected diagnostic (expected {expected_diag:?}):\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Verify `BRIDGE_SIDECAR_OBSERVABILITY_HOOK` (`Level::Forbid`) rejects sidecar observability
+/// names, structural callback signatures (`LogLevel`, `tracing::Level`, `(&str, u64, u64, u64)`),
+/// direct imperative `OtelBackend` / `FilterLogSink` emitters outside `c_api_otel` / `otel`,
+/// raw tracing/log/span emission inside `ffi`, direct `StandardConsole::write` outside
+/// `c_api_memory`, and empty no-op `ProviderDiagnosticSinkLease::deliver` impls, while
+/// permitting legitimate domain callbacks, allowlisted modules, and real diagnostic delivery.
+#[test]
+fn bridge_sidecar_observability_hook_forbid_lint_enforces_rules() -> io::Result<()> {
+    let valid = compile_crate(
+        r#"
+use fx::memory::MetadataLock;
+use fx::prepared_provider::{ProviderDiagnostic, ProviderDiagnosticSinkLease};
+use fx::{Console, ConsoleChannel, StandardConsole};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub trait WebRequestHooks: Send + Sync + 'static {
+    fn on_request(&self);
+}
+
+pub trait HtmlTextWriter: Send + Sync + 'static {
+    fn write_text(&self, s: &str);
+}
+
+struct LiveCache;
+type PreparedCpuJob = Box<dyn FnOnce(u64) -> u64 + Send>;
+
+struct DomainState<F: core::future::Future> {
+    web_hooks: MetadataLock<Option<Arc<dyn WebRequestHooks>>>,
+    html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
+    cache: MetadataLock<Option<LiveCache>>,
+    map: fn(F::Output) -> u8,
+    job: Option<PreparedCpuJob>,
+}
+
+pub struct OtelBackend;
+impl OtelBackend {
+    pub fn emit_correlated_log(&self) {}
+    pub fn emit_structured_log_prepared(&self) {}
+}
+
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn record_event(&self) {}
+    pub fn record_span_open(&self) {}
+    pub fn record_span_record(&self) {}
+    pub fn record_span_event(&self) {}
+    pub fn record_span_close(&self) {}
+}
+
+mod c_api_otel {
+    pub fn ingest(b: &crate::OtelBackend, s: &crate::FilterLogSink) {
+        b.emit_correlated_log();
+        b.emit_structured_log_prepared();
+        s.record_event();
+        s.record_span_open();
+    }
+}
+
+mod otel {
+    pub fn wire(b: &crate::OtelBackend, s: &crate::FilterLogSink) {
+        b.emit_correlated_log();
+        s.record_span_record();
+        s.record_span_event();
+        s.record_span_close();
+    }
+}
+
+mod c_api_memory {
+    use fx::{Console, ConsoleChannel, StandardConsole};
+    pub fn write_console() {
+        let _ = StandardConsole.write(ConsoleChannel::Error, "allowlisted");
+    }
+}
+
+struct RealDiagSink {
+    delivered: Arc<AtomicU64>,
+}
+
+unsafe impl ProviderDiagnosticSinkLease for RealDiagSink {
+    const CONTRACT: &'static str = "real diagnostic sink";
+
+    fn deliver(self, _event: ProviderDiagnostic) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn subsystem_log() {}
+}
+
+fn main() {
+    let _ = (c_api_otel::ingest, otel::wire, c_api_memory::write_console);
+    let _ = (StandardConsole, ConsoleChannel::Output);
+    let _ = RealDiagSink {
+        delivered: Arc::new(AtomicU64::new(0)),
+    };
+    let _ = core::mem::size_of::<DomainState<core::future::Ready<u8>>>();
+}
+"#,
+        "mandrill_runtime",
+    )?;
+    assert!(
+        valid.status.success(),
+        "valid observability and domain callbacks unexpectedly rejected:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    let expected_help = "Otel::span_in";
+    for (label, crate_name, body, expected_diag) in [
+        (
+            "banned field name subsystem_log",
+            "mandrill_runtime",
+            "struct State { subsystem_log: u8 } fn main() { let _ = State { subsystem_log: 1 }; }",
+            "sidecar observability field `subsystem_log`",
+        ),
+        (
+            "banned type alias RingTraceEmitter",
+            "mandrill_runtime",
+            "type RingTraceEmitter = u8; fn main() { let _: RingTraceEmitter = 0; }",
+            "sidecar observability item `RingTraceEmitter`",
+        ),
+        (
+            "banned prefix fn emit_target_*",
+            "mandrill_runtime",
+            "fn emit_target_sql() {} fn main() { emit_target_sql(); }",
+            "sidecar observability item `emit_target_sql`",
+        ),
+        (
+            "banned name with #[allow] cannot bypass Forbid",
+            "mandrill_runtime",
+            "#[allow(bridge_sidecar_observability_hook)] fn refresh_active_trace_ids() {} fn main() {}",
+            "bridge_sidecar_observability_hook",
+        ),
+        (
+            "banned name in sibling bridge crate asgi_server",
+            "asgi_server",
+            "fn emit_subsystem_log() {} fn main() {}",
+            "sidecar observability item `emit_subsystem_log`",
+        ),
+        (
+            "structural dyn Fn(tracing::Level, &str, &str) inside MetadataLock",
+            "mandrill_runtime",
+            r#"
+mod tracing {
+    pub struct Level;
+}
+use fx::memory::MetadataLock;
+use std::sync::Arc;
+use tracing::Level;
+struct State {
+    hook: MetadataLock<Option<Arc<dyn Fn(Level, &str, &str) + Send + Sync>>>,
+}
+fn main() { let _ = core::mem::size_of::<State>(); }
+"#,
+            "must not store sidecar observability callback type",
+        ),
+        (
+            "structural fn(fx::LogLevel, &str) alias",
+            "mandrill_runtime",
+            "type Hidden = fn(fx::LogLevel, &str); fn main() { let _ = core::mem::size_of::<Hidden>(); }",
+            "must not store sidecar observability callback type",
+        ),
+        (
+            "structural dyn Fn(&str, u64, u64, u64) alias",
+            "mandrill_runtime",
+            "use std::sync::Arc; type Hidden = Arc<dyn Fn(&str, u64, u64, u64) + Send + Sync>; fn main() { let _ = core::mem::size_of::<Hidden>(); }",
+            "must not store sidecar observability callback type",
+        ),
+        (
+            "direct OtelBackend::emit_correlated_log outside c_api_otel/otel",
+            "mandrill_runtime",
+            r#"
+pub struct OtelBackend;
+impl OtelBackend { pub fn emit_correlated_log(&self) {} }
+mod sql {
+    pub fn bad(b: &crate::OtelBackend) { b.emit_correlated_log(); }
+}
+fn main() { let _ = sql::bad; }
+"#,
+            "direct imperative observability emitter",
+        ),
+        (
+            "direct FilterLogSink::record_event outside c_api_otel/otel",
+            "mandrill_runtime",
+            r#"
+pub struct FilterLogSink;
+impl FilterLogSink { pub fn record_event(&self) {} }
+mod http {
+    pub fn bad(s: &crate::FilterLogSink) { s.record_event(); }
+}
+fn main() { let _ = http::bad; }
+"#,
+            "direct imperative observability emitter",
+        ),
+        (
+            "Otel::span inside ffi",
+            "mandrill_runtime",
+            r#"
+pub struct Otel;
+impl Otel { pub fn span() {} }
+mod ffi {
+    pub fn bad() { crate::Otel::span(); }
+}
+fn main() { ffi::bad(); }
+"#,
+            "inside `ffi`",
+        ),
+        (
+            "Effect::log inside ffi",
+            "mandrill_runtime",
+            r#"
+struct LogEnv;
+impl fx::HasLogger for LogEnv {
+    fn logger(&self) -> &fx::Logger {
+        unimplemented!()
+    }
+}
+mod ffi {
+    pub fn bad() {
+        let _: fx::Effect<(), (), crate::LogEnv> = fx::Effect::log(fx::LogLevel::Info, "no");
+    }
+}
+fn main() { let _ = ffi::bad; }
+"#,
+            "inside `ffi`",
+        ),
+        (
+            "direct StandardConsole::write outside c_api_memory",
+            "mandrill_runtime",
+            r#"
+mod otel {
+    use fx::{Console, ConsoleChannel, StandardConsole};
+    pub fn bad() { let _ = StandardConsole.write(ConsoleChannel::Error, "no"); }
+}
+fn main() { otel::bad(); }
+"#,
+            "called `StandardConsole` write",
+        ),
+        (
+            "empty no-op ProviderDiagnosticSinkLease::deliver",
+            "mandrill_runtime",
+            r#"
+use fx::prepared_provider::{ProviderDiagnostic, ProviderDiagnosticSinkLease};
+struct NoopSink;
+unsafe impl ProviderDiagnosticSinkLease for NoopSink {
+    const CONTRACT: &'static str = "noop";
+    fn deliver(self, _event: ProviderDiagnostic) {}
+}
+fn main() { let _ = NoopSink; }
+"#,
+            "ProviderDiagnosticSinkLease::deliver",
+        ),
+        (
+            "let-discard no-op ProviderDiagnosticSinkLease::deliver",
+            "mandrill_runtime",
+            r#"
+use fx::prepared_provider::{ProviderDiagnostic, ProviderDiagnosticSinkLease};
+struct DiscardSink;
+unsafe impl ProviderDiagnosticSinkLease for DiscardSink {
+    const CONTRACT: &'static str = "discard";
+    fn deliver(self, event: ProviderDiagnostic) { let _ = event; }
+}
+fn main() { let _ = DiscardSink; }
+"#,
+            "ProviderDiagnosticSinkLease::deliver",
+        ),
+    ] {
+        let result = compile_crate(body, crate_name)?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "forbidden observability pattern ({label}) unexpectedly compiled:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_diag),
+            "forbidden observability pattern ({label}) failed with unexpected diagnostic (expected {expected_diag:?}):\n{stderr}"
+        );
+        if !label.contains("#[allow]") {
+            assert!(
+                stderr.contains(expected_help),
+                "forbidden observability pattern ({label}) missing Effect-native help ({expected_help:?}):\n{stderr}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify `BRIDGE_BYPASS_API` (`Level::Forbid`) rejects manual `Waker::from` / `std::task::Wake`
+/// spin-poll side-runners (`SyncWake`, `TelemetrySyncWake`), direct `Otel::event_with_in`, and
+/// ordinary `OtelMetricRecorder::new` inside `mandrill_runtime`, while permitting
+/// `OtelMetricRecorder::new_prepared`.
+#[test]
+fn bridge_mandrill_runtime_forbids_manual_wakers_event_with_in_and_ordinary_metric_recorder()
+-> io::Result<()> {
+    let valid = compile_crate(
+        r#"
+pub struct OtelMetricRecorder;
+impl OtelMetricRecorder {
+    pub fn new_prepared() -> Self { Self }
+}
+fn main() {
+    let _ = OtelMetricRecorder::new_prepared();
+}
+"#,
+        "mandrill_runtime",
+    )?;
+    assert!(
+        valid.status.success(),
+        "valid OtelMetricRecorder::new_prepared unexpectedly rejected:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    for (label, body, expected_diag, expected_help) in [
+        (
+            "SyncWake struct in mandrill_runtime",
+            "struct SyncWake(std::sync::atomic::AtomicBool); fn main() { let _ = SyncWake(std::sync::atomic::AtomicBool::new(false)); }",
+            "must not define manual spin-poll waker `SyncWake`",
+            "Waker::from",
+        ),
+        (
+            "TelemetrySyncWake struct in mandrill_runtime",
+            "struct TelemetrySyncWake(std::sync::atomic::AtomicBool); fn main() { let _ = TelemetrySyncWake(std::sync::atomic::AtomicBool::new(false)); }",
+            "must not define manual spin-poll waker `TelemetrySyncWake`",
+            "Waker::from",
+        ),
+        (
+            "impl std::task::Wake in mandrill_runtime",
+            r#"
+use std::sync::Arc;
+struct CustomWake;
+impl std::task::Wake for CustomWake {
+    fn wake(self: Arc<Self>) {}
+}
+fn main() { let _ = CustomWake; }
+"#,
+            "manual spin-poll side-runners",
+            "std::task::Wake",
+        ),
+        (
+            "Waker::from in mandrill_runtime",
+            r#"
+use std::sync::Arc;
+use std::task::Waker;
+fn make<T: std::task::Wake + Send + Sync + 'static>(w: Arc<T>) -> Waker {
+    Waker::from(w)
+}
+fn main() {}
+"#,
+            "must not construct manual wakers via `Waker::from`",
+            "Waker::from",
+        ),
+        (
+            "Waker::from via generic Wake bound with #[allow] cannot bypass Forbid",
+            r#"
+use std::sync::Arc;
+use std::task::Waker;
+#[allow(bridge_bypass_api)]
+fn make<T: std::task::Wake + Send + Sync + 'static>(w: Arc<T>) -> Waker {
+    Waker::from(w)
+}
+fn main() {}
+"#,
+            "bridge_bypass_api",
+            "",
+        ),
+        (
+            "manual Otel::event_with_in in mandrill_runtime",
+            r#"
+pub struct Otel;
+impl Otel {
+    pub fn event_with_in() {}
+}
+fn main() {
+    Otel::event_with_in();
+}
+"#,
+            "called `Otel::event_with_in` directly",
+            "otel! { event; ... }",
+        ),
+        (
+            "ordinary OtelMetricRecorder::new in mandrill_runtime",
+            r#"
+pub struct OtelMetricRecorder;
+impl OtelMetricRecorder {
+    pub fn new() -> Self { Self }
+    pub fn new_prepared() -> Self { Self }
+}
+fn main() {
+    let _ = OtelMetricRecorder::new();
+}
+"#,
+            "called ordinary `OtelMetricRecorder::new`",
+            "OtelMetricRecorder::new_prepared",
+        ),
+    ] {
+        let result = compile_crate(body, "mandrill_runtime")?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "forbidden mandrill_runtime pattern ({label}) unexpectedly compiled:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_diag),
+            "forbidden mandrill_runtime pattern ({label}) failed with unexpected diagnostic (expected {expected_diag:?}):\n{stderr}"
+        );
+        if !expected_help.is_empty() {
+            assert!(
+                stderr.contains(expected_help),
+                "forbidden mandrill_runtime pattern ({label}) missing help ({expected_help:?}):\n{stderr}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify `BRIDGE_BYPASS_API` (`Level::Forbid`) rejects ordinary `FilterLogSink::new`,
+/// ordinary `OtelBackend::new`, and direct `FilterLogSink::{record_structured_event,
+/// record_event_with_context}` inside `mandrill_runtime`, while permitting
+/// `FilterLogSink::prepare_in`, `OtelBackend::new_prepared`,
+/// `OtelBackend::emit_structured_log_borrowed`, and
+/// `OtelBackend::emit_correlated_log_with_fields`.
+#[test]
+fn bridge_mandrill_runtime_forbids_ordinary_sink_backend_and_direct_sink_event_writers()
+-> io::Result<()> {
+    let valid = compile_crate(
+        r#"
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn prepare_in() -> Self { Self }
+}
+
+pub struct OtelBackend;
+impl OtelBackend {
+    pub fn new_prepared() -> Self { Self }
+    pub fn emit_structured_log_borrowed(&self) {}
+    pub fn emit_correlated_log_with_fields(&self) {}
+}
+
+mod otel {
+    pub fn wire() {
+        let _sink = crate::FilterLogSink::prepare_in();
+        let backend = crate::OtelBackend::new_prepared();
+        backend.emit_structured_log_borrowed();
+        backend.emit_correlated_log_with_fields();
+    }
+}
+
+fn main() {
+    otel::wire();
+}
+"#,
+        "mandrill_runtime",
+    )?;
+    assert!(
+        valid.status.success(),
+        "valid prepared FilterLogSink/OtelBackend usage unexpectedly rejected:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    for (label, body, expected_diag, expected_help) in [
+        (
+            "ordinary FilterLogSink::new in mandrill_runtime",
+            r#"
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn new() -> Self { Self }
+}
+fn main() {
+    let _ = FilterLogSink::new();
+}
+"#,
+            "called ordinary `FilterLogSink::new`",
+            "FilterLogSink::prepare_in",
+        ),
+        (
+            "ordinary OtelBackend::new in mandrill_runtime",
+            r#"
+pub struct OtelBackend;
+impl OtelBackend {
+    pub fn new() -> Self { Self }
+}
+fn main() {
+    let _ = OtelBackend::new();
+}
+"#,
+            "called ordinary `OtelBackend::new`",
+            "OtelBackend::new_prepared",
+        ),
+        (
+            "direct FilterLogSink::record_structured_event in mandrill_runtime",
+            r#"
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn record_structured_event(&self) {}
+}
+mod otel {
+    pub fn bad(s: &crate::FilterLogSink) {
+        s.record_structured_event();
+    }
+}
+fn main() {
+    let _ = otel::bad;
+}
+"#,
+            "called direct `FilterLogSink::record_structured_event`",
+            "emit_structured_log_borrowed",
+        ),
+        (
+            "direct FilterLogSink::record_event_with_context in mandrill_runtime",
+            r#"
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn record_event_with_context(&self) {}
+}
+mod otel {
+    pub fn bad(s: &crate::FilterLogSink) {
+        s.record_event_with_context();
+    }
+}
+fn main() {
+    let _ = otel::bad;
+}
+"#,
+            "called direct `FilterLogSink::record_event_with_context`",
+            "emit_correlated_log_with_fields",
+        ),
+        (
+            "ordinary FilterLogSink::new with #[allow] cannot bypass Forbid",
+            r#"
+pub struct FilterLogSink;
+impl FilterLogSink {
+    pub fn new() -> Self { Self }
+}
+#[allow(bridge_bypass_api)]
+fn main() {
+    let _ = FilterLogSink::new();
+}
+"#,
+            "bridge_bypass_api",
+            "",
+        ),
+    ] {
+        let result = compile_crate(body, "mandrill_runtime")?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "forbidden mandrill_runtime observability bypass ({label}) unexpectedly compiled:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_diag),
+            "forbidden mandrill_runtime observability bypass ({label}) failed with unexpected diagnostic (expected {expected_diag:?}):\n{stderr}"
+        );
+        if !expected_help.is_empty() {
+            assert!(
+                stderr.contains(expected_help),
+                "forbidden mandrill_runtime observability bypass ({label}) missing help ({expected_help:?}):\n{stderr}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn otel_child_span_log_with_and_record_metric_require_macro() -> io::Result<()> {
+    for (label, call_expr) in [
+        ("Otel::child_span_in", "signals::Otel::child_span_in()"),
+        ("Otel::log_with_in", "signals::Otel::log_with_in()"),
+        ("Otel::record_metric_in", "signals::Otel::record_metric_in()"),
+    ] {
+        let src = format!(
+            r#"
+mod signals {{
+    pub struct Otel;
+    impl Otel {{
+        pub fn child_span_in() {{}}
+        pub fn log_with_in() {{}}
+        pub fn record_metric_in() {{}}
+    }}
+}}
+fn main() {{
+    {call_expr};
+}}
+"#
+        );
+        let result = compile_crate(&src, "effect_otel")?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "manual {label} unexpectedly compiled:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("manual DSL construction") && stderr.contains("otel!"),
+            "manual {label} failed with unexpected diagnostic:\n{stderr}"
         );
     }
     Ok(())

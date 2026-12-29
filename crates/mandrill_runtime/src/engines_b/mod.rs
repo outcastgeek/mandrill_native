@@ -22,9 +22,14 @@ use crate::engines_b_abi::{
 use crate::ffi::{BridgeResult, RegionalHandleTable};
 pub use crate::memory::exact_payload_demand as exact_region_demand;
 use crate::memory::prepare_subregion_with_alloc;
-use crate::runtime::MandrillRuntimeInner;
+use crate::runtime::{
+    MandrillRuntimeEnv, MandrillRuntimeInner, status_name, u64_to_i64_sat, usize_to_i64_sat,
+};
+use effect::LogLevel;
 use effect::memory::{MemoryPolicy, PreparedMemory, RegionAllocator, RegionId};
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::PartitionDemand;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -86,6 +91,7 @@ pub fn prepare_engine_region(
 
 /// Runtime-owned registry for opt-in Group B `crates/effect` engine handles.
 pub struct EnginesBState {
+    env: Arc<MandrillRuntimeEnv>,
     pub(crate) alloc: RegionAllocator<'static>,
     next_handle: AtomicU64,
     total_reserved_bytes: AtomicU64,
@@ -97,8 +103,9 @@ pub struct EnginesBState {
 impl EnginesBState {
     /// Construct an empty zero-cost Group B state (allocates 0 bytes).
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
+    pub const fn new(env: Arc<MandrillRuntimeEnv>, alloc: RegionAllocator<'static>) -> Self {
         Self {
+            env,
             alloc,
             next_handle: AtomicU64::new(1),
             total_reserved_bytes: AtomicU64::new(0),
@@ -229,11 +236,26 @@ impl EnginesBState {
         min_retained_seq: u64,
         has_permit: bool,
     ) -> BridgeResult<usize> {
-        self.eventlogs
+        let removed = self
+            .eventlogs
             .get_with(&handle, |live| {
                 live.compact(compact_up_to, min_retained_seq, has_permit)
             })
-            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?
+            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))??;
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect::eventlog",
+            "eventlog.compacted",
+            &[
+                ("handle", SinkFieldValue::I64(u64_to_i64_sat(handle))),
+                (
+                    "compact_up_to",
+                    SinkFieldValue::I64(u64_to_i64_sat(compact_up_to)),
+                ),
+                ("removed", SinkFieldValue::I64(usize_to_i64_sat(removed))),
+            ],
+        );
+        Ok(removed)
     }
 
     // -----------------------------------------------------------------------
@@ -299,9 +321,23 @@ impl EnginesBState {
         handle: u64,
         wire_bytes: &[u8],
     ) -> BridgeResult<(MandrillRpcEnvelopeMeta, Vec<u8>)> {
-        self.rpcs
+        let res = self
+            .rpcs
             .get_with(&handle, |live| live.decode_envelope(wire_bytes))
-            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?
+            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
+        if let Err((st, _)) = &res {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect::rpc",
+                "rpc.call.failed",
+                &[
+                    ("handle", SinkFieldValue::I64(u64_to_i64_sat(handle))),
+                    ("op", SinkFieldValue::Str("decode_envelope")),
+                    ("status", SinkFieldValue::Str(status_name(*st))),
+                ],
+            );
+        }
+        res
     }
 
     pub(crate) fn rpc_call_inprocess(
@@ -372,9 +408,21 @@ impl EnginesBState {
         key: &str,
         val: &[u8],
     ) -> BridgeResult<u64> {
-        self.reactivities
+        let rev = self
+            .reactivities
             .get_mut_with(&handle, |live| live.atom_set(key, val))
-            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))??;
+        self.env.otel_emit_borrowed(
+            LogLevel::Debug,
+            "effect::reactivity",
+            "reactivity.invalidation.propagated",
+            &[
+                ("handle", SinkFieldValue::I64(u64_to_i64_sat(handle))),
+                ("revision", SinkFieldValue::I64(u64_to_i64_sat(rev))),
+                ("kind", SinkFieldValue::Str("atom_set")),
+            ],
+        );
+        Ok(rev)
     }
 
     pub(crate) fn reactivity_atom_get(&self, handle: u64, key: &str) -> BridgeResult<(u64, Vec<u8>)> {
@@ -384,9 +432,21 @@ impl EnginesBState {
     }
 
     pub(crate) fn reactivity_invalidate(&self, handle: u64, key: &str) -> BridgeResult<u64> {
-        self.reactivities
+        let rev = self
+            .reactivities
             .get_with(&handle, |live| live.invalidate(key))
-            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))??;
+        self.env.otel_emit_borrowed(
+            LogLevel::Debug,
+            "effect::reactivity",
+            "reactivity.invalidation.propagated",
+            &[
+                ("handle", SinkFieldValue::I64(u64_to_i64_sat(handle))),
+                ("revision", SinkFieldValue::I64(u64_to_i64_sat(rev))),
+                ("kind", SinkFieldValue::Str("invalidate")),
+            ],
+        );
+        Ok(rev)
     }
 
     pub(crate) fn reactivity_hydrate(

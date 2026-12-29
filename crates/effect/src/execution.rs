@@ -205,6 +205,55 @@ impl Drop for ScheduledTask {
     }
 }
 
+/// Independently scheduled Effect tasks, supplied exclusively through R.
+///
+/// A provider must drive tasks independently, including synchronous callbacks
+/// on separate workers. It must declare/configure its actual worker and admission
+/// limits; a single-thread executor does not satisfy this capability. `spawn`
+/// must not poll user work inline or block awaiting it. Ok transfers execution
+/// ownership through settlement. Err rejects without polling, drops the task,
+/// and reports the infrastructure defect. Shutdown drops queued/running drivers
+/// so Effect can report loss, rather than leave an unresolved completion.
+///
+/// The `ScheduledTask` completion guard plus its scope provide ownership/loss
+/// observation; this contract is more than a fire-and-forget future submission.
+/// No runtime, pool, worker count, or admission policy is created by the core.
+pub trait TaskSpawner: Send + Sync + 'static {
+    /// # Parameters
+    /// - `task` (`ScheduledTask`): The task supplied to this operation.
+    ///
+    /// # Returns
+    /// Type: `Result<(), Defect>`.
+    ///
+    /// # Errors
+    /// Returns the provider's infrastructure defect if scheduling is refused. Rejection must drop the task without polling user work.
+    fn spawn(&self, task: ScheduledTask) -> Result<(), Defect>;
+}
+
+/// Only operations that schedule children require this environment capability.
+/// Providers may be concrete application types or public trait objects.
+pub trait HasTaskSpawner {
+    /// Task-spawning capability selected by this environment.
+    type Tasks: TaskSpawner + ?Sized;
+
+    /// # Returns
+    /// Type: `&Self::Tasks`.
+    fn task_spawner(&self) -> &Self::Tasks;
+}
+
+/// Environment capability used by [`crate::Effect::run_cancellable`].
+///
+/// Application services and execution providers are supplied through the same
+/// environment `R`. Implementing this trait does not require an executor,
+/// clock, or worker pool. Plain [`crate::Effect::run`] needs no such capability.
+pub trait HasCancellation {
+    /// The external request source for this run. Clones observe the same request.
+    ///
+    /// # Returns
+    /// Type: `&Cancellation`.
+    fn cancellation(&self) -> &Cancellation;
+}
+
 #[cfg(test)]
 mod failure_cleanup_tests {
     use super::*;
@@ -255,53 +304,4 @@ mod failure_cleanup_tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         assert_eq!(losses.load(Ordering::Relaxed), 1);
     }
-}
-
-/// Independently scheduled Effect tasks, supplied exclusively through R.
-///
-/// A provider must drive tasks independently, including synchronous callbacks
-/// on separate workers. It must declare/configure its actual worker and admission
-/// limits; a single-thread executor does not satisfy this capability. `spawn`
-/// must not poll user work inline or block awaiting it. Ok transfers execution
-/// ownership through settlement. Err rejects without polling, drops the task,
-/// and reports the infrastructure defect. Shutdown drops queued/running drivers
-/// so Effect can report loss, rather than leave an unresolved completion.
-///
-/// The `ScheduledTask` completion guard plus its scope provide ownership/loss
-/// observation; this contract is more than a fire-and-forget future submission.
-/// No runtime, pool, worker count, or admission policy is created by the core.
-pub trait TaskSpawner: Send + Sync + 'static {
-    /// # Parameters
-    /// - `task` (`ScheduledTask`): The task supplied to this operation.
-    ///
-    /// # Returns
-    /// Type: `Result<(), Defect>`.
-    ///
-    /// # Errors
-    /// Returns the provider's infrastructure defect if scheduling is refused. Rejection must drop the task without polling user work.
-    fn spawn(&self, task: ScheduledTask) -> Result<(), Defect>;
-}
-
-/// Only operations that schedule children require this environment capability.
-/// Providers may be concrete application types or public trait objects.
-pub trait HasTaskSpawner {
-    /// Task-spawning capability selected by this environment.
-    type Tasks: TaskSpawner + ?Sized;
-
-    /// # Returns
-    /// Type: `&Self::Tasks`.
-    fn task_spawner(&self) -> &Self::Tasks;
-}
-
-/// Environment capability used by [`crate::Effect::run_cancellable`].
-///
-/// Application services and execution providers are supplied through the same
-/// environment `R`. Implementing this trait does not require an executor,
-/// clock, or worker pool. Plain [`crate::Effect::run`] needs no such capability.
-pub trait HasCancellation {
-    /// The external request source for this run. Clones observe the same request.
-    ///
-    /// # Returns
-    /// Type: `&Cancellation`.
-    fn cancellation(&self) -> &Cancellation;
 }

@@ -9,7 +9,7 @@ use crate::engines_b_abi::{
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, RegionalMap, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, status_name};
 use core::fmt::Write as _;
 use effect::encoding::{FRAME_HEADER_LENGTH, FramePolicy};
 use effect::memory::{Buffer, Bytes, Memory, RegionAllocator, RegionId, SlotPool};
@@ -21,11 +21,12 @@ use effect::rpc::{
     RpcVersion,
 };
 use effect::{
-    Effect, JsonWriter, ParseLimits, PreparedJsonParserCapacity, PreparedJsonParserPool,
+    Effect, JsonWriter, LogLevel, ParseLimits, PreparedJsonParserCapacity, PreparedJsonParserPool,
     PreparedJsonValidationCapacity, PreparedJsonValidationPool, PreparedJsonValue,
     PreparedJsonWriterCapacity, PreparedJsonWriterPool, SchemaIssue, SchemaIssueKind,
     effect_try_future, rpc_operation,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::frame_pool_demand;
 use std::alloc::Layout;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -240,7 +241,21 @@ impl RpcCallSnapshot {
             },
             on_error: |err| map_client_error(&err),
         };
-        let reply = rt.run_sync_effect(&eff, "rpc call_inprocess")?;
+        let reply = match rt.run_sync_effect(&eff, "rpc call_inprocess") {
+            Ok(val) => val,
+            Err(err) => {
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect::rpc",
+                    "rpc.call.failed",
+                    &[
+                        ("op", SinkFieldValue::Str(op_name)),
+                        ("status", SinkFieldValue::Str(status_name(err.0))),
+                    ],
+                );
+                return Err(err);
+            }
+        };
         if is_hex {
             decode_hex(&reply).map_err(|st| (st, "rpc reply hex decode failed"))
         } else {

@@ -13,7 +13,8 @@ use crate::event_ring::StackFmt;
 use crate::ffi::BridgeResult;
 use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeInner;
-use effect::{JsonValue, memory_write};
+use effect::{JsonValue, LogLevel, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_cms::commands::{InputBytes, SubmitActionVM};
 use effect_cms::content::sanitize_html;
 use effect_cms::dashboards::{
@@ -325,7 +326,19 @@ pub fn render_list_page_with_data(
     };
     let opts = default_shell_options(csrf_field_name, csrf, &req, Arc::clone(&translator));
     let html = resource_list_page_content(ctx, &vm, &opts);
-    cms.wrap_layout(&title, &html)
+    let rendered = cms.wrap_layout(&title, &html)?;
+    let bytes_i64 = i64::try_from(rendered.len()).unwrap_or(i64::MAX);
+    cms.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::rendering",
+        "cms.render.completed",
+        &[
+            ("resource", SinkFieldValue::Str(kind)),
+            ("surface", SinkFieldValue::Str("list")),
+            ("bytes", SinkFieldValue::I64(bytes_i64)),
+        ],
+    );
+    Ok(rendered)
 }
 
 fn build_list_filters(

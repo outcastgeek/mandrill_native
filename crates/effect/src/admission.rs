@@ -580,29 +580,31 @@ mod tests {
         let admission =
             ProviderAdmission::prepare(&memory, region, AdmissionCapacity::Unbounded, 1)?;
         let _memory = memory.seal();
-        let accepted = admission.admit().unwrap();
-        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
+        let accepted = admission.admit().map_err(|_| MemoryError::NoSlot)?;
+        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
         let mut context = Context::from_waker(&waker);
 
-        let ((), allocations) = counted_test_allocations(|| {
+        let (result, allocations) = counted_test_allocations(|| -> Result<(), MemoryError> {
             {
-                let mut first = pin!(admission.try_stop().unwrap().wait());
-                let mut second = pin!(admission.try_stop().unwrap().wait());
+                let mut first = pin!(admission.try_stop().map_err(|_| MemoryError::Closed)?.wait());
+                let mut second = pin!(admission.try_stop().map_err(|_| MemoryError::Closed)?.wait());
                 assert!(first.as_mut().poll(&mut context).is_pending());
                 assert_eq!(
                     second.as_mut().poll(&mut context),
                     Poll::Ready(Err(MemoryError::NoSlot))
                 );
             }
-            let mut retry = pin!(admission.try_stop().unwrap().wait());
+            let mut retry = pin!(admission.try_stop().map_err(|_| MemoryError::Closed)?.wait());
             assert!(retry.as_mut().poll(&mut context).is_pending());
             admission.inner.notify_drained();
             assert!(retry.as_mut().poll(&mut context).is_pending());
             drop(accepted);
-            assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+            assert_eq!(wake_count.0.load(Ordering::SeqCst), 2);
             assert_eq!(retry.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+            Ok(())
         });
+        result?;
         assert_eq!(allocations, 0);
         Ok(())
     }
@@ -619,8 +621,8 @@ mod tests {
         let ((), allocations) = counted_test_allocations(|| settlement.set_permit(permit));
         assert_eq!(allocations, 0);
 
-        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
+        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
         let mut context = Context::from_waker(&waker);
         let mut drain = pin!(
             admission
@@ -632,10 +634,10 @@ mod tests {
         settlement.release();
         drop(unconsumed);
         assert_eq!(admission.active(), 0);
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(wake_count.0.load(Ordering::SeqCst), 0);
         assert!(drain.as_mut().poll(&mut context).is_pending());
         drop(driver);
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
         assert_eq!(drain.as_mut().poll(&mut context), Poll::Ready(Ok(())));
 
         let mut idle = pin!(

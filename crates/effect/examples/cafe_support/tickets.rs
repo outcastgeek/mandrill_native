@@ -29,6 +29,9 @@ pub enum TicketError {
     InvalidCups,
 }
 /// Encode the customer's complete input, without runtime metadata.
+///
+/// # Errors
+/// Returns a [`effect::Defect`] if the ticket schema cannot be constructed.
 pub fn ticket_codec() -> Result<PureCodec<Ticket, JsonValue>, effect::Defect> {
     schema! {
         struct Ticket { number: json_string(), customer: json_string(), cups: json_i64() }
@@ -37,6 +40,9 @@ pub fn ticket_codec() -> Result<PureCodec<Ticket, JsonValue>, effect::Defect> {
     .map_err(|error| effect::Defect::new(format!("ticket codec: {error:?}")))
 }
 /// Record the owned pickup result without requiring Clone.
+///
+/// # Errors
+/// Returns a [`effect::Defect`] if the pickup schema cannot be constructed.
 pub fn pickup_codec() -> Result<PureCodec<Pickup, JsonValue>, effect::Defect> {
     schema! {
         struct Pickup { number: json_string(), customer: json_string(), cups: json_i64() }
@@ -45,6 +51,9 @@ pub fn pickup_codec() -> Result<PureCodec<Pickup, JsonValue>, effect::Defect> {
     .map_err(|error| effect::Defect::new(format!("pickup codec: {error:?}")))
 }
 /// Preserve the domain error as a tagged record.
+///
+/// # Errors
+/// Returns a [`effect::Defect`] if the ticket error schema cannot be constructed.
 pub fn error_codec() -> Result<PureCodec<TicketError, JsonValue>, effect::Defect> {
     schema_enum! {
         enum TicketError { InvalidCups => "invalid-cups" }

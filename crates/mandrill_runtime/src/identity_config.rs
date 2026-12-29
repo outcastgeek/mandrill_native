@@ -4,9 +4,14 @@
 use crate::abi::{
     MandrillCookieSameSite, MandrillIdentityConfig, MandrillIdentityConfigV2, MandrillStatus,
 };
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, read_slice_utf8};
 use crate::http_helpers::cookie_get;
+use crate::runtime::MandrillRuntimeEnv;
 use crate::sql::is_conflict_in_chain;
+use crate::sql_telemetry::mandrill_status_code_str;
+use effect::{LogLevel, MetricKind, MetricValue, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_server_identity::IdentityError;
 use effect_server_identity::native::http::StatusCode;
 use effect_server_identity::native::identity::options::{
@@ -21,6 +26,7 @@ use effect_server_identity::presets::{
 };
 use effect_server_identity::store::records::RecordError;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 pub const DEFAULT_AUTH_COOKIE_NAME: &str = "mandrill_auth";
@@ -1088,4 +1094,283 @@ pub fn base64_url_decode(input: &str) -> Result<Vec<u8>, MandrillStatus> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Strictly Redacted Effect-Native OTel Helpers (`effect_server_identity::*`)
+// ---------------------------------------------------------------------------
+
+/// Compute a 64-bit FNV-1a hex hash of an identifier (NEVER logs raw emails/usernames/PII).
+#[must_use]
+pub fn redact_subject_hash(raw: &str) -> StackFmt<16> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for b in raw.trim().bytes() {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let mut buf = StackFmt::<16>::new();
+    let _ = memory_write! {
+        into: buf,
+        format: format_args!("{hash:016x}"),
+    };
+    buf
+}
+
+/// Truncate an opaque identifier or security stamp to at most 8 UTF-8 bytes
+/// (NEVER logs raw tokens, cookies, passwords, or full credentials).
+#[must_use]
+pub fn redact_opaque_id(raw: &str) -> StackFmt<8> {
+    let trimmed = raw.trim();
+    let mut buf = StackFmt::<8>::new();
+    if trimmed.is_empty() {
+        let _ = memory_write! {
+            into: buf,
+            format: format_args!("missing"),
+        };
+        return buf;
+    }
+    let mut end = trimmed.len().min(8);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = if end == 0 {
+        "missing"
+    } else {
+        trimmed.get(..end).unwrap_or("missing")
+    };
+    let _ = memory_write! {
+        into: buf,
+        format: format_args!("{slice}"),
+    };
+    buf
+}
+
+fn format_method_upper(method: &str) -> StackFmt<16> {
+    let mut buf = StackFmt::<16>::new();
+    for ch in method.trim().chars() {
+        let upper = ch.to_ascii_uppercase();
+        if memory_write! {
+            into: buf,
+            format: format_args!("{upper}"),
+        }
+        .is_err()
+        {
+            break;
+        }
+    }
+    buf
+}
+
+/// Emit `identity.capability.missing` (`WARN`) on target `effect_server_identity::capabilities`.
+pub fn log_identity_capability_missing(
+    env: &Arc<MandrillRuntimeEnv>,
+    capability: &'static str,
+    context: &'static str,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::capabilities",
+        "identity.capability.missing",
+        &[
+            ("capability", SinkFieldValue::Str(capability)),
+            ("context", SinkFieldValue::Str(context)),
+        ],
+    );
+}
+
+/// Emit `identity.csrf.rejected` (`WARN`) and increment `identity_csrf_rejections_total`.
+pub fn log_identity_csrf_rejected_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    reason: &'static str,
+    method: &str,
+) {
+    env.otel_record_metric_once(
+        "identity_csrf_rejections_total",
+        MetricKind::Counter,
+        &[("reason", reason)],
+        MetricValue::Counter(1),
+    );
+    let method_upper = format_method_upper(method);
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::authority",
+        "identity.csrf.rejected",
+        &[
+            ("reason", SinkFieldValue::Str(reason)),
+            ("method", SinkFieldValue::Str(method_upper.as_str())),
+        ],
+    );
+}
+
+/// Emit `identity.grant.stale` (`WARN`) and increment `identity_stale_grants_total`.
+pub fn log_identity_grant_stale_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    expected_stamp: &str,
+    actual_stamp: &str,
+    reason: &'static str,
+) {
+    env.otel_record_metric_once(
+        "identity_stale_grants_total",
+        MetricKind::Counter,
+        &[("reason", reason)],
+        MetricValue::Counter(1),
+    );
+    let expected = redact_opaque_id(expected_stamp);
+    let actual = redact_opaque_id(actual_stamp);
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::authority",
+        "identity.grant.stale",
+        &[
+            ("expected_stamp", SinkFieldValue::Str(expected.as_str())),
+            ("actual_stamp", SinkFieldValue::Str(actual.as_str())),
+            ("reason", SinkFieldValue::Str(reason)),
+        ],
+    );
+}
+
+/// Emit `identity.access.denied` (`WARN`, `status=403`) and increment `identity_rbac_denials_total`.
+pub fn log_identity_access_denied_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    reason: &'static str,
+    actor_id: &str,
+) {
+    env.otel_record_metric_once(
+        "identity_rbac_denials_total",
+        MetricKind::Counter,
+        &[("reason", reason)],
+        MetricValue::Counter(1),
+    );
+    let actor = redact_opaque_id(actor_id);
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::endpoints",
+        "identity.access.denied",
+        &[
+            ("status", SinkFieldValue::I64(403_i64)),
+            ("reason", SinkFieldValue::Str(reason)),
+            ("actor", SinkFieldValue::Str(actor.as_str())),
+        ],
+    );
+}
+
+/// Emit `identity.login.failed` (and `identity.login.locked` when locked) + Golden Signal metrics.
+pub fn log_identity_login_failed_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    subject_raw: &str,
+    reason: &'static str,
+    attempts: u32,
+    locked: bool,
+) {
+    env.otel_record_metric_once(
+        "identity_logins_total",
+        MetricKind::Counter,
+        &[("outcome", "failed"), ("reason", reason)],
+        MetricValue::Counter(1),
+    );
+    let subject_hash = redact_subject_hash(subject_raw);
+    if locked {
+        env.otel_record_metric_once(
+            "identity_lockouts_total",
+            MetricKind::Counter,
+            &[("reason", "account_locked")],
+            MetricValue::Counter(1),
+        );
+        env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_server_identity::workflows",
+            "identity.login.locked",
+            &[
+                ("subject_hash", SinkFieldValue::Str(subject_hash.as_str())),
+                ("attempts", SinkFieldValue::I64(i64::from(attempts))),
+                ("locked", SinkFieldValue::Bool(true)),
+                ("reason", SinkFieldValue::Str("account_locked")),
+            ],
+        );
+    }
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::workflows",
+        "identity.login.failed",
+        &[
+            ("subject_hash", SinkFieldValue::Str(subject_hash.as_str())),
+            ("reason", SinkFieldValue::Str(reason)),
+            ("attempts", SinkFieldValue::I64(i64::from(attempts))),
+            ("locked", SinkFieldValue::Bool(locked)),
+        ],
+    );
+}
+
+/// Record `identity_logins_total` for succeeded / pending-MFA logins.
+pub fn record_identity_login_metric_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    outcome: &'static str,
+    reason: &'static str,
+) {
+    env.otel_record_metric_once(
+        "identity_logins_total",
+        MetricKind::Counter,
+        &[("outcome", outcome), ("reason", reason)],
+        MetricValue::Counter(1),
+    );
+}
+
+/// Emit `identity.mfa.failed` (`WARN`) on target `effect_server_identity::workflows`.
+pub fn log_identity_mfa_failed_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    stage: &'static str,
+    reason: &'static str,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_server_identity::workflows",
+        "identity.mfa.failed",
+        &[
+            ("stage", SinkFieldValue::Str(stage)),
+            ("reason", SinkFieldValue::Str(reason)),
+        ],
+    );
+}
+
+/// Emit `identity.session.revoked` (`INFO`) on target `effect_server_identity::workflows`.
+pub fn log_identity_session_revoked_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    session_id: &str,
+    actor_id: &str,
+    reason: &'static str,
+) {
+    let sid = redact_opaque_id(session_id);
+    let actor = redact_opaque_id(actor_id);
+    env.otel_emit_borrowed(
+        LogLevel::Info,
+        "effect_server_identity::workflows",
+        "identity.session.revoked",
+        &[
+            ("sid", SinkFieldValue::Str(sid.as_str())),
+            ("actor", SinkFieldValue::Str(actor.as_str())),
+            ("reason", SinkFieldValue::Str(reason)),
+        ],
+    );
+}
+
+/// Emit `identity.delivery.failed` (`ERROR`) on target `effect_server_identity::services`.
+pub fn log_identity_delivery_failed_sync(
+    env: &Arc<MandrillRuntimeEnv>,
+    kind: &str,
+    status: MandrillStatus,
+    dur_ms: f64,
+) {
+    let err = mandrill_status_code_str(status);
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_server_identity::services",
+        "identity.delivery.failed",
+        &[
+            ("kind", SinkFieldValue::Str(kind)),
+            ("err", SinkFieldValue::Str(err)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
 }

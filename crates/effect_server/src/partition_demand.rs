@@ -881,121 +881,134 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn read_admitted_body_rejects_limit_exceeding_buffer_capacity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let region = RegionId(0);
-        let bytes = Bytes::new(64 * 1024);
-        let memory = MemoryPlan::new(
-            bytes,
-            &[Partition {
-                id: region,
-                capacity: bytes,
-            }],
-        )?
-        .metadata(region)?
-        .alignment(64)?
-        .prepare()?;
-        let pool = crate::PreparedEndpointBytePools::body_only(memory.buffers(
-            region,
-            1,
-            Bytes::new(16),
-        )?);
-        let leases = pool.reserve(None)?;
-        let cancel = effect::Cancellation::try_new()?;
-        let req =
-            Request::from_native(http::Request::new(axum::body::Body::from("hello")), cancel)?;
-        req.install_endpoint_bytes(leases);
-        let limit = BodyLimit::new(NonZeroUsize::MIN.saturating_add(31));
-        let err = req.read_bytes(limit).await;
-        assert!(matches!(
-            err,
-            Err(ServerError::Memory(MemoryError::ValueTooLarge {
-                requested,
-                capacity
-            })) if requested.get() == 32 && capacity.get() == 16
-        ));
-        Ok(())
+    fn run_async<T>(
+        future: impl std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(future)
     }
 
-    #[tokio::test]
-    async fn multipart_policy_enforces_explicit_memory_bytes_and_max_headers()
+    #[test]
+    fn read_admitted_body_rejects_limit_exceeding_buffer_capacity()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct Sink;
-        impl crate::MultipartFieldDestination for Sink {
-            fn begin_field(&mut self, _name: &[u8]) -> Result<(), ServerError> {
-                Ok(())
+        run_async(async {
+            let region = RegionId(0);
+            let bytes = Bytes::new(64 * 1024);
+            let memory = MemoryPlan::new(
+                bytes,
+                &[Partition {
+                    id: region,
+                    capacity: bytes,
+                }],
+            )?
+            .metadata(region)?
+            .alignment(64)?
+            .prepare()?;
+            let pool = crate::PreparedEndpointBytePools::body_only(memory.buffers(
+                region,
+                1,
+                Bytes::new(16),
+            )?);
+            let leases = pool.reserve(None)?;
+            let cancel = effect::Cancellation::try_new()?;
+            let req =
+                Request::from_native(http::Request::new(axum::body::Body::from("hello")), cancel)?;
+            req.install_endpoint_bytes(leases);
+            let limit = BodyLimit::new(NonZeroUsize::MIN.saturating_add(31));
+            let err = req.read_bytes(limit).await;
+            assert!(matches!(
+                err,
+                Err(ServerError::Memory(MemoryError::ValueTooLarge {
+                    requested,
+                    capacity
+                })) if requested.get() == 32 && capacity.get() == 16
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn multipart_policy_enforces_explicit_memory_bytes_and_max_headers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        run_async(async {
+            struct Sink;
+            impl crate::MultipartFieldDestination for Sink {
+                fn begin_field(&mut self, _name: &[u8]) -> Result<(), ServerError> {
+                    Ok(())
+                }
+                fn append_field(&mut self, _bytes: &[u8]) -> Result<(), ServerError> {
+                    Ok(())
+                }
+                fn finish_field(&mut self) -> Result<(), ServerError> {
+                    Ok(())
+                }
             }
-            fn append_field(&mut self, _bytes: &[u8]) -> Result<(), ServerError> {
-                Ok(())
-            }
-            fn finish_field(&mut self) -> Result<(), ServerError> {
-                Ok(())
-            }
-        }
-        let body_text = concat!(
-            "--b\r\n",
-            "Content-Disposition: form-data; name=\"a\"\r\n",
-            "X-Extra: one\r\n",
-            "\r\n",
-            "val\r\n",
-            "--b--\r\n",
-        );
-        let build_req = || -> Result<Request, MemoryError> {
-            let mut req = http::Request::new(axum::body::Body::from(body_text));
-            req.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("multipart/form-data; boundary=b"),
+            let body_text = concat!(
+                "--b\r\n",
+                "Content-Disposition: form-data; name=\"a\"\r\n",
+                "X-Extra: one\r\n",
+                "\r\n",
+                "val\r\n",
+                "--b--\r\n",
             );
-            Request::from_native(req, effect::Cancellation::try_new()?)
-        };
-        let tight_headers = crate::MultipartPolicy {
-            body: BodyLimit::new(NonZeroUsize::MIN.saturating_add(1023)),
-            part_bytes: NonZeroUsize::MIN.saturating_add(1023),
-            header_bytes: NonZeroUsize::MIN.saturating_add(1023),
-            max_headers: NonZeroUsize::MIN,
-            parts: NonZeroUsize::MIN.saturating_add(3),
-            field_bytes: NonZeroUsize::MIN.saturating_add(1023),
-            memory_bytes: NonZeroUsize::MIN.saturating_add(4095),
-        };
-        let err = build_req()?
-            .read_accounted_multipart_into(
-                tight_headers,
-                NonZeroUsize::MIN.saturating_add(1023),
-                0,
-                &mut Sink,
-            )
-            .await;
-        assert!(matches!(err, Err(ServerError::Limit(ref msg)) if msg == "multipart headers"));
+            let build_req = || -> Result<Request, MemoryError> {
+                let mut req = http::Request::new(axum::body::Body::from(body_text));
+                req.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("multipart/form-data; boundary=b"),
+                );
+                Request::from_native(req, effect::Cancellation::try_new()?)
+            };
+            let tight_headers = crate::MultipartPolicy {
+                body: BodyLimit::new(NonZeroUsize::MIN.saturating_add(1023)),
+                part_bytes: NonZeroUsize::MIN.saturating_add(1023),
+                header_bytes: NonZeroUsize::MIN.saturating_add(1023),
+                max_headers: NonZeroUsize::MIN,
+                parts: NonZeroUsize::MIN.saturating_add(3),
+                field_bytes: NonZeroUsize::MIN.saturating_add(1023),
+                memory_bytes: NonZeroUsize::MIN.saturating_add(4095),
+            };
+            let err = build_req()?
+                .read_accounted_multipart_into(
+                    tight_headers,
+                    NonZeroUsize::MIN.saturating_add(1023),
+                    0,
+                    &mut Sink,
+                )
+                .await;
+            assert!(matches!(err, Err(ServerError::Limit(ref msg)) if msg == "multipart headers"));
 
-        let tight_memory = crate::MultipartPolicy {
-            max_headers: NonZeroUsize::MIN.saturating_add(15),
-            memory_bytes: NonZeroUsize::MIN,
-            ..tight_headers
-        };
-        let err = build_req()?
-            .read_accounted_multipart_into(
-                tight_memory,
-                NonZeroUsize::MIN.saturating_add(1023),
-                0,
-                &mut Sink,
-            )
-            .await;
-        assert!(matches!(err, Err(ServerError::Limit(ref msg)) if msg == "multipart memory"));
+            let tight_memory = crate::MultipartPolicy {
+                max_headers: NonZeroUsize::MIN.saturating_add(15),
+                memory_bytes: NonZeroUsize::MIN,
+                ..tight_headers
+            };
+            let err = build_req()?
+                .read_accounted_multipart_into(
+                    tight_memory,
+                    NonZeroUsize::MIN.saturating_add(1023),
+                    0,
+                    &mut Sink,
+                )
+                .await;
+            assert!(matches!(err, Err(ServerError::Limit(ref msg)) if msg == "multipart memory"));
 
-        let sufficient = crate::MultipartPolicy {
-            max_headers: NonZeroUsize::MIN.saturating_add(15),
-            memory_bytes: NonZeroUsize::MIN.saturating_add(4095),
-            ..tight_headers
-        };
-        build_req()?
-            .read_accounted_multipart_into(
-                sufficient,
-                NonZeroUsize::MIN.saturating_add(1023),
-                0,
-                &mut Sink,
-            )
-            .await?;
-        Ok(())
+            let sufficient = crate::MultipartPolicy {
+                max_headers: NonZeroUsize::MIN.saturating_add(15),
+                memory_bytes: NonZeroUsize::MIN.saturating_add(4095),
+                ..tight_headers
+            };
+            build_req()?
+                .read_accounted_multipart_into(
+                    sufficient,
+                    NonZeroUsize::MIN.saturating_add(1023),
+                    0,
+                    &mut Sink,
+                )
+                .await?;
+            Ok(())
+        })
     }
 }

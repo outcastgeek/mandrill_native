@@ -13,7 +13,7 @@ pub enum Drink {
 impl Drink {
     /// Customer-facing menu label and dietary information.
     #[must_use]
-    pub fn label(&self) -> &'static str {
+    pub const fn label(&self) -> &'static str {
         match self {
             Self::Americano => "Americano (no milk)",
             Self::OatLatte => "Oat latte (dairy-free)",
@@ -29,7 +29,11 @@ pub struct MenuBoard {
     pub oat_latte_cents: AtomicI64,
 }
 impl MenuBoard {
-    /// Look up an application price; a closed board would return MenuProblem.
+    /// Look up an application price; a closed board would return `MenuProblem`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MenuProblem::Closed`] when the board is closed.
     pub fn price(&self, drink: &Drink) -> Result<i64, MenuProblem> {
         if !self.open {
             return Err(MenuProblem::Closed);

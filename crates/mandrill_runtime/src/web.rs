@@ -21,6 +21,7 @@ use crate::ffi::{BridgeResult, RegionalMap, map_memory_status, read_slice_utf8};
 use crate::http::{WebRequestHooks, WebResponseContext};
 use crate::http_helpers::encode_url_part;
 use crate::memory::REGION_WEB;
+use crate::otel::ServiceNameSlot;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use crate::tokio_ops::await_with_prepared_timeout;
 use crate::web_i18n::{CultureResolveRequest, I18nSubsystem, LocalePreferenceStatus};
@@ -34,9 +35,10 @@ use crate::web_subsystems::{
 };
 use effect::memory::{Allocation, Buffer, Bytes, MetadataLock, RegionAllocator, SlotPool};
 use effect::{
-    Effect, Exit, JsonValue, effect, effect_try_blocking, effect_try_future, effect_try_sync,
-    memory_write,
+    Effect, Exit, JsonValue, LogLevel, MetricKind, MetricValue, effect, effect_try_blocking,
+    effect_try_future, effect_try_sync, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::native::axum::Router as AxumRouter;
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
@@ -192,7 +194,7 @@ impl WebState {
             prom: PrometheusSubsystem::new(Arc::clone(&env), prom_alloc),
             session_admission: SessionAdmissionSubsystem::new(Arc::clone(&env), session_alloc),
             rate_limit: RateLimitSubsystem::new(Arc::clone(&env)),
-            observability: ObservabilitySubsystem::new(),
+            observability: ObservabilitySubsystem::new(Arc::clone(&env)),
             dashboard: DashboardSubsystem::new(Arc::clone(&env)),
             env,
             alloc,
@@ -313,7 +315,20 @@ impl WebState {
         cfg: &MandrillWebPolicyConfig,
     ) -> BridgeResult<()> {
         // SAFETY: caller guarantees slices inside `cfg` are valid.
-        let built = unsafe { build_security_state(cfg)? };
+        let built = match unsafe { build_security_state(cfg) } {
+            Ok(b) => b,
+            Err((st, msg)) => {
+                if msg.contains("CSP") {
+                    self.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect_server_web::csp",
+                        "web.csp.policy_invalid",
+                        &[("reason", SinkFieldValue::Str(msg))],
+                    );
+                }
+                return Err((st, msg));
+            }
+        };
         let needed_csp_bytes = built
             .security
             .as_ref()
@@ -361,9 +376,18 @@ impl WebState {
             .sec
             .with(|st| st.security.as_ref().and_then(|s| s.csp.clone()));
         let policy = match csp_opt {
-            Some(c) => c
-                .ensure_script_nonce()
-                .map_err(|_| (MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"))?,
+            Some(c) => {
+                let Ok(p) = c.ensure_script_nonce() else {
+                    self.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect_server_web::csp",
+                        "web.csp.policy_invalid",
+                        &[("reason", SinkFieldValue::Str("script_src_rejects_nonce"))],
+                    );
+                    return Err((MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"));
+                };
+                p
+            }
             None => build_default_nonce_csp()?,
         };
         let required = policy
@@ -388,10 +412,17 @@ impl WebState {
     /// Check `origin` against configured `effect_server_web::security::CorsOrigin` allowlist.
     pub fn check_cors_origin(&self, origin: &str) -> BridgeResult<()> {
         let Ok(parsed) = CorsOrigin::new(origin) else {
-            self.env.emit_subsystem_log(
-                effect_otel::Level::DEBUG,
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
                 "effect_server_web::security",
-                "cors origin rejected",
+                "web.cors.rejected",
+                &[("reason", SinkFieldValue::Str("invalid_origin"))],
+            );
+            self.env.otel_record_metric_once(
+                "web_cors_rejections_total",
+                MetricKind::Counter,
+                &[("reason", "invalid_origin")],
+                MetricValue::Counter(1),
             );
             return Err((MandrillStatus::Forbidden, "invalid or disallowed CORS origin"));
         };
@@ -404,10 +435,17 @@ impl WebState {
         if allowed {
             Ok(())
         } else {
-            self.env.emit_subsystem_log(
-                effect_otel::Level::DEBUG,
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
                 "effect_server_web::security",
-                "cors origin rejected",
+                "web.cors.rejected",
+                &[("reason", SinkFieldValue::Str("origin_not_allowed"))],
+            );
+            self.env.otel_record_metric_once(
+                "web_cors_rejections_total",
+                MetricKind::Counter,
+                &[("reason", "origin_not_allowed")],
+                MetricValue::Counter(1),
             );
             Err((MandrillStatus::Forbidden, "CORS origin not in allowlist"))
         }
@@ -426,7 +464,22 @@ impl WebState {
         let Some(cors) = cors_opt else {
             return Ok((false, Vec::new()));
         };
-        run_cors_preflight(&cors, origin, req_method, req_headers)
+        let res = run_cors_preflight(&cors, origin, req_method, req_headers)?;
+        if !res.0 {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::security",
+                "web.cors.rejected",
+                &[("reason", SinkFieldValue::Str("preflight_rejected"))],
+            );
+            self.env.otel_record_metric_once(
+                "web_cors_rejections_total",
+                MetricKind::Counter,
+                &[("reason", "preflight_rejected")],
+                MetricValue::Counter(1),
+            );
+        }
+        Ok(res)
     }
 
     /// Resolve effective client/scheme/authority via configured `TrustedForwarding::resolve`.
@@ -443,9 +496,18 @@ impl WebState {
         let Some(tf) = tf_opt else {
             return Ok((peer.ip().to_string(), String::new(), String::new()));
         };
-        let resolved = tf
-            .resolve(peer, &header_map)
-            .map_err(|_| (MandrillStatus::ProtocolError, "malformed or rejected forwarding headers"))?;
+        let Ok(resolved) = tf.resolve(peer, &header_map) else {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::security",
+                "web.forwarding.rejected",
+                &[("reason", SinkFieldValue::Str("invalid_or_untrusted_forwarding"))],
+            );
+            return Err((
+                MandrillStatus::ProtocolError,
+                "malformed or rejected forwarding headers",
+            ));
+        };
         let scheme = resolved
             .scheme
             .map_or_else(String::new, |s| s.as_str().to_owned());
@@ -632,7 +694,14 @@ impl WebState {
         let _mounted = self
             .mount_static_assets(AxumRouter::new())
             .map_err(|_| (MandrillStatus::InvalidConfig, "static assets mount validation failed"))?;
-        describe_web_application(&self.env, listen_addr, protocols, has_static)
+        let summary = describe_web_application(&self.env, listen_addr, protocols, has_static)?;
+        self.env.otel_emit_borrowed(
+            LogLevel::Debug,
+            "effect_server_web::application",
+            "web.application.described",
+            &[("has_static", SinkFieldValue::Bool(has_static))],
+        );
+        Ok(summary)
     }
 
     pub fn observability_configure(
@@ -647,7 +716,7 @@ impl WebState {
     }
 
     #[must_use]
-    pub fn observability_status(&self) -> (bool, u32, String) {
+    pub fn observability_status(&self) -> (bool, u32, ServiceNameSlot) {
         self.observability.status()
     }
 
@@ -681,7 +750,13 @@ impl WebState {
         header_bytes: usize,
         header_value: &str,
     ) -> BridgeResult<bool> {
-        check_web_identity_stage(rt, stage_kind, max_concurrent, header_bytes, header_value)
+        check_web_identity_stage(
+            rt,
+            stage_kind,
+            max_concurrent,
+            header_bytes,
+            header_value,
+        )
     }
 
     pub fn render_escaped_html(
@@ -691,7 +766,13 @@ impl WebState {
         suffix_markup: &str,
         buffer_bytes: usize,
     ) -> BridgeResult<String> {
-        render_escaped_html_prepared(rt, prefix_markup, escaped_text, suffix_markup, buffer_bytes)
+        render_escaped_html_prepared(
+            rt,
+            prefix_markup,
+            escaped_text,
+            suffix_markup,
+            buffer_bytes,
+        )
     }
 
     // ---- OutputCache & DependentReadThrough delegation (`web_subsystems.rs`) ----
@@ -764,7 +845,16 @@ impl WebState {
     // ---- Diagnostics delegation (`web_subsystems.rs`) ----
 
     pub fn diagnostics_snapshot(&self) -> BridgeResult<MandrillDiagnosticsSnapshot> {
-        self.diagnostics.snapshot()
+        let res = self.diagnostics.snapshot();
+        if res.is_err() {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::diagnostics",
+                "web.diagnostics.snapshot_failed",
+                &[],
+            );
+        }
+        res
     }
 
     // ---- Prometheus & Loopback Host delegation (`web_subsystems.rs`) ----
@@ -1048,8 +1138,17 @@ impl WebRequestHooks for WebState {
         let Some(tf) = tf_opt else {
             return false;
         };
-        tf.resolve(peer, headers)
-            .is_ok_and(|res| res.scheme == Some(http::uri::Scheme::HTTPS))
+        if let Ok(res) = tf.resolve(peer, headers) {
+            res.scheme == Some(http::uri::Scheme::HTTPS)
+        } else {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_server_web::security",
+                "web.forwarding.rejected",
+                &[("reason", SinkFieldValue::Str("untrusted_or_malformed_peer"))],
+            );
+            false
+        }
     }
 
     fn check_before_request<'a>(
@@ -1197,19 +1296,18 @@ impl WebRequestHooks for WebState {
         if !has_static {
             return router;
         }
-        self.mount_static_assets(router.clone()).unwrap_or_else(|_| {
-            self.env.emit_subsystem_log(
-                effect_otel::Level::WARN,
-                "effect_server_web::static",
-                "static asset mount skipped due to route prefix conflict",
-            );
-            router
-        })
+        self.mount_static_assets(router.clone())
+            .unwrap_or(router)
     }
 
     fn extra_routes_version(&self) -> u64 {
         self.static_version
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn observability_config(&self) -> Option<(String, u32)> {
+        let (enabled, max_spans, span_name) = self.observability.status();
+        enabled.then(|| (span_name.as_str().to_owned(), max_spans))
     }
 }
 

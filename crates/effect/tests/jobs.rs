@@ -48,7 +48,7 @@ struct Workers {
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 impl Workers {
-    fn new(mode: Mode) -> Self {
+    const fn new(mode: Mode) -> Self {
         Self {
             mode,
             queued: Mutex::new(Vec::new()),
@@ -91,15 +91,12 @@ impl Workers {
     }
 
     fn take(&self) -> Result<ScheduledJob, String> {
-        match self
+        let job = self
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-        {
-            Some(job) => Ok(job),
-            None => Err("fixture expected queued work".to_owned()),
-        }
+            .pop();
+        job.ok_or_else(|| "fixture expected queued work".to_owned())
     }
     fn count(&self) -> usize {
         self.queued
@@ -150,7 +147,10 @@ impl Environment {
         Self {
             cpu: Arc::clone(&self.cpu),
             blocking: Arc::clone(&self.blocking),
-            cancellation: self.cancellation.try_clone().expect("test clone"),
+            cancellation: match self.cancellation.try_clone() {
+                Ok(cancellation) => cancellation,
+                Err(error) => std::panic::resume_unwind(Box::new(error)),
+            },
         }
     }
 }
@@ -201,7 +201,7 @@ impl Drop for DropCount {
 }
 struct Gate(Mutex<bool>, Condvar);
 impl Gate {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self(Mutex::new(false), Condvar::new())
     }
     fn wait(&self) {
@@ -215,6 +215,7 @@ impl Gate {
                 .wait(open)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        drop(open);
     }
     fn open(&self) {
         *self
@@ -410,9 +411,11 @@ fn stored_jobs_refuse_before_claiming_then_settle_on_selected_workers()
         assert_eq!(workers.count(), count + 1);
         assert_eq!(other.count(), other_count);
         let job = workers.take()?;
-        std::thread::spawn(move || assert!(job.run().is_ok()))
-            .join()
-            .expect("worker joined");
+        assert!(
+            std::thread::spawn(move || assert!(job.run().is_ok()))
+                .join()
+                .is_ok()
+        );
         let result = block_on(future.as_mut());
         if Arc::ptr_eq(workers, &env.cpu) {
             assert!(matches!(
@@ -461,7 +464,7 @@ fn running_cancellation_waits_for_callback_and_finalization_before_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = Arc::new(Environment::new(Mode::Threads)?);
     let entered = Cancellation::try_new()?;
-    let reached = entered.try_clone().expect("test clone");
+    let reached = entered.try_clone()?;
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let finished = Arc::new(AtomicUsize::new(0));
@@ -572,7 +575,7 @@ fn lost_or_cancelled_capture_destruction_failure_preserves_primary_and_cleanup()
                 assert!(details.rest.is_empty());
                 match mode {
                     Mode::Queued => {
-                        assert!(matches!(details.primary, PrimaryOutcome::WasInterrupted))
+                        assert!(matches!(details.primary, PrimaryOutcome::WasInterrupted));
                     }
                     Mode::Lose => assert!(
                         matches!(details.primary, PrimaryOutcome::Defected(ref defect) if defect.kind() == DefectKind::Library(LibraryDefect::ScheduledJobDropped))
@@ -599,7 +602,7 @@ fn callback_and_error_mapper_panics_settle_without_escaping_worker_threads()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = Arc::new(Environment::new(Mode::Threads)?);
     let cpu: Effect<(), (), Environment> = effect_cpu! { body: |_| std::panic::resume_unwind(Box::new("intentional CPU callback panic")), };
-    let blocking: Effect<(), (), Environment> = effect_try_blocking! { body: |_| Err(()), on_error: |_| std::panic::resume_unwind(Box::new("intentional mapping panic")), };
+    let blocking: Effect<(), (), Environment> = effect_try_blocking! { body: |_| Err(()), on_error: |()| std::panic::resume_unwind(Box::new("intentional mapping panic")), };
     for result in [
         block_on(cpu.run(Arc::clone(&env))),
         block_on(blocking.run(Arc::clone(&env))),
@@ -657,16 +660,14 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child()
     let entered = Cancellation::try_new()?;
     let tokens = Arc::new(Mutex::new(None::<Cancellation>));
     let recorded = Arc::clone(&tokens);
-    let memory = portable::scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2).unwrap();
-    let storage = memory
-        .construction(|error| panic!("job scope storage refused: {error:?}"))
-        .unwrap();
+    let memory = portable::scope_memory::ScopeMemory::<Data>::prepare_parallel(1, 2)?;
+    let storage = memory.construction(|_| Data(Cell::new(0)))?;
     let program: Effect<(), Data, Environment> = effect_scope! {
     storage: &storage, execution: &memory.execution,
     body: move |scope| {
             let blocked = Arc::clone(&blocked);
-            let reached = entered.try_clone().expect("test clone");
-            let entered = entered.try_clone().expect("test clone");
+            let reached = entered.try_clone();
+            let entered = entered.try_clone();
             let recorded = Arc::clone(&recorded);
             effect! {
      bind;
@@ -674,26 +675,29 @@ fn scope_closure_cancels_and_joins_a_running_cpu_job_through_its_child()
                 .fork(effect_cpu! { once; body: move |cancel| {
                     *recorded
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel.try_clone().expect("test clone"));
-                    let _ = reached.request();
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel.try_clone().ok();
+                    if let Ok(reached) = reached {
+                        let _ = reached.request();
+                    }
                     blocked.wait();
                     assert!(cancel.is_requested());
                     Data(Cell::new(5))
                 }, }),
      body: move |_| {
-                    let entered = entered.try_clone().expect("test clone");
+                    let entered = entered.as_ref().ok().and_then(|token| token.try_clone().ok());
                     effect_future! { body: move |_| {
-                        let entered = entered.try_clone().expect("test clone");
+                        let entered = entered.as_ref().and_then(|token| token.try_clone().ok());
                         async move {
-                            let _ = entered.cancelled().await;
+                            if let Some(entered) = entered {
+                                let _ = entered.cancelled().await;
+                            }
                         }
                     }, }
                 },
      }
         },
     };
-    let mut future =
-        Box::pin(program.run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()));
+    let mut future = Box::pin(program.run_with_frames(Arc::clone(&env), memory.frames.try_clone()?));
     drive::until(future.as_mut(), || {
         tokens
             .lock()
@@ -719,7 +723,7 @@ fn accepted_running_work_retains_environment_after_its_waiter_is_abandoned()
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let entered = Cancellation::try_new()?;
-    let reached = entered.try_clone().expect("test clone");
+    let reached = entered.try_clone()?;
     let program: Effect<Data, Data, Environment> = effect_cpu! { once; body: move |cancel| {
         let _ = reached.request();
         blocked.wait();
@@ -747,7 +751,7 @@ fn an_unobserved_result_destructor_unwind_is_returned_to_the_provider_without_es
     let gate = Arc::new(Gate::new());
     let blocked = Arc::clone(&gate);
     let entered = Cancellation::try_new().map_err(|error| error.to_string())?;
-    let reached = entered.try_clone().expect("test clone");
+    let reached = entered.try_clone().map_err(|error| error.to_string())?;
     let program: Effect<PanicDrop, (), Environment> = effect_cpu! { once; body: move |_| {
         let _ = reached.request();
         blocked.wait();

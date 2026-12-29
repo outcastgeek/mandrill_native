@@ -8,19 +8,21 @@
 use crate::abi::{MandrillI18nLimitsConfig, MandrillMissingMessagePolicy, MandrillStatus};
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, RegionalMap, RegionalVec, map_memory_status};
+use crate::http_helpers::OtelTelemetryFrames;
 use crate::memory::REGION_WEB;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
 use effect::{
-    Cancellation, Deferred, Effect, EffectConstruction, Exit, PanicMessageOverflow, ParseLimits,
-    PreparedCleanupConfig, PreparedCleanupPool, PreparedIssueMemory, PreparedIssueMemoryCapacity,
-    PreparedJsonArrayCapacity, PreparedJsonKind, PreparedJsonParserCapacity,
-    PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue, PreparedPanicConfig,
-    PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, QueueError, SchemaIssue,
-    SchemaIssueKind, SemaphoreMemory, effect, effect_from_result, effect_future,
-    effect_scope, effect_sync, effect_try_future, effect_try_sync, memory_write,
+    Cancellation, Deferred, Effect, EffectConstruction, Exit, LogLevel, PanicMessageOverflow,
+    ParseLimits, PreparedCleanupConfig, PreparedCleanupPool, PreparedIssueMemory,
+    PreparedIssueMemoryCapacity, PreparedJsonArrayCapacity, PreparedJsonKind,
+    PreparedJsonParserCapacity, PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue,
+    PreparedPanicConfig, PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution,
+    QueueError, SchemaIssue, SchemaIssueKind, SemaphoreMemory, effect, effect_from_result,
+    effect_future, effect_scope, effect_sync, effect_try_future, effect_try_sync, memory_write,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::Request;
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
@@ -42,7 +44,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const I18N_SCOPE_LIMITS: PreparedScopeLimits = PreparedScopeLimits {
     finalizers: 4,
@@ -238,7 +240,10 @@ pub struct I18nSubsystem {
 
 impl I18nSubsystem {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>, alloc: Option<RegionAllocator<'static>>) -> Self {
+    pub fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: Option<RegionAllocator<'static>>,
+    ) -> Self {
         Self {
             env,
             alloc,
@@ -348,6 +353,7 @@ impl I18nSubsystem {
         rt: &MandrillRuntimeInner,
         default_locale: &str,
     ) -> BridgeResult<(u64, usize)> {
+        let started = Instant::now();
         let (dir_opt, limits, max_res) = self.state.with(|st| {
             (
                 st.last_dir.clone(),
@@ -365,6 +371,19 @@ impl I18nSubsystem {
         let count = entries.len();
         self.ensure_actor_if_region_available(rt, default_locale)?;
         let gen_id = self.publish_delta(entries, default_locale, true)?;
+        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let gen_i64 = i64::try_from(gen_id).unwrap_or(i64::MAX);
+        let entries_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+        self.env.otel_emit_borrowed(
+            LogLevel::Info,
+            "effect_server_web::i18n",
+            "web.i18n.catalog_reloaded",
+            &[
+                ("gen", SinkFieldValue::I64(gen_i64)),
+                ("entries", SinkFieldValue::I64(entries_i64)),
+                ("dur_ms", SinkFieldValue::F64(dur_ms)),
+            ],
+        );
         Ok((gen_id, count))
     }
 
@@ -444,6 +463,24 @@ impl I18nSubsystem {
                 return Ok((candidate.canonical_bcp47(), rendered));
             }
         }
+        let culture_str = requested_culture.canonical_bcp47();
+        let fallback_str = cat.cultures.fallback().canonical_bcp47();
+        self.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_server_web::i18n",
+            "web.i18n.missing_key",
+            &[
+                ("culture", SinkFieldValue::Str(culture_str.as_str())),
+                ("key", SinkFieldValue::Str(key)),
+                ("fallback", SinkFieldValue::Str(fallback_str.as_str())),
+            ],
+        );
+        OtelTelemetryFrames::record_counter(
+            &self.env,
+            "web_i18n_missing_keys_total",
+            1,
+            &[("culture", &culture_str)],
+        );
         match cat.missing {
             MissingMessage::Fail => Err((MandrillStatus::NotFound, "i18n key not found")),
             MissingMessage::Key => {
@@ -453,7 +490,7 @@ impl I18nSubsystem {
                         "missing i18n key exceeds message_bytes",
                     ));
                 }
-                Ok((requested_culture.canonical_bcp47(), key.to_owned()))
+                Ok((culture_str, key.to_owned()))
             }
         }
     }
@@ -1369,7 +1406,7 @@ where
         map_err,
     } = *spec;
     let ready_err = ready.clone();
-    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
     let inflight = crate::event_ring::InFlightGuard::begin_actor(
         Arc::clone(env),
         crate::event_ring::InFlightMeta {

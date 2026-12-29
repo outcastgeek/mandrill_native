@@ -23,6 +23,7 @@ use super::{HtmlState, RegionalStr, checkout_html_temp_buffer, map_html_err};
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
 use crate::event_ring::{EventRing, InFlightMeta};
 use crate::ffi::{BridgeResult, RegionalVec, map_memory_status};
+use crate::http_helpers::OtelTelemetryFrames;
 use crate::html_abi::{
     MANDRILL_HTML_SLOT_FLAG_ERR_FALLBACK, MANDRILL_HTML_SLOT_FLAG_NONE,
     MANDRILL_HTML_SLOT_FLAG_TIMEOUT_FALLBACK, MandrillHtmlRuntimeConfig,
@@ -35,9 +36,10 @@ use crate::tokio_ops::{
 };
 use effect::memory::{Buffer, BufferView, Bytes as MemBytes, FramePool, MemoryError, MetadataLock};
 use effect::{
-    Cancellation, Effect, EffectEnvironment, Exit, PreparedCleanupPool, PreparedScopeClose, effect,
-    effect_future, effect_map, effect_try_future,
+    Cancellation, Effect, EffectEnvironment, Exit, LogLevel, PreparedCleanupPool,
+    PreparedScopeClose, effect, effect_future, effect_map, effect_try_future,
 };
+use effect_tracing::SinkFieldValue;
 use effect_html::effect_render::{measure_split_html, render_split_into_pooled_leases};
 use effect_html::elements::{HtmlNode, ShadowRootMode};
 use effect_html::error::HtmlError;
@@ -51,7 +53,7 @@ use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HTML_STREAM_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 const HTML_NO_CACHE_HEADER: (&str, &str) = ("Cache-Control", "no-cache");
@@ -882,11 +884,112 @@ fn apply_slot_v1_exit(
     slot_ready_event(meta, status, MANDRILL_HTML_SLOT_FLAG_NONE)
 }
 
+fn emit_suspense_v2_telemetry(
+    html_state: &HtmlState,
+    slot_name: &str,
+    budget_ms: u64,
+    dur_ms: f64,
+    outcome: &SlotV2Outcome,
+) {
+    match outcome {
+        SlotV2Outcome::Settled { event_flags, .. } => {
+            if *event_flags == MANDRILL_HTML_SLOT_FLAG_TIMEOUT_FALLBACK {
+                let budget_i64 = i64::try_from(budget_ms).unwrap_or(i64::MAX);
+                html_state.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_html::suspense",
+                    "html.suspense.timeout",
+                    &[
+                        ("slot", SinkFieldValue::Str(slot_name)),
+                        ("budget_ms", SinkFieldValue::I64(budget_i64)),
+                        ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                        ("fallback_emitted", SinkFieldValue::Bool(true)),
+                    ],
+                );
+                OtelTelemetryFrames::record_counter(
+                    &html_state.env,
+                    "html_suspense_outcomes_total",
+                    1,
+                    &[("outcome", "timeout")],
+                );
+            } else if *event_flags == MANDRILL_HTML_SLOT_FLAG_ERR_FALLBACK {
+                html_state.env.otel_emit_borrowed(
+                    LogLevel::Error,
+                    "effect_html::suspense",
+                    "html.suspense.slot_failed",
+                    &[
+                        ("slot", SinkFieldValue::Str(slot_name)),
+                        ("err_class", SinkFieldValue::Str("expected_error")),
+                    ],
+                );
+                OtelTelemetryFrames::record_counter(
+                    &html_state.env,
+                    "html_suspense_outcomes_total",
+                    1,
+                    &[("outcome", "error_fallback")],
+                );
+            } else {
+                OtelTelemetryFrames::record_counter(
+                    &html_state.env,
+                    "html_suspense_outcomes_total",
+                    1,
+                    &[("outcome", "ok")],
+                );
+            }
+        }
+        SlotV2Outcome::Fatal(st, _) => {
+            let err_class = if matches!(*st, MandrillStatus::Cancelled) {
+                "cancelled"
+            } else if matches!(*st, MandrillStatus::MemoryUnderbudget | MandrillStatus::NoSlot) {
+                "memory"
+            } else if matches!(*st, MandrillStatus::Timeout) {
+                "timeout"
+            } else {
+                "defect"
+            };
+            html_state.env.otel_emit_borrowed(
+                LogLevel::Error,
+                "effect_html::suspense",
+                "html.suspense.slot_failed",
+                &[
+                    ("slot", SinkFieldValue::Str(slot_name)),
+                    ("err_class", SinkFieldValue::Str(err_class)),
+                ],
+            );
+            OtelTelemetryFrames::record_counter(
+                &html_state.env,
+                "html_suspense_outcomes_total",
+                1,
+                &[("outcome", "failed")],
+            );
+        }
+    }
+}
+
+fn emit_shell_flushed_telemetry(html_state: &HtmlState, bytes: usize, cap: usize, dur_ms: f64) {
+    let bytes_i64 = i64::try_from(bytes).unwrap_or(i64::MAX);
+    let cap_i64 = i64::try_from(cap).unwrap_or(i64::MAX);
+    html_state.env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_html::stream",
+        "html.stream.shell_flushed",
+        &[
+            ("bytes", SinkFieldValue::I64(bytes_i64)),
+            ("cap", SinkFieldValue::I64(cap_i64)),
+            ("dur_ms", SinkFieldValue::F64(dur_ms)),
+        ],
+    );
+}
+
 fn apply_slot_v2_state(
     html_state: &HtmlState,
     meta: SlotEventMeta,
+    slot_name: &str,
+    budget_ms: u64,
+    dur_ms: f64,
     outcome: SlotV2Outcome,
 ) -> MandrillEvent {
+    emit_suspense_v2_telemetry(html_state, slot_name, budget_ms, dur_ms, &outcome);
     let (status, flags) = match outcome {
         SlotV2Outcome::Settled {
             name,
@@ -1084,7 +1187,7 @@ impl HtmlState {
             .cancellation
             .try_clone()
             .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?;
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let meta = SlotEventMeta {
             stream_id: req.stream_id,
             op_id: req.op_id,
@@ -1164,7 +1267,7 @@ impl HtmlState {
                 .try_clone()
                 .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?,
         };
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let alloc = self.html_alloc()?;
         let args = SlotV2TaskArgs {
             meta: SlotEventMeta {
@@ -1205,6 +1308,8 @@ impl HtmlState {
         let html_state = Arc::clone(self);
         let runner_env = Arc::clone(&self.env);
         let event_meta = args.meta;
+        let slot_label = args.slot_name.as_str().to_owned();
+        let budget_ms = args.effective_timeout_ms;
         let inflight = InFlightMeta {
             op_id: event_meta.op_id,
             subsystem: "html",
@@ -1222,6 +1327,7 @@ impl HtmlState {
                 .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
             let prog = build_slot_v2_effect::<HtmlExecEnv>(args);
             self.env.spawn_tracked_async_op_with_trace(inflight, async move {
+                let started = Instant::now();
                 let exit = effect! {
                     run_cancellable_with_frames;
                     program: prog,
@@ -1229,16 +1335,31 @@ impl HtmlState {
                     frames: frames,
                 }
                 .await;
-                let event =
-                    apply_slot_v2_state(&html_state, event_meta, map_slot_v2_exit(Ok(exit)));
+                let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let event = apply_slot_v2_state(
+                    &html_state,
+                    event_meta,
+                    &slot_label,
+                    budget_ms,
+                    dur_ms,
+                    map_slot_v2_exit(Ok(exit)),
+                );
                 let _ = runner_env.run_framed(EventRing::push_effect(event)).await;
             })
         } else {
             let prog = build_slot_v2_effect::<OpEnv>(args);
             self.env.spawn_tracked_async_op_with_trace(inflight, async move {
+                let started = Instant::now();
                 let outcome = runner_env.run_cancellable_framed(slot_cancel, prog).await;
-                let event =
-                    apply_slot_v2_state(&html_state, event_meta, map_slot_v2_exit(outcome));
+                let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let event = apply_slot_v2_state(
+                    &html_state,
+                    event_meta,
+                    &slot_label,
+                    budget_ms,
+                    dur_ms,
+                    map_slot_v2_exit(outcome),
+                );
                 let _ = runner_env.run_framed(EventRing::push_effect(event)).await;
             })
         }
@@ -1343,10 +1464,13 @@ impl HtmlState {
         boundary_count: u32,
         raw_cfg: &MandrillHtmlSuspenseConfig,
     ) -> BridgeResult<()> {
+        let started = Instant::now();
         let alloc = self.html_alloc()?;
         let prefix_sink = self.take_sink(prefix_sink_id)?;
         let suffix_sink = self.take_sink(suffix_sink_id)?;
         let prefix = prefix_sink.as_bytes();
+        let prefix_len = prefix.len();
+        let prefix_cap = prefix_sink.max_bytes.get();
         let suffix = suffix_sink.as_bytes();
         self.validate_http_suspense_precommit(boundary_count, raw_cfg, prefix, suffix)?;
         let stored_suffix = store_suffix_in_region(self, rt, suffix)?;
@@ -1354,6 +1478,7 @@ impl HtmlState {
         let cancel = self.env.op_cancel_pool.reserve().ok();
         start_html_stream_with_prefix(rt, request_id, prefix)?;
         drop(prefix_sink);
+        emit_shell_flushed_telemetry(self, prefix_len, prefix_cap, started.elapsed().as_secs_f64() * 1000.0);
         if boundary_count == 0 {
             if !stored_suffix.as_slice().is_empty() {
                 rt.server
@@ -1486,7 +1611,9 @@ impl HtmlState {
         {
             return Err((MandrillStatus::NoSlot, "max_concurrent_streams reached"));
         }
+        let started = Instant::now();
         let (shell_sink, outlet_offset) = self.take_split_sink(shell_sink_id)?;
+        let shell_cap = shell_sink.max_bytes.get();
         let slice = shell_sink.as_bytes();
         let prefix = slice
             .get(..outlet_offset)
@@ -1495,9 +1622,11 @@ impl HtmlState {
             .get(outlet_offset..)
             .ok_or((MandrillStatus::InternalDefect, "split outlet suffix out of bounds"))?;
         let (prefix_store, suffix_store) = split_shell_with_effect_html(self, rt, prefix, suffix)?;
+        let prefix_len = prefix_store.as_slice().len();
         drop(shell_sink);
         start_html_stream_with_prefix(rt, request_id, prefix_store.as_slice())?;
         drop(prefix_store);
+        emit_shell_flushed_telemetry(self, prefix_len, shell_cap, started.elapsed().as_secs_f64() * 1000.0);
         let stream_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.progressive.insert_in(
             alloc,

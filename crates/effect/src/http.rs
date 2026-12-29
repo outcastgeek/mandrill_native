@@ -1261,7 +1261,7 @@ mod regional_controls_tests {
         }
         fn abort(&self) -> Result<(), Defect> {
             if !self.done.swap(true, Ordering::SeqCst) {
-                panic!("read abort panic")
+                std::panic::resume_unwind(Box::new("read abort panic"));
             }
             Ok(())
         }
@@ -1270,9 +1270,17 @@ mod regional_controls_tests {
         Ok(())
     }
 
-    #[test]
-    fn cold_response_controls_refuse_before_io_and_survive_escaped_reads()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct ColdResponseFixture {
+        _memory: crate::memory::Memory<'static>,
+        frames: crate::memory::FramePool<'static>,
+        failures: crate::PreparedCleanupConfig<std::convert::Infallible>,
+        panics: crate::PreparedPanicPool,
+        utf8: crate::PreparedUtf8DiagnosticPool,
+        controls: HttpResponseMemory,
+        cancellation: Cancellation,
+    }
+
+    fn prepare_cold_response_fixture() -> Result<ColdResponseFixture, Box<dyn std::error::Error>> {
         let region = RegionId(0);
         let bytes = Bytes::new(1024 * 1024);
         let memory = MemoryPlan::new(
@@ -1343,11 +1351,83 @@ mod regional_controls_tests {
         )?;
         let cancellations = crate::PreparedCancellationPool::prepare(&memory, region, 1, 1)?;
         let cancellation = cancellations.reserve()?;
+        let sealed = memory.seal();
+        Ok(ColdResponseFixture {
+            _memory: sealed,
+            frames,
+            failures,
+            panics,
+            utf8,
+            controls,
+            cancellation,
+        })
+    }
+
+    fn verify_panic_body_abort(
+        f: &ColdResponseFixture,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let body = Arc::new(PanicBody {
+            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reads: AtomicUsize::new(0),
+        });
+        let metadata = HttpResponseStorage::reserve(&f.frames, &f.failures, &f.controls)?;
+        let closing =
+            PreparedTransportFuture::reserve(&f.frames, close_panic_body)?.bind(body.clone());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let response = {
+            let constructor = HttpResponse::new(
+                HttpStatus(200),
+                std::iter::empty::<(&str, &str)>(),
+                OwnedHttpBody::new(body.clone(), closing),
+                metadata,
+            );
+            let mut constructor = std::pin::pin!(constructor);
+            match constructor.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(Ok(response)) => response,
+                std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => {
+                    return Err("panic-body constructor failed".into());
+                }
+            }
+        };
+        let read = response.read(f.cancellation.try_clone()?, false)?;
+        {
+            let mut read = std::pin::pin!(read);
+            assert!(read.as_mut().poll(&mut context).is_pending());
+            let _ = f.cancellation.request();
+            assert!(
+                matches!(read.as_mut().poll(&mut context), std::task::Poll::Ready(Ok(bytes)) if bytes.as_slice().is_ok_and(<[u8]>::is_empty))
+            );
+        }
+        assert_eq!(body.reads.load(Ordering::SeqCst), 1);
+        let close = response.close(f.failures.reserve_failures()?);
+        let mut close = std::pin::pin!(close);
+        match close.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(Exit::FinalizationFailed(details)) => {
+                assert!(matches!(details.primary, crate::PrimaryOutcome::Succeeded));
+                assert!(
+                    matches!(details.first, crate::CleanupFailure::ReleaseDefect(defect) if defect.kind() == crate::DefectKind::CallbackPanic && defect.message() == "read abort panic")
+                );
+                assert!(details.rest.is_empty());
+            }
+            std::task::Poll::Ready(
+                Exit::Success(()) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted,
+            )
+            | std::task::Poll::Pending => {
+                return Err("read abort panic cleanup missing".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_response_controls_refuse_before_io_and_survive_escaped_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let f = prepare_cold_response_fixture()?;
         let body = Arc::new(Body(AtomicUsize::new(0)));
-        let _sealed = memory.seal();
         let (result, allocations) = counted_test_allocations(|| {
-            let storage = HttpResponseStorage::reserve(&frames, &failures, &controls)?;
-            let closing = PreparedTransportFuture::reserve(&frames, close_body)?.bind(body.clone());
+            let storage = HttpResponseStorage::reserve(&f.frames, &f.failures, &f.controls)?;
+            let closing =
+                PreparedTransportFuture::reserve(&f.frames, close_body)?.bind(body.clone());
             let response = {
                 let constructor = HttpResponse::new(
                     HttpStatus(200),
@@ -1367,26 +1447,24 @@ mod regional_controls_tests {
                     std::task::Poll::Pending => return Err(ControlError::Pending),
                 }
             };
-            // Diagnostic quota is independent of read concurrency. Exhaust
-            // only that quota and prove refusal precedes provider construction.
             let mut diagnostics: [Option<crate::PreparedPanicReservation>; 8] =
                 std::array::from_fn(|_| None);
             for slot in &mut diagnostics {
-                match panics.try_reserve() {
+                match f.panics.try_reserve() {
                     Ok(reservation) => *slot = Some(reservation),
                     Err(MemoryError::NoSlot) => break,
                     Err(error) => return Err(error.into()),
                 }
             }
             assert!(matches!(
-                response.read(cancellation.try_clone()?, false),
+                response.read(f.cancellation.try_clone()?, false),
                 Err(MemoryError::NoSlot)
             ));
             assert_eq!(body.0.load(Ordering::SeqCst), 0);
             drop(diagnostics);
-            let occupied_utf8 = utf8.try_reserve()?;
+            let occupied_utf8 = f.utf8.try_reserve()?;
             assert!(matches!(
-                response.read_text(cancellation.try_clone()?, false),
+                response.read_text(f.cancellation.try_clone()?, false),
                 Err(MemoryError::NoSlot)
             ));
             assert_eq!(
@@ -1395,9 +1473,9 @@ mod regional_controls_tests {
                 "diagnostic refusal started body I/O"
             );
             drop(occupied_utf8);
-            let pending = response.read(cancellation.try_clone()?, false)?;
+            let pending = response.read(f.cancellation.try_clone()?, false)?;
             assert!(matches!(
-                response.read(cancellation.try_clone()?, false),
+                response.read(f.cancellation.try_clone()?, false),
                 Err(MemoryError::NoSlot)
             ));
             assert_eq!(
@@ -1407,13 +1485,11 @@ mod regional_controls_tests {
             );
             drop(response);
             assert!(matches!(
-                HttpResponseStorage::reserve(&frames, &failures, &controls),
+                HttpResponseStorage::reserve(&f.frames, &f.failures, &f.controls),
                 Err(MemoryError::NoSlot)
             ));
             drop(pending);
-            // The final actual read owner returns capacity and driver authority;
-            // metadata is reset only after the old drain and notifier retire.
-            let replacement = HttpResponseStorage::reserve(&frames, &failures, &controls)?;
+            let replacement = HttpResponseStorage::reserve(&f.frames, &f.failures, &f.controls)?;
             drop(replacement);
             Ok::<_, ControlError>(())
         });
@@ -1422,52 +1498,7 @@ mod regional_controls_tests {
             allocations, 0,
             "cold response control lifecycle allocated globally"
         );
-        // Cancellation must still join the provider after a panicking abort;
-        // the independently admitted diagnostic is delivered by response close.
-        let body = Arc::new(PanicBody {
-            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reads: AtomicUsize::new(0),
-        });
-        let metadata = HttpResponseStorage::reserve(&frames, &failures, &controls)?;
-        let closing =
-            PreparedTransportFuture::reserve(&frames, close_panic_body)?.bind(body.clone());
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let response = {
-            let constructor = HttpResponse::new(
-                HttpStatus(200),
-                std::iter::empty::<(&str, &str)>(),
-                OwnedHttpBody::new(body.clone(), closing),
-                metadata,
-            );
-            let mut constructor = std::pin::pin!(constructor);
-            match constructor.as_mut().poll(&mut context) {
-                std::task::Poll::Ready(Ok(response)) => response,
-                _ => return Err("panic-body constructor failed".into()),
-            }
-        };
-        let read = response.read(cancellation.try_clone()?, false)?;
-        {
-            let mut read = std::pin::pin!(read);
-            assert!(read.as_mut().poll(&mut context).is_pending());
-            let _ = cancellation.request();
-            assert!(
-                matches!(read.as_mut().poll(&mut context),std::task::Poll::Ready(Ok(bytes)) if bytes.as_slice().is_ok_and(|bytes| bytes.is_empty()))
-            );
-        }
-        assert_eq!(body.reads.load(Ordering::SeqCst), 1);
-        let close = response.close(failures.reserve_failures()?);
-        let mut close = std::pin::pin!(close);
-        match close.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(Exit::FinalizationFailed(details)) => {
-                assert!(matches!(details.primary, crate::PrimaryOutcome::Succeeded));
-                assert!(
-                    matches!(details.first,crate::CleanupFailure::ReleaseDefect(defect) if defect.kind()==crate::DefectKind::CallbackPanic && defect.message()=="read abort panic")
-                );
-                assert!(details.rest.is_empty());
-            }
-            _ => return Err("read abort panic cleanup missing".into()),
-        }
-        Ok(())
+        verify_panic_body_abort(&f)
     }
 }
 
@@ -1523,7 +1554,7 @@ mod response_rejection_tests {
                 0 => Some(("one", "1")),
                 1 => {
                     if self.panic_fill {
-                        panic!("header fill panic")
+                        std::panic::resume_unwind(Box::new("header fill panic"));
                     }
                     Some(("two", "2"))
                 }
@@ -1568,6 +1599,231 @@ mod response_rejection_tests {
             self
         }
     }
+    struct RejectionFixture {
+        _memory: crate::memory::Memory<'static>,
+        frames: RunFrames,
+        cleanup: crate::PreparedCleanupConfig<FetchFailure>,
+        failures: crate::PreparedCleanupConfig<std::convert::Infallible>,
+        headers: HttpHeadersMemory,
+        responses: HttpResponseMemory,
+        scopes: crate::PreparedScopePool<FetchFailure>,
+        execution: crate::PreparedScopedExecution<FetchFailure>,
+        storage: crate::EffectConstruction<Provider, FetchFailure>,
+        requests: HttpRequestMemory,
+    }
+
+    fn prepare_rejection_responses(
+        memory: &crate::memory::PreparedMemory<'static>,
+        region: RegionId,
+    ) -> Result<(HttpHeadersMemory, HttpResponseMemory), Box<dyn std::error::Error>> {
+        let headers = HttpHeadersMemory::prepare(
+            memory,
+            region,
+            HttpHeadersCapacity {
+                tables: 1,
+                headers: 1,
+                key_bytes: 8,
+                value_bytes: 8,
+            },
+        )?;
+        let panics = crate::PreparedPanicPool::prepare(
+            memory,
+            region,
+            crate::PreparedPanicConfig {
+                slots: 8,
+                bytes_per_message: Bytes::new(128),
+                overflow: crate::PanicMessageOverflow::Utf8Prefix,
+            },
+        )?;
+        let utf8 = crate::PreparedUtf8DiagnosticPool::prepare(memory, region, 1)?;
+        let bodies = HttpBodyMemory::prepare(
+            memory,
+            region,
+            HttpBodyMemoryCapacity {
+                retained_bodies: 1,
+                body_bytes: 64,
+            },
+        )?;
+        let responses = HttpResponseMemory::prepare(
+            memory,
+            region,
+            HttpResponseMemoryCapacity {
+                responses: 1,
+                concurrent_reads: NonZeroUsize::MIN,
+                drain_listeners: 1,
+                cancellation_listeners: 1,
+            },
+            &headers,
+            &panics,
+            &utf8,
+            &bodies,
+        )?;
+        Ok((headers, responses))
+    }
+
+    fn prepare_rejection_fixture() -> Result<RejectionFixture, Box<dyn std::error::Error>> {
+        let region = RegionId(0);
+        let bytes = Bytes::new(8 * 1024 * 1024);
+        let memory = MemoryPlan::new(
+            bytes,
+            &[Partition {
+                id: region,
+                capacity: bytes,
+            }],
+        )?
+        .metadata(region)?
+        .alignment(64)?
+        .prepare()?;
+        let layout = Layout::from_size_align(16384, 64)?;
+        let recipes = memory.frames(region, 64, layout)?;
+        let frames = RunFrames::new(
+            memory.frames(region, 128, layout)?,
+            memory.frames(region, 64, layout)?,
+        )?
+        .with_cancellation(&memory, region, 4, 4)?;
+        let cleanup = crate::PreparedCleanupConfig::new(
+            crate::PreparedCleanupPool::<FetchFailure>::prepare(&memory, region, 16, 4)?,
+            memory.frames(
+                region,
+                16,
+                crate::PreparedCleanupPool::<FetchFailure>::frame_layout(),
+            )?,
+        );
+        let failures = crate::PreparedCleanupConfig::new(
+            crate::PreparedCleanupPool::<std::convert::Infallible>::prepare(
+                &memory, region, 8, 4,
+            )?,
+            memory.frames(
+                region,
+                8,
+                crate::PreparedCleanupPool::<std::convert::Infallible>::frame_layout(),
+            )?,
+        );
+        let (headers, responses) = prepare_rejection_responses(&memory, region)?;
+        let scopes = crate::effect_scope! {prepare_pool;memory:memory,metadata:region,scopes:1,limits:crate::PreparedScopeLimits {finalizers:1,segments:0},callbacks:memory.frames(region,16,layout)?,cleanup:cleanup.try_clone()?,}?;
+        let execution =
+            crate::effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
+        let storage =
+            crate::effect! {construction;pool:&recipes,on_capacity:FetchFailure::Memory,}?;
+        let requests = HttpRequestMemory::prepare(
+            &memory,
+            region,
+            HttpRequestMemoryCapacity {
+                urls: 1,
+                url_bytes: 128,
+                extension_methods: 0,
+                extension_method_bytes: 0,
+                bodies: 0,
+                body_bytes: 0,
+            },
+        )?;
+        let sealed = memory.seal();
+        Ok(RejectionFixture {
+            _memory: sealed,
+            frames,
+            cleanup,
+            failures,
+            headers,
+            responses,
+            scopes,
+            execution,
+            storage,
+            requests,
+        })
+    }
+
+    fn run_rejection_case(
+        fail_close: bool,
+        panic_fill: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let f = prepare_rejection_fixture()?;
+        let started = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let body_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(Provider {
+            started: started.clone(),
+            closed: closed.clone(),
+            fail_close,
+            panic_fill,
+        });
+        let called = body_calls.clone();
+        let body_storage = f.storage.try_clone()?;
+        let program = with_response(
+            &f.storage,
+            &HttpResponseContext {
+                cleanup: &f.cleanup,
+                response_failures: &f.failures,
+                response_memory: &f.responses,
+            },
+            &f.execution,
+            f.requests.request(
+                "http://fixture.invalid/headers",
+                HttpMethod::Get,
+                HttpHeaders::new(),
+                None,
+            )?,
+            |_| true,
+            |error| error,
+            move |_| {
+                called.fetch_add(1, Ordering::SeqCst);
+                crate::effect_sync! {storage:&body_storage,body:||(),}
+            },
+        );
+        let (outcome, allocations) = crate::telemetry::counted_test_allocations(|| {
+            let mut pending = pin!(program.run_with_frames(provider, f.frames.try_clone()?));
+            let mut outcome = None;
+            for _ in 0..4096 {
+                if let Poll::Ready(exit) = pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    outcome = Some(exit);
+                    break;
+                }
+            }
+            outcome.ok_or(MemoryError::Busy)
+        });
+        let outcome = outcome?;
+        if !panic_fill {
+            assert_eq!(
+                allocations, 0,
+                "response header rejection/retirement allocated globally"
+            );
+        }
+        drop(program);
+        match (fail_close, panic_fill, outcome) {
+            (false, false, Exit::Fail(FetchFailure::Memory(MemoryError::NoSlot))) => (),
+            (true, panic_fill, Exit::FinalizationFailed(details)) => {
+                if panic_fill {
+                    assert!(
+                        matches!(details.primary, crate::PrimaryOutcome::Defected(defect) if defect.kind() == crate::DefectKind::CallbackPanic)
+                    );
+                } else {
+                    assert!(matches!(
+                        details.primary,
+                        crate::PrimaryOutcome::Failed(FetchFailure::Memory(MemoryError::NoSlot))
+                    ));
+                }
+                assert!(
+                    matches!(details.first, crate::CleanupFailure::ReleaseDefect(defect) if defect.kind() == crate::DefectKind::Library(crate::LibraryDefect::ProviderClosed))
+                );
+                assert!(details.rest.is_empty());
+            }
+            (_, _, outcome) => {
+                return Err(format!("response overflow lost typed outcome: {outcome:?}").into());
+            }
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(f.scopes.active(), 0);
+        assert_eq!(f.frames.work.active(), 0);
+        assert_eq!(f.frames.cleanup.active(), 0);
+        assert!(f.responses.reads.try_checkout().is_ok());
+        assert!(f.headers.builder().is_ok());
+        Ok(())
+    }
+
     #[test]
     fn oversized_response_headers_retire_before_typed_refusal_and_preserve_close_failure()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1575,189 +1831,7 @@ mod response_rejection_tests {
             crate::telemetry::counted_test_allocations(|| std::hint::black_box(Box::new(1usize)));
         assert!(positive > 0, "allocation counter positive control");
         for (fail_close, panic_fill) in [(false, false), (true, false), (true, true)] {
-            let region = RegionId(0);
-            let bytes = Bytes::new(8 * 1024 * 1024);
-            let memory = MemoryPlan::new(
-                bytes,
-                &[Partition {
-                    id: region,
-                    capacity: bytes,
-                }],
-            )?
-            .metadata(region)?
-            .alignment(64)?
-            .prepare()?;
-            let layout = Layout::from_size_align(16384, 64)?;
-            let recipes = memory.frames(region, 64, layout)?;
-            let frames = RunFrames::new(
-                memory.frames(region, 128, layout)?,
-                memory.frames(region, 64, layout)?,
-            )?
-            .with_cancellation(&memory, region, 4, 4)?;
-            let cleanup = crate::PreparedCleanupConfig::new(
-                crate::PreparedCleanupPool::<FetchFailure>::prepare(&memory, region, 16, 4)?,
-                memory.frames(
-                    region,
-                    16,
-                    crate::PreparedCleanupPool::<FetchFailure>::frame_layout(),
-                )?,
-            );
-            let failures = crate::PreparedCleanupConfig::new(
-                crate::PreparedCleanupPool::<std::convert::Infallible>::prepare(
-                    &memory, region, 8, 4,
-                )?,
-                memory.frames(
-                    region,
-                    8,
-                    crate::PreparedCleanupPool::<std::convert::Infallible>::frame_layout(),
-                )?,
-            );
-            let headers = HttpHeadersMemory::prepare(
-                &memory,
-                region,
-                HttpHeadersCapacity {
-                    tables: 1,
-                    headers: 1,
-                    key_bytes: 8,
-                    value_bytes: 8,
-                },
-            )?;
-            let panics = crate::PreparedPanicPool::prepare(
-                &memory,
-                region,
-                crate::PreparedPanicConfig {
-                    slots: 8,
-                    bytes_per_message: Bytes::new(128),
-                    overflow: crate::PanicMessageOverflow::Utf8Prefix,
-                },
-            )?;
-            let utf8 = crate::PreparedUtf8DiagnosticPool::prepare(&memory, region, 1)?;
-            let bodies = HttpBodyMemory::prepare(
-                &memory,
-                region,
-                HttpBodyMemoryCapacity {
-                    retained_bodies: 1,
-                    body_bytes: 64,
-                },
-            )?;
-            let responses = HttpResponseMemory::prepare(
-                &memory,
-                region,
-                HttpResponseMemoryCapacity {
-                    responses: 1,
-                    concurrent_reads: NonZeroUsize::MIN,
-                    drain_listeners: 1,
-                    cancellation_listeners: 1,
-                },
-                &headers,
-                &panics,
-                &utf8,
-                &bodies,
-            )?;
-            let scopes = crate::effect_scope! {prepare_pool;memory:memory,metadata:region,scopes:1,limits:crate::PreparedScopeLimits {finalizers:1,segments:0},callbacks:memory.frames(region,16,layout)?,cleanup:cleanup.try_clone()?,}?;
-            let execution =
-                crate::effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
-            let storage =
-                crate::effect! {construction;pool:&recipes,on_capacity:FetchFailure::Memory,}?;
-            let started = Arc::new(AtomicUsize::new(0));
-            let closed = Arc::new(AtomicUsize::new(0));
-            let body_calls = Arc::new(AtomicUsize::new(0));
-            let provider = Arc::new(Provider {
-                started: started.clone(),
-                closed: closed.clone(),
-                fail_close,
-                panic_fill,
-            });
-            let called = body_calls.clone();
-            let body_storage = storage.try_clone()?;
-            let requests = HttpRequestMemory::prepare(
-                &memory,
-                region,
-                HttpRequestMemoryCapacity {
-                    urls: 1,
-                    url_bytes: 128,
-                    extension_methods: 0,
-                    extension_method_bytes: 0,
-                    bodies: 0,
-                    body_bytes: 0,
-                },
-            )?;
-            let _sealed = memory.seal();
-            let program = with_response(
-                &storage,
-                &HttpResponseContext {
-                    cleanup: &cleanup,
-                    response_failures: &failures,
-                    response_memory: &responses,
-                },
-                &execution,
-                requests.request(
-                    "http://fixture.invalid/headers",
-                    HttpMethod::Get,
-                    HttpHeaders::new(),
-                    None,
-                )?,
-                |_| true,
-                |error| error,
-                move |_| {
-                    called.fetch_add(1, Ordering::SeqCst);
-                    crate::effect_sync! {storage:&body_storage,body:||(),}
-                },
-            );
-            let (outcome, allocations) = crate::telemetry::counted_test_allocations(|| {
-                let mut pending = pin!(program.run_with_frames(provider, frames.try_clone()?));
-                let mut outcome = None;
-                for _ in 0..4096 {
-                    if let Poll::Ready(exit) = pending
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                    {
-                        outcome = Some(exit);
-                        break;
-                    }
-                }
-                outcome.ok_or(MemoryError::Busy)
-            });
-            let outcome = outcome?;
-            if !panic_fill {
-                assert_eq!(
-                    allocations, 0,
-                    "response header rejection/retirement allocated globally"
-                );
-            }
-            drop(program);
-            match (fail_close, panic_fill, outcome) {
-                (false, false, Exit::Fail(FetchFailure::Memory(MemoryError::NoSlot))) => (),
-                (true, panic_fill, Exit::FinalizationFailed(details)) => {
-                    if panic_fill {
-                        assert!(
-                            matches!(details.primary,crate::PrimaryOutcome::Defected(defect) if defect.kind()==crate::DefectKind::CallbackPanic)
-                        );
-                    } else {
-                        assert!(matches!(
-                            details.primary,
-                            crate::PrimaryOutcome::Failed(FetchFailure::Memory(
-                                MemoryError::NoSlot
-                            ))
-                        ));
-                    }
-                    assert!(
-                        matches!(details.first,crate::CleanupFailure::ReleaseDefect(defect) if defect.kind()==crate::DefectKind::Library(crate::LibraryDefect::ProviderClosed))
-                    );
-                    assert!(details.rest.is_empty());
-                }
-                (_, _, outcome) => {
-                    return Err(format!("response overflow lost typed outcome: {outcome:?}").into());
-                }
-            }
-            assert_eq!(started.load(Ordering::SeqCst), 1);
-            assert_eq!(closed.load(Ordering::SeqCst), 1);
-            assert_eq!(body_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(scopes.active(), 0);
-            assert_eq!(frames.work.active(), 0);
-            assert_eq!(frames.cleanup.active(), 0);
-            assert!(responses.reads.try_checkout().is_ok());
-            assert!(headers.builder().is_ok());
+            run_rejection_case(fail_close, panic_fill)?;
         }
         Ok(())
     }

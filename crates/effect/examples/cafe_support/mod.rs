@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 /// Physical activation/message bounds for the finite café stories.
 /// These stories use activation fences and do not submit cluster messages.
 #[must_use]
-pub fn activation_capacity() -> PreparedClusterStoreCapacity {
+pub const fn activation_capacity() -> PreparedClusterStoreCapacity {
     PreparedClusterStoreCapacity {
         activation: PreparedClusterActivationCapacity {
             addresses: NonZeroUsize::MIN.saturating_add(15),
@@ -55,7 +55,7 @@ pub fn activation_capacity() -> PreparedClusterStoreCapacity {
 }
 /// Retain explicit parsing bounds, including enough text width for the example stable identities.
 #[must_use]
-pub fn limits() -> ParseLimits {
+pub const fn limits() -> ParseLimits {
     ParseLimits {
         bytes: std::num::NonZeroUsize::MIN.saturating_add(4095),
         depth: std::num::NonZeroUsize::MIN.saturating_add(15),
@@ -66,7 +66,7 @@ pub fn limits() -> ParseLimits {
 }
 /// Binary bounds match the example's small typed event and queue records.
 #[must_use]
-pub fn binary_limits() -> BinaryLimits {
+pub const fn binary_limits() -> BinaryLimits {
     BinaryLimits {
         bytes: std::num::NonZeroUsize::MIN.saturating_add(4095),
         depth: std::num::NonZeroUsize::MIN.saturating_add(15),
@@ -77,7 +77,7 @@ pub fn binary_limits() -> BinaryLimits {
 }
 /// Explicit RPC framing policy used by unary, streaming and entity registration.
 #[must_use]
-pub fn rpc_policy() -> RpcEnvelopePolicy {
+pub const fn rpc_policy() -> RpcEnvelopePolicy {
     RpcEnvelopePolicy {
         frame: FramePolicy {
             maximum_payload: std::num::NonZeroUsize::MIN.saturating_add(4095),
@@ -87,7 +87,7 @@ pub fn rpc_policy() -> RpcEnvelopePolicy {
 }
 /// Pure example codec policy retains rejection/first-error semantics.
 #[must_use]
-pub fn parse_policy() -> ParsePolicy {
+pub const fn parse_policy() -> ParsePolicy {
     ParsePolicy {
         limits: limits(),
         errors: SchemaErrorMode::First,
@@ -102,6 +102,9 @@ impl KeyDomain for CafeKeys {
     const TAG: &'static str = "neighborhood-cafe";
 }
 /// Names and segments are explicit application vocabulary for the example's stored identities.
+///
+/// # Errors
+/// Returns a [`Defect`] if the namespace or stable key cannot be constructed.
 pub fn key(name: &str) -> Result<StableKey<CafeKeys>, Defect> {
     let namespace = KeyNamespace::<CafeKeys>::new("neighborhood-cafe")
         .map_err(|error| Defect::new(format!("example namespace: {error:?}")))?;
@@ -109,6 +112,9 @@ pub fn key(name: &str) -> Result<StableKey<CafeKeys>, Defect> {
         .map_err(|error| Defect::new(format!("example stable key: {error:?}")))
 }
 /// Binary wire identities remain explicit and independent of Rust type names.
+///
+/// # Errors
+/// Returns a [`Defect`] if the binary identity cannot be constructed.
 pub fn binary(name: &str) -> Result<BinaryIdentity, Defect> {
     BinaryIdentity::new(name, NonZeroU64::MIN)
         .map_err(|error| Defect::new(format!("example binary identity: {error:?}")))
@@ -204,9 +210,13 @@ impl Providers {
                 .spawn(work)
                 .map_err(Defect::from_io)?,
         );
+        drop(workers);
         Ok(())
     }
     /// Join every worker after effects have settled their scopes.
+    ///
+    /// # Errors
+    /// Returns the first worker lock, join, or execution [`Defect`].
     pub fn finish(&self) -> Result<(), Defect> {
         let workers = std::mem::take(
             &mut *self
@@ -260,7 +270,9 @@ impl BlockingExecutor for CoffeeBlocking {
 }
 impl<Services: Send + Sync + 'static, Sales: Send + Sync + 'static> Cafe<Services, Sales> {
     /// Open this local café with caller-prepared activation storage and explicit worker admission.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`effect::memory::MemoryError`] if cancellation authority cannot be initialized.
     pub fn open(
         services: Services,
         capacity: NonZeroUsize,

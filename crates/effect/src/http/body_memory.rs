@@ -309,6 +309,20 @@ mod tests {
     #[test]
     fn body_quota_and_validated_text_share_one_retained_allocation()
     -> Result<(), Box<dyn std::error::Error>> {
+        let (bodies, diagnostics, memory) = prepare_body_fixtures()?;
+        let _sealed = memory.seal();
+        let (_, positive) = counted_test_allocations(|| std::hint::black_box(Box::new(1usize)));
+        assert!(positive > 0);
+        let old_authority = exercise_valid_body_text(&bodies, &diagnostics)?;
+        exercise_invalid_body_utf8(&bodies, &diagnostics, &old_authority)?;
+        let (empty, _) = bodies.reserve_read()?;
+        assert_eq!(empty.as_slice()?, &[] as &[u8]);
+        drop(empty);
+        Ok(())
+    }
+
+    fn prepare_body_fixtures()
+    -> Result<(HttpBodyMemory, crate::PreparedUtf8DiagnosticPool, crate::memory::PreparedMemory<'static>), Box<dyn std::error::Error>> {
         let region = RegionId(0);
         let bytes = Bytes::new(1024 * 1024);
         let memory = MemoryPlan::new(
@@ -334,9 +348,13 @@ mod tests {
         let bodies = bodies?;
         assert_eq!(allocations, 0);
         let diagnostics = crate::PreparedUtf8DiagnosticPool::prepare(&memory, region, 1)?;
-        let _sealed = memory.seal();
-        let (_, positive) = counted_test_allocations(|| std::hint::black_box(Box::new(1usize)));
-        assert!(positive > 0);
+        Ok((bodies, diagnostics, memory))
+    }
+
+    fn exercise_valid_body_text(
+        bodies: &HttpBodyMemory,
+        diagnostics: &crate::PreparedUtf8DiagnosticPool,
+    ) -> Result<ReadAuthority, Box<dyn std::error::Error>> {
         let (result, allocations) = counted_test_allocations(|| {
             let diagnostic = diagnostics.try_reserve()?;
             let (mut body, authority) = bodies.reserve_read()?;
@@ -374,6 +392,14 @@ mod tests {
             .join()
             .map_err(|_| "body retirement panicked")?;
         assert_eq!(allocations, 0);
+        Ok(old_authority)
+    }
+
+    fn exercise_invalid_body_utf8(
+        bodies: &HttpBodyMemory,
+        diagnostics: &crate::PreparedUtf8DiagnosticPool,
+        old_authority: &ReadAuthority,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let invalid = [0xf0u8, 0x90];
         let expected = std::str::from_utf8(std::hint::black_box(&invalid))
             .err()
@@ -384,7 +410,7 @@ mod tests {
             let (mut body, authority) = bodies.reserve_read()?;
             assert!(!old_authority.accepts(&body));
             assert!(authority.accepts(&body));
-            assert!(body.as_slice()?.is_empty());
+            assert_eq!(body.as_slice()?, &[] as &[u8]);
             body.append(&invalid)?;
             let (error, body) = match body.finish_text() {
                 Err(TextFailure::Utf8 { error, body }) => (error, body),
@@ -414,9 +440,6 @@ mod tests {
         let defect = result?;
         assert_eq!(allocations, 0);
         drop(defect);
-        let (empty, _) = bodies.reserve_read()?;
-        assert!(empty.as_slice()?.is_empty());
-        drop(empty);
         Ok(())
     }
 }

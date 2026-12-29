@@ -16,7 +16,7 @@ fn resource(index: usize, releases: Arc<Mutex<Vec<usize>>>) -> ResourceBinding<u
             releases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(index)
+                .push(index);
         }, }
     }, }
 }
@@ -38,10 +38,10 @@ fn direct_branch_input_binds_before_selecting_a_continuation() {
                 if condition? {
                     effect_sync! { once; body: move || value + 1, }?
                 } else {
-                    effect_sync! { body: || panic!("unchosen condition branch"), }?
+                    effect_sync! { body: || std::panic::resume_unwind(Box::new("unchosen condition branch")), }?
                 }
             }
-            _ => effect_sync! { body: || panic!("unchosen match arm"), }?,
+            _ => effect_sync! { body: || std::panic::resume_unwind(Box::new("unchosen match arm")), }?,
         }
     };
     assert_eq!(observed.load(Ordering::SeqCst), 0);
@@ -51,7 +51,7 @@ fn direct_branch_input_binds_before_selecting_a_continuation() {
     let refused: Effect<u8, &'static str> = effect! {
         let input: Effect<u8, &'static str> = effect_fail! { error: "input", };
         match input? {
-            _ => effect_sync! { body: || panic!("refused input entered a branch"), }?,
+            _ => effect_sync! { body: || std::panic::resume_unwind(Box::new("refused input entered a branch")), }?,
         }
     };
     assert_eq!(block_on(refused.run(Arc::new(()))), Exit::Fail("input"));
@@ -72,29 +72,49 @@ fn grouped_program_releases_lexical_resources_before_outer_bind() {
                 7
             }, }
         }?;
-        assert_eq!(releases.lock().unwrap().as_slice(), &[11]);
+        assert_eq!(
+            releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            &[11]
+        );
         value
     };
-    assert!(observed.lock().unwrap().is_empty());
+    assert!(
+        observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
     assert_eq!(block_on(program.run(Arc::new(()))), Exit::Success(7));
-    assert_eq!(observed.lock().unwrap().as_slice(), &[11]);
+    assert_eq!(
+        observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_slice(),
+        &[11]
+    );
 }
 
 #[test]
 /// Checks that continuing or breaking a loop waits for releases in the scopes being exited.
-fn loop_continue_and_labelled_break_await_each_lexical_release() {
+fn loop_continue_and_labelled_break_await_each_lexical_release()
+-> Result<(), effect::memory::MemoryError> {
     let scope_memory = stream_memory::StreamMemory::<(), ()>::prepare(
         std::num::NonZeroUsize::MIN,
         PreparedScopeLimits {
             finalizers: 8,
             segments: 8,
         },
-    )
-    .unwrap();
-    let storage = scope_memory.construction(|_| ()).unwrap();
+    )?;
+    let storage = scope_memory.construction(|_| ())?;
+    let stream_memory::StreamMemory {
+        scopes, ..
+    } = &scope_memory;
     let releases = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&releases);
-    let program: Effect<(), ()> = effect! { storage: &storage; scopes: &scope_memory._scopes;
+    let program: Effect<(), ()> = effect! { storage: &storage; scopes: scopes;
         let releases = Arc::clone(&releases);
         'outer: for index in 0..3 {
             let _outer = resource(index, Arc::clone(&releases))?;
@@ -107,7 +127,7 @@ fn loop_continue_and_labelled_break_await_each_lexical_release() {
         assert_eq!(releases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(), &[0,10,1]);
     };
     assert_eq!(
-        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone()?)),
         Exit::Success(())
     );
     assert_eq!(
@@ -117,21 +137,25 @@ fn loop_continue_and_labelled_break_await_each_lexical_release() {
             .as_slice(),
         &[0, 10, 1]
     );
+    Ok(())
 }
 #[test]
 /// Checks that nested returns, pattern exits, and mutations of non-cloneable state follow Rust control flow.
-fn nested_returns_let_else_branch_mutation_and_nonclone_state_follow_rust_flow() {
+fn nested_returns_let_else_branch_mutation_and_nonclone_state_follow_rust_flow()
+-> Result<(), effect::memory::MemoryError> {
+    struct Owned(String);
     let scope_memory = stream_memory::StreamMemory::<(), ()>::prepare(
         std::num::NonZeroUsize::MIN,
         PreparedScopeLimits {
             finalizers: 8,
             segments: 8,
         },
-    )
-    .unwrap();
-    let storage = scope_memory.construction(|_| ()).unwrap();
-    struct Owned(String);
-    let program: Effect<String, ()> = effect! { storage: &storage; scopes: &scope_memory._scopes;
+    )?;
+    let storage = scope_memory.construction(|_| ())?;
+    let stream_memory::StreamMemory {
+        scopes, ..
+    } = &scope_memory;
+    let program: Effect<String, ()> = effect! { storage: &storage; scopes: scopes;
         let mut owned = Owned(String::new());
         for index in 0..3 {
             let value = effect_sync! { body: move || if index == 2 { None } else { Some(index) }, }?;
@@ -142,39 +166,42 @@ fn nested_returns_let_else_branch_mutation_and_nonclone_state_follow_rust_flow()
     };
     for _ in 0..2 {
         assert_eq!(
-            block_on(
-                program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())
-            ),
+            block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone()?)),
             Exit::Success(String::from("ab"))
         );
     }
+    Ok(())
 }
 #[test]
 /// Checks that returning retains the expected primary exit and each release failure.
-fn return_keeps_expected_primary_and_all_release_failures() {
+fn return_keeps_expected_primary_and_all_release_failures()
+-> Result<(), effect::memory::MemoryError> {
     let scope_memory = stream_memory::StreamMemory::<(), usize>::prepare(
         std::num::NonZeroUsize::MIN,
         PreparedScopeLimits {
             finalizers: 8,
             segments: 8,
         },
-    )
-    .unwrap();
-    let storage = scope_memory.construction(|_| usize::MAX).unwrap();
-    let program: Effect<(), usize> = effect! { storage: &storage; scopes: &scope_memory._scopes;
+    )?;
+    let storage = scope_memory.construction(|_| usize::MAX)?;
+    let stream_memory::StreamMemory {
+        scopes, ..
+    } = &scope_memory;
+    let program: Effect<(), usize> = effect! { storage: &storage; scopes: scopes;
         for index in 0..2 {
             let _resource = effect_resource! { binding; acquire: effect_sync! { body: move || index, }, release: |index,_| effect_resource! { release_try_sync; body: move || Err(index), }, }?;
             if index == 0 { effect_try_sync! { body: { let __dsl_error = || 99; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }?; }
         }
     };
     assert_eq!(
-        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap())),
+        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone()?)),
         Exit::FinalizationFailed(Finalization {
             primary: PrimaryOutcome::Failed(99),
             first: CleanupFailure::ReleaseFailure(0),
             rest: effect::CleanupFailures::default()
         })
     );
+    Ok(())
 }
 #[test]
 /// Checks that pure macro loops cooperate and observe cancellation through the scheduler.
@@ -186,20 +213,22 @@ fn pure_macro_loops_cooperate_and_observe_cancellation_without_a_magic_batch()
             finalizers: 8,
             segments: 8,
         },
-    )
-    .unwrap();
-    let storage = scope_memory.construction(|_| ()).unwrap();
+    )?;
+    let storage = scope_memory.construction(|_| ())?;
+    let stream_memory::StreamMemory {
+        scopes, ..
+    } = &scope_memory;
     let count = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&count);
     let env = Arc::new(Cancellation::try_new()?);
-    let program: Effect<(), (), Cancellation> = effect! { storage: &storage; scopes: &scope_memory._scopes;
+    let program: Effect<(), (), Cancellation> = effect! { storage: &storage; scopes: scopes;
         let count = Arc::clone(&count);
         loop { count.fetch_add(1,Ordering::SeqCst); }
     };
     let mut run =
         Box::pin(program.run_cancellable_with_frames(
             Arc::clone(&env),
-            scope_memory.frames.try_clone().unwrap(),
+            scope_memory.frames.try_clone()?,
         ));
     drive::until(run.as_mut(), || observed.load(Ordering::SeqCst) > 0);
     assert!(env.request());
@@ -259,7 +288,7 @@ fn named_resource_factory_retains_primary_and_cleanup() {
 
 /// Mapping a stream's error channel maps retained cleanup without copying the primary.
 #[test]
-fn named_stream_mapping_retains_cleanup_owner() {
+fn named_stream_mapping_retains_cleanup_owner() -> Result<(), Box<dyn std::error::Error>> {
     let opened = Arc::new(AtomicUsize::new(0));
     let opening = opened.clone();
     let released = Arc::new(AtomicUsize::new(0));
@@ -283,27 +312,31 @@ fn named_stream_mapping_retains_cleanup_owner() {
             finalizers: 1,
             segments: 0,
         },
-    )
-    .unwrap();
-    let storage = memory
-        .construction(|_| String::from("stream storage refused"))
-        .unwrap();
+    )?;
+    let storage = memory.construction(|_| String::from("stream storage refused"))?;
     let source_memory = stream_memory::StreamMemory::<usize, usize>::prepare(
         std::num::NonZeroUsize::MIN,
         effect::PreparedScopeLimits {
             finalizers: 1,
             segments: 0,
         },
-    )
-    .unwrap();
-    let source_storage = source_memory.construction(|_| usize::MAX).unwrap();
+    )?;
+    let source_storage = source_memory.construction(|_| usize::MAX)?;
+    let stream_memory::StreamMemory {
+        scopes: memory_scopes,
+        ..
+    } = &memory;
+    let stream_memory::StreamMemory {
+        scopes: source_scopes,
+        ..
+    } = &source_memory;
     let mapped = stream! { stream: source, storage: &source_storage, target: &storage, execution: &source_memory.execution,
     map_error |error| { format!("ticket-{error}") }, };
     let collected = mapped.run_collect(&storage, &memory.execution, &memory.output, None);
-    let held_child = source_memory._scopes.checkout().unwrap();
-    assert_eq!(source_memory._scopes.active(), 1);
+    let held_child = source_scopes.checkout()?;
+    assert_eq!(source_scopes.active(), 1);
     let refused =
-        block_on(collected.run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()))
+        block_on(collected.run_with_frames(Arc::new(()), memory.frames.try_clone()?))
             .into_failure::<()>()
             .map(drop);
     assert!(
@@ -317,16 +350,15 @@ fn named_stream_mapping_retains_cleanup_owner() {
     );
     assert_eq!(released.load(Ordering::SeqCst), 0);
     assert_eq!(
-        memory._scopes.active(),
+        memory_scopes.active(),
         0,
         "refused child retained its parent"
     );
     drop(held_child);
-    assert_eq!(source_memory._scopes.active(), 0);
-    let actual =
-        block_on(collected.run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()));
+    assert_eq!(source_scopes.active(), 0);
+    let actual = block_on(collected.run_with_frames(Arc::new(()), memory.frames.try_clone()?));
     let Exit::FinalizationFailed(actual) = actual else {
-        panic!("expected mapped primary and cleanup failure");
+        return Err("expected mapped primary and cleanup failure".into());
     };
     assert_eq!(
         actual,
@@ -338,6 +370,7 @@ fn named_stream_mapping_retains_cleanup_owner() {
     );
     assert_eq!(released.load(Ordering::SeqCst), 1);
     assert_eq!(opened.load(Ordering::SeqCst), 1);
-    assert_eq!(source_memory._scopes.active(), 0);
-    assert_eq!(memory._scopes.active(), 0);
+    assert_eq!(source_scopes.active(), 0);
+    assert_eq!(memory_scopes.active(), 0);
+    Ok(())
 }

@@ -6,13 +6,17 @@ use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
 use crate::event_ring::EventRing;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, REGION_TOKIO, prepare_subregion_exact_bytes};
-use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
+use crate::runtime::{
+    Either, MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures, u64_to_i64_sat,
+    usize_to_i64_sat,
+};
 use core::fmt::Write as _;
 use effect::memory::{FixedIndex, Memory, MemoryPolicy, MetadataLock, RegionId};
 use effect::{
-    Cancellation, ClockError, Effect, Exit, PreparedClockCapacity, PreparedClockError,
+    Cancellation, ClockError, Effect, Exit, LogLevel, PreparedClockCapacity, PreparedClockError,
     PreparedTestClock, effect_try_blocking, effect_try_future,
 };
+use effect_tracing::SinkFieldValue;
 use effect_tokio::{PreparedTokioClockError, PreparedTokioSleep};
 use std::fs::{self, File};
 use std::future::Future;
@@ -265,9 +269,43 @@ async fn run_timer_effect_and_emit(
         Ok(Exit::Success(())) => MandrillStatus::Ok,
         Ok(Exit::Fail(st)) => st,
         Ok(Exit::Interrupted) => MandrillStatus::Cancelled,
-        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillStatus::InternalDefect,
+        Ok(Exit::Die(_)) => {
+            env.otel_emit_borrowed(
+                LogLevel::Error,
+                "effect_tokio::task",
+                "tokio.task.defect",
+                &[
+                    ("op_id", SinkFieldValue::U64(op_id)),
+                    ("kind", SinkFieldValue::Str("timer_die")),
+                ],
+            );
+            MandrillStatus::InternalDefect
+        }
+        Ok(Exit::FinalizationFailed(_)) => {
+            env.otel_emit_borrowed(
+                LogLevel::Error,
+                "effect_tokio::task",
+                "tokio.task.defect",
+                &[
+                    ("op_id", SinkFieldValue::U64(op_id)),
+                    ("kind", SinkFieldValue::Str("timer_finalization_failed")),
+                ],
+            );
+            MandrillStatus::InternalDefect
+        }
         Err(mem) => map_memory_status(mem),
     };
+    if matches!(status, MandrillStatus::Ok | MandrillStatus::Timeout) {
+        env.otel_emit_borrowed(
+            LogLevel::Debug,
+            "effect_tokio::timer",
+            "tokio.timeout.fired",
+            &[
+                ("op_id", SinkFieldValue::U64(op_id)),
+                ("aux_id", SinkFieldValue::I64(u64_to_i64_sat(aux_id))),
+            ],
+        );
+    }
     let event = MandrillEvent {
         kind: MandrillEventKind::TimerFired as u32,
         status: status.as_i32(),
@@ -286,7 +324,7 @@ fn submit_prepared_sleep(
     sleep: PreparedTokioSleep,
     label: &'static str,
 ) -> BridgeResult<()> {
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let program: Effect<(), MandrillStatus, OpEnv> = effect_try_future! {
         once;
         body: move |cancel| async move {
@@ -315,6 +353,16 @@ fn submit_timer_duration(
         .reserve_sleep(delay)
         .map_err(|err| match err {
             PreparedTokioClockError::Memory(m) => {
+                let timers_cap = rt.config.tokio_timers;
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "effect_tokio::timer",
+                    "tokio.timer.exhausted",
+                    &[
+                        ("op_id", SinkFieldValue::U64(op_id)),
+                        ("timers_cap", SinkFieldValue::I64(i64::from(timers_cap))),
+                    ],
+                );
                 (map_memory_status(m), "PreparedTokioClock timer frame refused")
             }
             PreparedTokioClockError::Clock(_) => {
@@ -358,9 +406,33 @@ pub fn deadline_after_ns(rt: &MandrillRuntimeInner, delay_ns: u64) -> BridgeResu
         .env
         .prepared_clock
         .deadline_after(Duration::from_nanos(delay_ns))
-        .map_err(|err| (map_clock_err(&err), "deadline_after refused"))?;
+        .map_err(|err| {
+            if matches!(err, PreparedTokioClockError::Memory(_)) {
+                let (active, max) = rt.env.deadlines.with(|idx| (idx.len(), idx.capacity()));
+                rt.env.otel_emit_borrowed(
+                    LogLevel::Warn,
+                    "mandrill_runtime::cancel",
+                    "deadline.exhausted",
+                    &[
+                        ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                        ("max", SinkFieldValue::I64(usize_to_i64_sat(max))),
+                    ],
+                );
+            }
+            (map_clock_err(&err), "deadline_after refused")
+        })?;
     let seq = rt.env.next_deadline_seq.fetch_add(1, Ordering::Relaxed);
     if seq == 0 || seq > u64::from(u32::MAX) {
+        let (active, max) = rt.env.deadlines.with(|idx| (idx.len(), idx.capacity()));
+        rt.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "mandrill_runtime::cancel",
+            "deadline.exhausted",
+            &[
+                ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                ("max", SinkFieldValue::I64(usize_to_i64_sat(max))),
+            ],
+        );
         return Err((MandrillStatus::NoSlot, "deadline sequence exhausted"));
     }
     let id = (rt.env.runtime_instance_id << 32) | seq;
@@ -369,6 +441,16 @@ pub fn deadline_after_ns(rt: &MandrillRuntimeInner, delay_ns: u64) -> BridgeResu
         Ok(_) => Ok(id),
         Err((_, dropped)) => {
             drop(dropped);
+            let (active, max) = rt.env.deadlines.with(|idx| (idx.len(), idx.capacity()));
+            rt.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "mandrill_runtime::cancel",
+                "deadline.exhausted",
+                &[
+                    ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                    ("max", SinkFieldValue::I64(usize_to_i64_sat(max))),
+                ],
+            );
             Err((MandrillStatus::NoSlot, "deadline index capacity exhausted"))
         }
     }
@@ -411,7 +493,21 @@ pub fn submit_sleep_until(
         rt.env
             .prepared_clock
             .reserve_sleep_until(d)
-            .map_err(|err| (map_clock_err(&err), "reserve_sleep_until refused"))
+            .map_err(|err| {
+                if matches!(err, PreparedTokioClockError::Memory(_)) {
+                    let timers_cap = rt.config.tokio_timers;
+                    rt.env.otel_emit_borrowed(
+                        LogLevel::Warn,
+                        "effect_tokio::timer",
+                        "tokio.timer.exhausted",
+                        &[
+                            ("op_id", SinkFieldValue::U64(op_id)),
+                            ("timers_cap", SinkFieldValue::I64(i64::from(timers_cap))),
+                        ],
+                    );
+                }
+                (map_clock_err(&err), "reserve_sleep_until refused")
+            })
     })?;
     submit_prepared_sleep(rt, op_id, sleep, "sleep_until")
 }
@@ -571,7 +667,7 @@ pub fn test_clock_submit_sleep_ns(
             .sleep(Duration::from_nanos(delay_ns))
             .map_err(|e| map_prepared_test_clock_err(&e))
     })?;
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let program: Effect<(), MandrillStatus, OpEnv> = effect_try_future! {
         once;
         body: move |cancel| async move {
@@ -770,6 +866,90 @@ async fn run_blocking_effect_and_emit(
     push_blocking_bytes_event(&env, op_id, 0, trace_id_hi, trace_id_lo, outcome).await;
 }
 
+fn observe_blocking_defect(env: &MandrillRuntimeEnv, op_id: u64, kind: &'static str) {
+    env.otel_emit_borrowed(
+        LogLevel::Error,
+        "effect_tokio::task",
+        "tokio.task.defect",
+        &[
+            ("op_id", SinkFieldValue::U64(op_id)),
+            ("kind", SinkFieldValue::Str(kind)),
+        ],
+    );
+}
+
+fn observe_blocking_no_slot(env: &MandrillRuntimeEnv, op_id: u64) {
+    let active = env.blocking.active();
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect_tokio::blocking",
+        "tokio.blocking.saturated",
+        &[
+            ("op_id", SinkFieldValue::U64(op_id)),
+            ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+        ],
+    );
+}
+
+fn build_blocking_bytes_event(
+    env: &MandrillRuntimeEnv,
+    op_id: u64,
+    aux_id: u64,
+    outcome: Result<Exit<(u64, BlockingPayload), MandrillStatus>, effect::memory::MemoryError>,
+) -> MandrillEvent {
+    let make_err = |st: MandrillStatus| MandrillEvent {
+        kind: MandrillEventKind::BlockingOpComplete as u32,
+        status: st.as_i32(),
+        op_id,
+        ..MandrillEvent::empty()
+    };
+    match outcome {
+        Ok(Exit::Success((resolved_aux, payload))) => {
+            let eff_aux = if resolved_aux > 0 { resolved_aux } else { aux_id };
+            let bytes = payload.as_slice();
+            if bytes.is_empty() {
+                return MandrillEvent {
+                    kind: MandrillEventKind::BlockingOpComplete as u32,
+                    status: MandrillStatus::Ok.as_i32(),
+                    op_id,
+                    aux_id: eff_aux,
+                    ..MandrillEvent::empty()
+                };
+            }
+            match env.payloads.pin(bytes) {
+                Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
+                    kind: MandrillEventKind::BlockingOpComplete as u32,
+                    status: MandrillStatus::Ok.as_i32(),
+                    op_id,
+                    resource_id,
+                    aux_id: eff_aux,
+                    payload_len,
+                    payload_ptr,
+                    ..MandrillEvent::empty()
+                },
+                Err(st) => make_err(st),
+            }
+        }
+        Ok(Exit::Fail(st)) => make_err(st),
+        Ok(Exit::Interrupted) => make_err(MandrillStatus::Cancelled),
+        Ok(Exit::Die(_)) => {
+            observe_blocking_defect(env, op_id, "blocking_die");
+            make_err(MandrillStatus::InternalDefect)
+        }
+        Ok(Exit::FinalizationFailed(_)) => {
+            observe_blocking_defect(env, op_id, "blocking_finalization_failed");
+            make_err(MandrillStatus::InternalDefect)
+        }
+        Err(mem) => {
+            let st = map_memory_status(mem);
+            if st == MandrillStatus::NoSlot {
+                observe_blocking_no_slot(env, op_id);
+            }
+            make_err(st)
+        }
+    }
+}
+
 async fn push_blocking_bytes_event(
     env: &Arc<MandrillRuntimeEnv>,
     op_id: u64,
@@ -778,63 +958,7 @@ async fn push_blocking_bytes_event(
     trace_id_lo: u64,
     outcome: Result<Exit<(u64, BlockingPayload), MandrillStatus>, effect::memory::MemoryError>,
 ) {
-    let mut event = match outcome {
-        Ok(Exit::Success((resolved_aux, payload))) => {
-            let bytes = payload.as_slice();
-            if bytes.is_empty() {
-                MandrillEvent {
-                    kind: MandrillEventKind::BlockingOpComplete as u32,
-                    status: MandrillStatus::Ok.as_i32(),
-                    op_id,
-                    aux_id: if resolved_aux > 0 { resolved_aux } else { aux_id },
-                    ..MandrillEvent::empty()
-                }
-            } else {
-                match env.payloads.pin(bytes) {
-                    Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
-                        kind: MandrillEventKind::BlockingOpComplete as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id,
-                        aux_id: if resolved_aux > 0 { resolved_aux } else { aux_id },
-                        payload_len,
-                        payload_ptr,
-                        ..MandrillEvent::empty()
-                    },
-                    Err(st) => MandrillEvent {
-                        kind: MandrillEventKind::BlockingOpComplete as u32,
-                        status: st.as_i32(),
-                        op_id,
-                        ..MandrillEvent::empty()
-                    },
-                }
-            }
-        }
-        Ok(Exit::Fail(st)) => MandrillEvent {
-            kind: MandrillEventKind::BlockingOpComplete as u32,
-            status: st.as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
-        Ok(Exit::Interrupted) => MandrillEvent {
-            kind: MandrillEventKind::BlockingOpComplete as u32,
-            status: MandrillStatus::Cancelled.as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
-        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillEvent {
-            kind: MandrillEventKind::BlockingOpComplete as u32,
-            status: MandrillStatus::InternalDefect.as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
-        Err(mem) => MandrillEvent {
-            kind: MandrillEventKind::BlockingOpComplete as u32,
-            status: map_memory_status(mem).as_i32(),
-            op_id,
-            ..MandrillEvent::empty()
-        },
-    };
+    let mut event = build_blocking_bytes_event(env, op_id, aux_id, outcome);
     event.trace_id_hi = trace_id_hi;
     event.trace_id_lo = trace_id_lo;
     let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
@@ -851,6 +975,23 @@ async fn push_blocking_bytes_event(
     }
 }
 
+fn observe_blocking_saturation(rt: &MandrillRuntimeInner, op_id: u64) {
+    let active = rt.env.blocking.active();
+    let cap = usize::try_from(rt.config.tokio_blocking_admission).unwrap_or(usize::MAX);
+    if active >= cap {
+        rt.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_tokio::blocking",
+            "tokio.blocking.saturated",
+            &[
+                ("op_id", SinkFieldValue::U64(op_id)),
+                ("active", SinkFieldValue::I64(usize_to_i64_sat(active))),
+                ("cap", SinkFieldValue::I64(usize_to_i64_sat(cap))),
+            ],
+        );
+    }
+}
+
 /// Submit a bounded, cancel-aware `TokioBlocking` file read completing as `BlockingOpComplete`.
 pub fn submit_blocking_file_read(
     rt: &MandrillRuntimeInner,
@@ -864,7 +1005,8 @@ pub fn submit_blocking_file_read(
             "file path and max_bytes must be non-empty",
         ));
     }
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    observe_blocking_saturation(rt, op_id);
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let path_owned = path.to_owned();
     let read_eff = effect_try_blocking! {
         body: move |cancel| {
@@ -894,7 +1036,8 @@ pub fn submit_blocking_file_write_atomic(
     if path.is_empty() {
         return Err((MandrillStatus::InvalidArg, "file path must be non-empty"));
     }
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    observe_blocking_saturation(rt, op_id);
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let path_owned = path.to_owned();
     let data: Arc<[u8]> = Arc::from(bytes);
     let write_eff = effect_try_blocking! {
@@ -924,7 +1067,8 @@ pub fn submit_blocking_file_metadata(
     if path.is_empty() {
         return Err((MandrillStatus::InvalidArg, "file path must be non-empty"));
     }
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    observe_blocking_saturation(rt, op_id);
+    let (trace_id_hi, trace_id_lo, _) = crate::otel::call_trace_triplet();
     let path_owned = path.to_owned();
     let meta_eff = effect_try_blocking! {
         body: move |cancel| read_metadata_cancellable(&path_owned, &cancel),

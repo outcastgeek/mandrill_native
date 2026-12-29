@@ -75,7 +75,7 @@ pub enum FinalizerBatch<E: Send + 'static> {
 impl<E: Send + 'static> FinalizerBatch<E> {
     #[cfg(test)]
     /// Creates an empty growable system batch for storage contract checks.
-    pub(super) fn system() -> Self {
+    pub(super) const fn system() -> Self {
         Self::System {
             live: Vec::new(),
             next_sequence: 0,

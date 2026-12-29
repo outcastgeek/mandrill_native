@@ -12,7 +12,7 @@ use cafe_support::Cafe;
 use effect::memory::{Bytes, MemoryError, PreparedMemory, RegionId};
 use effect::{
     Effect, Exit, Pool, PreparedPoolSnapshots, PreparedPoolStorage, PreparedSemaphoreError, Scope,
-    effect, effect_permit, effect_scope, effect_try_blocking, memory, pool,
+    effect, effect_die, effect_permit, effect_scope, effect_try_blocking, memory, pool,
 };
 use std::num::NonZeroUsize;
 use std::{fs::File, io::Write, path::PathBuf, sync::Arc};
@@ -26,36 +26,84 @@ const CLEANUP_OUTCOMES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2);
 const CLEANUP_ENTRIES: usize = 4;
 const BOOK_REGION: RegionId = RegionId::named("book");
 
+fn append_receipts(
+    files: Pool<File, BookError>,
+    shared_scope: Arc<Scope<BookError>>,
+    control: &Arc<program_memory::ScopedExecution<Cafe, BookError>>,
+) -> Effect<(), BookError, Cafe> {
+    effect! {
+        storage: &control.storage;
+        scopes: &control.scopes;
+        let files = files.clone();
+        let shared_scope = Arc::clone(&shared_scope);
+        for receipt in ["104,Maya,950", "105,Lee,325"] {
+            let lease_scope = match shared_scope.try_clone() {
+                Ok(scope) => scope,
+                Err(error) => {
+                    effect_die! {
+                        defect: effect::Defect::new(format!("clone receipt-book lease scope: {error:?}")),
+                    }?
+                }
+            };
+            let file = pool! { acquire; pool: files, scope: lease_scope, }?;
+            let writing = match file.try_clone() {
+                Ok(lease) => lease,
+                Err(error) => {
+                    effect_die! {
+                        defect: effect::Defect::new(format!("clone receipt-book file lease: {error:?}")),
+                    }?
+                }
+            };
+            effect_try_blocking! {
+                once; body: move |_| {
+                    writing.with(|mut file| writeln!(file, "{receipt}"))
+                        .map_err(BookError::Owner)?.map_err(BookError::Io)
+                },
+            }?;
+            pool! { release; lease: file, }?;
+        }
+    }
+}
+
 /// The selected blocking provider acquires, writes and flushes the file.
 fn write_book(
     path: Arc<PathBuf>,
     memory: Arc<PreparedMemory<'static>>,
     snapshots: Arc<PreparedPoolSnapshots<File, BookError>>,
-    control: Arc<program_memory::ScopedExecution<Cafe, BookError>>,
+    control: &Arc<program_memory::ScopedExecution<Cafe, BookError>>,
 ) -> Effect<(), BookError, Cafe> {
-    let body_control = Arc::clone(&control);
+    let body_control = Arc::clone(control);
     effect_scope! {
         storage: &control.storage, execution: &control.execution,
         body: move |scope: Scope<BookError>| {
-            let path = path.clone();
-            let memory = memory.clone();
-            let snapshots = snapshots.clone();
+            let path = Arc::clone(&path);
+            let memory = Arc::clone(&memory);
+            let snapshots = Arc::clone(&snapshots);
             let body_control = Arc::clone(&body_control);
             let append_control = Arc::clone(&body_control);
+            let shared_scope = Arc::new(scope);
             effect! {
                 storage: &body_control.storage;
                 scopes: &body_control.scopes;
-                let scope = scope.clone();
-                let path = path.clone();
-                let memory = memory.clone();
-                let snapshots = snapshots.clone();
-                let append_control = append_control.clone();
+                let shared_scope = Arc::clone(&shared_scope);
+                let path = Arc::clone(&path);
+                let memory = Arc::clone(&memory);
+                let snapshots = Arc::clone(&snapshots);
+                let append_control = Arc::clone(&append_control);
+                let pool_scope = match shared_scope.try_clone() {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        effect_die! {
+                            defect: effect::Defect::new(format!("clone receipt-book pool scope: {error:?}")),
+                        }?
+                    }
+                };
                 let open = effect_try_blocking! {
                     body: move |_| File::options().write(true).create_new(true).open(path.as_ref()),
                     on_error: BookError::Io,
                 };
                 let files = pool! {
-                    scope: scope.clone(),
+                    scope: pool_scope,
                     memory: PreparedPoolStorage {
                         memory: memory.clone(), region: BOOK_REGION, capacity: FILES,
                         waiters: WAITERS, population_calls: POPULATION_CALLS,
@@ -74,24 +122,7 @@ fn write_book(
                 }?;
                 pool! { ensure_size; pool: files, target: FILES.get(), }?;
                 let outlet = effect_permit! { partitioned_make; capacity: NonZeroUsize::MIN, };
-                let using_files = files.clone(); let using_scope = scope.clone();
-                let append = effect! {
-                    storage: &append_control.storage;
-                    scopes: &append_control.scopes;
-                    let files = using_files.clone();
-                    let scope = using_scope.clone();
-                    for receipt in ["104,Maya,950", "105,Lee,325"] {
-                        let file = pool! { acquire; pool: files, scope: scope.clone(), }?;
-                        let writing = file.clone();
-                        effect_try_blocking! {
-                            once; body: move |_| {
-                                writing.with(|file| { let mut file = file; writeln!(file, "{receipt}") })
-                                    .map_err(BookError::Owner)?.map_err(BookError::Io)
-                            },
-                        }?;
-                        pool! { release; lease: file, }?;
-                    }
-                };
+                let append = append_receipts(files.clone(), shared_scope, &append_control);
                 effect_permit! {
                     partitioned; semaphore: outlet, key: String::from("front-counter"), permits: NonZeroUsize::MIN,
                     on_error: BookError::Admission, body: append,
@@ -177,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "receipt-book",
         BookError::Inspection,
     )?);
-    let program = write_book(path.clone(), memory, snapshots, Arc::clone(&control));
+    let program = write_book(Arc::clone(&path), memory, snapshots, &control);
     let result = futures_executor::block_on(
         program.run_with_frames(env.clone(), control.frames.try_clone()?),
     );
@@ -186,7 +217,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.message().to_owned())?;
     match result {
         Exit::Success(()) => {
-            use std::io::Write;
             writeln!(
                 std::io::stdout().lock(),
                 "Receipt book flushed and closed: {}.",

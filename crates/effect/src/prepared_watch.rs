@@ -455,7 +455,7 @@ mod tests {
     impl Drop for ValueDrop {
         fn drop(&mut self) {
             if self.panics {
-                std::panic::panic_any("old watch value panic");
+                std::panic::resume_unwind(Box::new("old watch value panic"));
             }
         }
     }
@@ -463,7 +463,7 @@ mod tests {
     impl std::task::Wake for PanicWake {
         fn wake(self: std::sync::Arc<Self>) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::panic::panic_any("watch observer panic");
+            std::panic::resume_unwind(Box::new("watch observer panic"));
         }
     }
 

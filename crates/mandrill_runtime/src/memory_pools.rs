@@ -8,8 +8,10 @@ use crate::abi::{
 use crate::ffi::{BridgeResult, RegionalHandleTable, map_memory_status};
 use crate::memory::{
     BASE_ALIGNMENT, REGION_EVENT_RING, memory_report_to_abi, memory_usage_to_abi,
-    prepare_subregion_exact_bytes, slot_pool_usage_to_abi,
+    observe_partition_exhausted, observe_region_usage, prepare_subregion_exact_bytes,
+    slot_pool_usage_to_abi,
 };
+use crate::runtime::MandrillRuntimeEnv;
 use effect::memory::{
     Buffer, BufferLease, Bytes, FramePool, Memory, MemoryPolicy, NativeAllocation,
     NativeAllocationClass, NativeAllocationDomain, NativeDomain as _, NativeRefusal, PinnedValue,
@@ -17,6 +19,7 @@ use effect::memory::{
 };
 use effect_server::partition_demand::layout_envelope;
 use std::alloc::Layout;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SCOPE_REGION_0: RegionId = RegionId::named("mandrill.scope.0");
@@ -72,7 +75,7 @@ impl ManagedScope {
         }
     }
 
-    fn usage(&self, region_idx: u32) -> BridgeResult<MandrillRegionUsage> {
+    fn raw_usage(&self, region_idx: u32) -> BridgeResult<effect::memory::MemoryUsage> {
         if region_idx != 0 {
             return Err((MandrillStatus::NotFound, "unknown scope region index"));
         }
@@ -81,9 +84,7 @@ impl ManagedScope {
             Some(ScopePhase::Sealed(m)) => m.usage(self.region),
             None => return Err((MandrillStatus::Closed, "memory scope unavailable")),
         };
-        usage
-            .map(memory_usage_to_abi)
-            .map_err(|e| (map_memory_status(e), "scope region usage query failed"))
+        usage.map_err(|e| (map_memory_status(e), "scope region usage query failed"))
     }
 
     fn alloc_buffer(&self, capacity: usize) -> BridgeResult<Buffer<'static>> {
@@ -290,6 +291,7 @@ const fn map_native_refusal(refusal: NativeRefusal) -> (MandrillStatus, &'static
 
 /// Owned regional memory scopes, typed buffer/text/frame pools, and native domains.
 pub struct MemoryPoolsState {
+    env: Arc<MandrillRuntimeEnv>,
     alloc: RegionAllocator<'static>,
     cap: usize,
     next_id: AtomicU64,
@@ -305,8 +307,13 @@ pub struct MemoryPoolsState {
 
 impl MemoryPoolsState {
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>, cap: usize) -> Self {
+    pub const fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: RegionAllocator<'static>,
+        cap: usize,
+    ) -> Self {
         Self {
+            env,
             alloc,
             cap,
             next_id: AtomicU64::new(1),
@@ -400,7 +407,7 @@ impl MemoryPoolsState {
         if requested == 0 {
             return Err((MandrillStatus::InvalidConfig, "scope bytes must be > 0"));
         }
-        let prepared = prepare_subregion_exact_bytes(
+        let prepared = match prepare_subregion_exact_bytes(
             memory,
             REGION_EVENT_RING,
             SCOPE_REGION_0,
@@ -408,7 +415,20 @@ impl MemoryPoolsState {
             align,
             policy,
             "MemoryScope preparation refused",
-        )?;
+        ) {
+            Ok(pm) => pm,
+            Err(err) => {
+                if matches!(err.0, MandrillStatus::MemoryUnderbudget | MandrillStatus::NoSlot) {
+                    observe_partition_exhausted(
+                        &self.env,
+                        "event_ring",
+                        requested,
+                        memory.usage(REGION_EVENT_RING).ok(),
+                    );
+                }
+                return Err(err);
+            }
+        };
         let id = self.alloc_id();
         let scope = ManagedScope {
             phase: Some(ScopePhase::Prepared(prepared)),
@@ -440,9 +460,12 @@ impl MemoryPoolsState {
     }
 
     pub fn scope_usage(&self, scope_id: u64, region_idx: u32) -> BridgeResult<MandrillRegionUsage> {
-        self.scopes
-            .get_with(&scope_id, |scope| scope.usage(region_idx))
-            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))
+        let raw = self
+            .scopes
+            .get_with(&scope_id, |scope| scope.raw_usage(region_idx))
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
+        observe_region_usage(&self.env, "memory_scope", raw);
+        Ok(memory_usage_to_abi(raw))
     }
 
     pub fn scope_close(&self, scope_id: u64) -> BridgeResult<()> {
@@ -471,10 +494,22 @@ impl MemoryPoolsState {
         if capacity == 0 {
             return Err((MandrillStatus::InvalidArg, "buffer capacity must be > 0"));
         }
-        let buf = self
+        let buf = match self
             .scopes
-            .get_with(&scope_id, |scope| scope.alloc_buffer(capacity))
-            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
+            .get_with(&scope_id, |scope| {
+                let res = scope.alloc_buffer(capacity);
+                let usage = res.is_err().then(|| scope.raw_usage(0).ok()).flatten();
+                (res, usage)
+            }) {
+            Some((Ok(b), _)) => b,
+            Some((Err(err), usage)) => {
+                if matches!(err.0, MandrillStatus::MemoryUnderbudget | MandrillStatus::NoSlot) {
+                    observe_partition_exhausted(&self.env, "memory_scope", capacity, usage);
+                }
+                return Err(err);
+            }
+            None => return Err((MandrillStatus::NotFound, "memory scope not found")),
+        };
         let id = self.alloc_id();
         self.insert_handle(
             &self.buffers,
@@ -595,10 +630,22 @@ impl MemoryPoolsState {
         if capacity == 0 {
             return Err((MandrillStatus::InvalidArg, "text capacity must be > 0"));
         }
-        let text = self
+        let text = match self
             .scopes
-            .get_with(&scope_id, |scope| scope.alloc_text(capacity))
-            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
+            .get_with(&scope_id, |scope| {
+                let res = scope.alloc_text(capacity);
+                let usage = res.is_err().then(|| scope.raw_usage(0).ok()).flatten();
+                (res, usage)
+            }) {
+            Some((Ok(t), _)) => t,
+            Some((Err(err), usage)) => {
+                if matches!(err.0, MandrillStatus::MemoryUnderbudget | MandrillStatus::NoSlot) {
+                    observe_partition_exhausted(&self.env, "memory_scope", capacity, usage);
+                }
+                return Err(err);
+            }
+            None => return Err((MandrillStatus::NotFound, "memory scope not found")),
+        };
         let id = self.alloc_id();
         self.insert_handle(
             &self.texts,
@@ -673,13 +720,21 @@ impl MemoryPoolsState {
     }
 
     pub fn slot_pool_checkout(&self, pool_id: u64) -> BridgeResult<u64> {
-        let lease = self
+        let lease = match self
             .slot_pools
             .get_with(&pool_id, |pool| {
                 pool.try_checkout()
                     .map_err(|e| (map_memory_status(e), "SlotPool checkout refused"))
             })
-            .unwrap_or(Err((MandrillStatus::NotFound, "slot pool not found")))?;
+            .unwrap_or(Err((MandrillStatus::NotFound, "slot pool not found"))) {
+            Ok(l) => l,
+            Err(err) => {
+                if err.0 == MandrillStatus::NoSlot {
+                    self.env.observe_run_frames_no_slot("slot_pool");
+                }
+                return Err(err);
+            }
+        };
         let buf_id = self.alloc_id();
         self.insert_handle(
             &self.buffers,
@@ -758,7 +813,7 @@ impl MemoryPoolsState {
     }
 
     pub fn frame_pool_reserve(&self, pool_id: u64) -> BridgeResult<u64> {
-        let entry = self
+        let entry = match self
             .frame_pools
             .get_with(&pool_id, |pool| {
                 let frame = pool.tier.reserve(&pool.pool)?;
@@ -767,7 +822,15 @@ impl MemoryPoolsState {
                     frame,
                 })
             })
-            .unwrap_or(Err((MandrillStatus::NotFound, "frame pool not found")))?;
+            .unwrap_or(Err((MandrillStatus::NotFound, "frame pool not found"))) {
+            Ok(e) => e,
+            Err(err) => {
+                if err.0 == MandrillStatus::NoSlot {
+                    self.env.observe_run_frames_no_slot("frame_pool");
+                }
+                return Err(err);
+            }
+        };
         let frame_id = self.alloc_id();
         self.insert_handle(
             &self.frames,
@@ -885,7 +948,7 @@ impl MemoryPoolsState {
         let eff_align = if align == 0 { 1 } else { align };
         let layout = Layout::from_size_align(bytes, eff_align)
             .map_err(|_| (MandrillStatus::InvalidConfig, "invalid native allocation layout"))?;
-        let alloc = self
+        let alloc = match self
             .native_domains
             .get_with(&domain_id, |domain| {
                 domain.try_allocate(layout).map_err(map_native_refusal)
@@ -893,7 +956,15 @@ impl MemoryPoolsState {
             .unwrap_or(Err((
                 MandrillStatus::NotFound,
                 "native allocation domain not found",
-            )))?;
+            ))) {
+            Ok(a) => a,
+            Err(err) => {
+                if matches!(err.0, MandrillStatus::MemoryUnderbudget | MandrillStatus::NoSlot) {
+                    observe_partition_exhausted(&self.env, "native_domain", bytes, None);
+                }
+                return Err(err);
+            }
+        };
         let id = self.alloc_id();
         self.insert_handle(
             &self.native_allocs,

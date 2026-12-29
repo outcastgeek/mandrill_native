@@ -417,7 +417,10 @@ fn prepared_batch(input: TokenStream, path: &TokenStream) -> syn::Result<TokenSt
                 } else if name == "statements" {
                     arity(&name, &values, 1)?;
                     let [value] = values.as_slice() else {
-                        return Err(syn::Error::new(name.span(), "expected one statement iterator"));
+                        return Err(syn::Error::new(
+                            name.span(),
+                            "expected one statement iterator",
+                        ));
                     };
                     body.push(quote!(
                         for __prepared_batch_stmt in #value {
@@ -1458,61 +1461,40 @@ fn sql_scope_body(expr: Expr, path: &TokenStream) -> syn::Result<TokenStream> {
     Ok(quote!(move |#inputs| #body))
 }
 
+/// Dispatch `sql!` by its leading mode identifier or fall back to statement construction.
+fn expand_sql(input: TokenStream, path: &TokenStream) -> syn::Result<TokenStream> {
+    if let Some(proc_macro2::TokenTree::Ident(mode)) = input.clone().into_iter().next() {
+        let mode_name = mode.to_string();
+        return match mode_name.as_str() {
+            "prepared_rows" => prepared_rows(input, path),
+            "atomic_query" => atomic_query(input),
+            "prepared_statement_pool" => prepared_statement_pool(input, path),
+            "client" => client(input, path),
+            "prepared_session_pool" => prepared_session_pool(input, path),
+            "prepared_native_rows" => prepared_native_rows(input, path),
+            "prepared_batch_pool" => prepared_batch_pool(input, path),
+            "prepared_batch" => prepared_batch(input, path),
+            "atomic_batch" => atomic_batch(input),
+            "reserve_rows" => reserve_rows(input),
+            "reserve_session" => reserve_session(input),
+            "prepared_statement" => prepared_statement(input, path),
+            name if NATIVE_OPERATIONS.contains(&name) => {
+                (|stream: ParseStream<'_>| native_operation(stream, path)).parse2(input)
+            }
+            "execute" | "query" | "first" | "first_prepared" | "scalar" | "session" | "native"
+            | "transaction" | "transaction_once" | "savepoint" | "savepoint_once" | "fold"
+            | "fold_effect" | "batch" => operation(input, path),
+            _ => statement(input, path),
+        };
+    }
+    statement(input, path)
+}
+
 /// Dispatch only the five approved SQL entry points through the existing shared proc-macro registry.
 pub fn expand(name: &str, input: TokenStream) -> syn::Result<TokenStream> {
     let path = crate::extension_support::crate_path("effect-sql")?;
     match name {
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_rows") => {
-            prepared_rows(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "atomic_query") => {
-            atomic_query(input)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_statement_pool") => {
-            prepared_statement_pool(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "client") => {
-            client(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_session_pool") => {
-            prepared_session_pool(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_native_rows") => {
-            prepared_native_rows(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_batch_pool") => {
-            prepared_batch_pool(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_batch") => {
-            prepared_batch(input, &path)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "atomic_batch") => {
-            atomic_batch(input)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "reserve_rows") => {
-            reserve_rows(input)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "reserve_session") => {
-            reserve_session(input)
-        }
-        "sql" if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode)) if mode == "prepared_statement") => {
-            prepared_statement(input, &path)
-        }
-        "sql"
-            if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
-            if NATIVE_OPERATIONS.contains(&mode.to_string().as_str())) =>
-        {
-            (|stream: ParseStream<'_>| native_operation(stream, &path)).parse2(input)
-        }
-        "sql"
-            if matches!(input.clone().into_iter().next(), Some(proc_macro2::TokenTree::Ident(mode))
-            if matches!(mode.to_string().as_str(), "execute" | "query" | "first" | "first_prepared"
-                | "scalar" | "session" | "native" | "transaction" | "transaction_once"
-                | "savepoint" | "savepoint_once" | "fold" | "fold_effect" | "batch")) =>
-        {
-            operation(input, &path)
-        }
-        "sql" => statement(input, &path),
+        "sql" => expand_sql(input, &path),
         "sql_insert" => mutation(input, &path, false),
         "sql_update" => mutation(input, &path, true),
         "row" => row_program(input, &path),

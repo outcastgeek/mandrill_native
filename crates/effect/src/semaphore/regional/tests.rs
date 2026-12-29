@@ -42,7 +42,7 @@ fn frames(
 }
 /// Drive a semaphore operation and fail if it remains pending.
 fn ready<A: Send + 'static, R: Send + Sync + 'static>(
-    program: Effect<A, SemaphoreError, R>,
+    program: &Effect<A, SemaphoreError, R>,
     frames: &RunFrames,
     env: &Arc<R>,
 ) -> Result<A, SemaphoreError> {
@@ -90,7 +90,7 @@ fn cold_descriptor_handle_permit_release_and_reuse_allocate_nothing()
         let semaphore = Semaphore::new_with_memory(2, &descriptor)?;
         let alias = semaphore.try_clone().map_err(SemaphoreError::Memory)?;
         let mut permit = ready(
-            semaphore.try_acquire(NonZeroUsize::MIN.saturating_add(1)),
+            &semaphore.try_acquire(NonZeroUsize::MIN.saturating_add(1)),
             &frames,
             &env,
         )?
@@ -104,17 +104,17 @@ fn cold_descriptor_handle_permit_release_and_reuse_allocate_nothing()
         assert!(!permit.release_now()?);
         drop(permit);
         let fresh = Semaphore::new_with_memory(0, &descriptor)?;
-        assert_eq!(ready(fresh.available(), &frames, &env)?, 0);
+        assert_eq!(ready(&fresh.available(), &frames, &env)?, 0);
         ready(
-            fresh.add_permits(NonZeroUsize::MIN.saturating_add(1)),
+            &fresh.add_permits(NonZeroUsize::MIN.saturating_add(1)),
             &frames,
             &env,
         )?;
         assert_eq!(
-            ready(fresh.add_permits(NonZeroUsize::MIN), &frames, &env),
+            ready(&fresh.add_permits(NonZeroUsize::MIN), &frames, &env),
             Err(SemaphoreError::CapacityExceeded)
         );
-        assert_eq!(ready(fresh.available(), &frames, &env)?, 2);
+        assert_eq!(ready(&fresh.available(), &frames, &env)?, 2);
         drop(fresh);
         Ok::<_, SemaphoreError>(())
     });
@@ -163,7 +163,7 @@ enum RaceStage {
     UnexpectedExit(
         /** Stage at which acquisition settled. */ &'static str,
         /** Actual terminal outcome, including any returned permit. */
-        Exit<SemaphorePermit, SemaphoreError>,
+        Box<Exit<SemaphorePermit, SemaphoreError>>,
     ),
     /// Follower remained pending after the refund should have made permits available.
     FollowerPending,
@@ -177,7 +177,7 @@ impl std::fmt::Debug for RaceStage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Failure(stage, error) => formatter.debug_tuple(stage).field(error).finish(),
-            Self::UnexpectedExit(stage, exit) => match exit {
+            Self::UnexpectedExit(stage, exit) => match exit.as_ref() {
                 Exit::Success(permit) => formatter
                     .debug_tuple(stage)
                     .field(&"Success")
@@ -203,6 +203,88 @@ impl std::fmt::Debug for RaceStage {
         }
     }
 }
+fn exercise_fifo_grant_cancellation(
+    program: &Effect<SemaphorePermit, SemaphoreError, Environment>,
+    handle: &RegionalHandle,
+    held: PreparedSemaphorePermit,
+    wake: &CancelOnWake,
+    waker: &Waker,
+    environment: &Arc<Environment>,
+    frames: &RunFrames,
+) -> Result<(), RaceStage> {
+    let future = program.run_cancellable_with_frames(
+        Arc::clone(environment),
+        frames
+            .try_clone()
+            .map_err(|error| RaceStage::Failure("run frame aliases", SemaphoreError::Memory(error)))?,
+    );
+    let mut future = pin!(future);
+    for _ in 0..32 {
+        if let Poll::Ready(exit) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            return Err(RaceStage::UnexpectedExit("before release", Box::new(exit)));
+        }
+    }
+    let follower = handle
+        .owner
+        .acquire(NonZeroUsize::MIN)
+        .map_err(|failure| RaceStage::Failure("follower admission", error(&failure)))?;
+    let mut follower = pin!(follower);
+    assert!(
+        follower
+            .as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    drop(held);
+    assert!(
+        follower
+            .as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending(),
+        "follower bypassed the earlier FIFO request"
+    );
+    wake.armed.store(true, Ordering::Release);
+    let mut interrupted = false;
+    for _ in 0..128 {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Exit::Interrupted) => {
+                interrupted = true;
+                break;
+            }
+            Poll::Ready(exit) => {
+                return Err(RaceStage::UnexpectedExit(
+                    "after grant notification",
+                    Box::new(exit),
+                ));
+            }
+            Poll::Pending => {}
+        }
+    }
+    if !interrupted {
+        return Err(RaceStage::FirstPending);
+    }
+    let follower = match follower
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(Ok(permit)) => permit,
+        Poll::Ready(Err(error)) => return Err(RaceStage::Failure("follower poll", error)),
+        Poll::Pending => return Err(RaceStage::FollowerPending),
+    };
+    drop(follower);
+    let available = handle.owner.available_now();
+    if available != 1 {
+        return Err(RaceStage::Available(available));
+    }
+    Ok(())
+}
+
 #[test]
 /// Race a FIFO grant against cancellation and check exactly one refund while the future retains its instance.
 fn fifo_grant_cancellation_refunds_once_and_future_retains_instance()
@@ -234,77 +316,15 @@ fn fifo_grant_cancellation_refunds_once_and_future_retains_instance()
         crate::effect_permit! { acquire; semaphore: &semaphore, count: NonZeroUsize::MIN, };
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
-        let future = program.run_cancellable_with_frames(
-            Arc::clone(&environment),
-            frames.try_clone().map_err(|error| {
-                RaceStage::Failure("run frame aliases", SemaphoreError::Memory(error))
-            })?,
-        );
-        let mut future = pin!(future);
-        for _ in 0..32 {
-            if let Poll::Ready(exit) = future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                return Err(RaceStage::UnexpectedExit("before release", exit));
-            }
-        }
-        let follower = handle
-            .owner
-            .acquire(NonZeroUsize::MIN)
-            .map_err(|failure| RaceStage::Failure("follower admission", error(&failure)))?;
-        let mut follower = pin!(follower);
-        assert!(
-            follower
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
-        drop(held);
-        // AtomicWaker::wake consumed the prior registration at release. This
-        // real FIFO poll re-registers the still-blocked follower before arming
-        // the separate grant-notification race; it performs no allocator warm-up.
-        assert!(
-            follower
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending(),
-            "follower bypassed the earlier FIFO request"
-        );
-        wake.armed.store(true, Ordering::Release);
-        let mut interrupted = false;
-        for _ in 0..128 {
-            match future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Ready(Exit::Interrupted) => {
-                    interrupted = true;
-                    break;
-                }
-                Poll::Ready(exit) => {
-                    return Err(RaceStage::UnexpectedExit("after grant notification", exit));
-                }
-                Poll::Pending => {}
-            }
-        }
-        if !interrupted {
-            return Err(RaceStage::FirstPending);
-        }
-        let follower = match follower
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(Ok(permit)) => permit,
-            Poll::Ready(Err(error)) => return Err(RaceStage::Failure("follower poll", error)),
-            Poll::Pending => return Err(RaceStage::FollowerPending),
-        };
-        drop(follower);
-        let available = handle.owner.available_now();
-        if available != 1 {
-            return Err(RaceStage::Available(available));
-        }
-        Ok::<_, RaceStage>(())
+        exercise_fifo_grant_cancellation(
+            &program,
+            &handle,
+            held,
+            &wake,
+            &waker,
+            &environment,
+            &frames,
+        )
     });
     result.map_err(|stage| format!("FIFO race stage: {stage:?}"))?;
     assert_eq!(allocations, 0);
@@ -319,7 +339,7 @@ fn fifo_grant_cancellation_refunds_once_and_future_retains_instance()
     drop(pending);
     let fresh = Semaphore::new_with_memory(0, &descriptor)?;
     assert_eq!(
-        ready(fresh.available(), &frames, &Arc::new(()))
+        ready(&fresh.available(), &frames, &Arc::new(()))
             .map_err(|error| format!("fresh instance read: {error:?}"))?,
         0
     );
@@ -336,15 +356,15 @@ fn maximum_issued_count_rejects_add_and_release_returns_once()
     let semaphore = Semaphore::new_with_memory(usize::MAX, &descriptor)?;
     let env = Arc::new(());
     let _sealed = memory.seal();
-    let mut permit = ready(semaphore.try_acquire(NonZeroUsize::MIN), &frames, &env)?
+    let mut permit = ready(&semaphore.try_acquire(NonZeroUsize::MIN), &frames, &env)?
         .ok_or(SemaphoreError::PermitAccountingViolation)?;
     assert_eq!(
-        ready(semaphore.add_permits(NonZeroUsize::MIN), &frames, &env),
+        ready(&semaphore.add_permits(NonZeroUsize::MIN), &frames, &env),
         Err(SemaphoreError::CapacityExceeded)
     );
     assert!(permit.release_now()?);
     assert!(!permit.release_now()?);
-    assert_eq!(ready(semaphore.available(), &frames, &env)?, usize::MAX);
+    assert_eq!(ready(&semaphore.available(), &frames, &env)?, usize::MAX);
     Ok(())
 }
 
@@ -378,7 +398,7 @@ fn scoped_cleanup_refusal_preserves_permits_then_close_invalidates_aliases_once(
     let _sealed = memory.seal();
     let (result, allocations) = counted_test_allocations(|| {
         let refused = ready(
-            semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
+            &semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
             &frames,
             &environment,
         );
@@ -386,27 +406,27 @@ fn scoped_cleanup_refusal_preserves_permits_then_close_invalidates_aliases_once(
             refused,
             Err(SemaphoreError::Memory(MemoryError::NoSlot))
         ));
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         drop(held);
         let resource = ready(
-            semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
+            &semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
             &frames,
             &environment,
         )?;
         let alias = resource.try_clone().map_err(SemaphoreError::Memory)?;
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 0);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 0);
         assert!(matches!(
-            ready(scope.close(), &frames, &environment)?,
+            ready(&scope.close(), &frames, &environment)?,
             crate::ScopeCloseStatus::Clean
         ));
         assert!(resource.with(|_| ()).is_err());
         assert!(alias.with(|_| ()).is_err());
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         assert!(matches!(
-            ready(scope.close(), &frames, &environment)?,
+            ready(&scope.close(), &frames, &environment)?,
             crate::ScopeCloseStatus::Clean
         ));
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         drop((resource, alias));
         Ok::<_, SemaphoreError>(())
     });
@@ -488,29 +508,29 @@ fn cancelling_scoped_wait_returns_registration_capacity_before_retry()
             }
             assert!(interrupted);
         }
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 0);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 0);
         ready(
-            semaphore.add_permits(NonZeroUsize::MIN),
+            &semaphore.add_permits(NonZeroUsize::MIN),
             &frames,
             &environment,
         )?;
         // This independent run has its own prepared cancellation context. The
         // same one-entry scope proves the cancelled preflight was returned.
         let resource = ready(
-            semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
+            &semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
             &frames,
             &environment,
         )?;
         let alias = resource.try_clone().map_err(SemaphoreError::Memory)?;
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 0);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 0);
         assert!(matches!(
-            ready(scope.close(), &frames, &environment)?,
+            ready(&scope.close(), &frames, &environment)?,
             crate::ScopeCloseStatus::Clean
         ));
         assert!(alias.with(|_| ()).is_err());
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         drop((resource, alias));
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         Ok::<_, SemaphoreError>(())
     });
     result?;
@@ -570,11 +590,11 @@ fn scope_close_racing_pending_acquisition_releases_late_permit_once()
                 Err(PreparedSemaphoreError::Memory(MemoryError::NoSlot))
             ));
             assert!(matches!(
-                ready(scope.close(), &frames, &environment)?,
+                ready(&scope.close(), &frames, &environment)?,
                 crate::ScopeCloseStatus::Clean
             ));
             ready(
-                semaphore.add_permits(NonZeroUsize::MIN),
+                &semaphore.add_permits(NonZeroUsize::MIN),
                 &frames,
                 &environment,
             )?;
@@ -593,12 +613,12 @@ fn scope_close_racing_pending_acquisition_releases_late_permit_once()
             }
             assert!(rejected);
         }
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         assert!(matches!(
-            ready(scope.close(), &frames, &environment)?,
+            ready(&scope.close(), &frames, &environment)?,
             crate::ScopeCloseStatus::Clean
         ));
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         Ok::<_, SemaphoreError>(())
     });
     result?;
@@ -636,7 +656,7 @@ fn ordinary_scoped_release_accounting_error_remains_typed_and_invalidates_aliase
     let environment = Arc::new(());
     let _sealed = memory.seal();
     let resource = ready(
-        semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
+        &semaphore.acquire_scoped(&scope, &construction, &cleanup, NonZeroUsize::MIN),
         &frames,
         &environment,
     )?;
@@ -652,14 +672,14 @@ fn ordinary_scoped_release_accounting_error_remains_typed_and_invalidates_aliase
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .issued = 0;
     assert!(matches!(
-        ready(scope.close(), &frames, &environment)?,
+        ready(&scope.close(), &frames, &environment)?,
         crate::ScopeCloseStatus::Failed
     ));
     assert!(resource.with(|_| ()).is_err());
     assert!(alias.with(|_| ()).is_err());
     assert_eq!(Arc::strong_count(&ordinary.inner), 1);
     assert!(matches!(
-        ready(scope.close(), &frames, &environment)?,
+        ready(&scope.close(), &frames, &environment)?,
         crate::ScopeCloseStatus::Failed
     ));
     let outcome = prepared
@@ -675,7 +695,9 @@ fn ordinary_scoped_release_accounting_error_remains_typed_and_invalidates_aliase
             ));
             assert!(failure.rest.is_empty());
         }
-        _ => return Err("release_now error did not remain in typed cleanup outcome".into()),
+        Exit::Success(()) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted => {
+            return Err("release_now error did not remain in typed cleanup outcome".into());
+        }
     }
     drop((resource, alias));
     assert_eq!(Arc::strong_count(&ordinary.inner), 1);
@@ -729,7 +751,7 @@ fn mapped_public_scoped_acquire_preserves_unknown_source_and_accepts_bounded_sou
         };
         let refused = crate::effect_map_error! {storage:&construction,cleanup:&cleanup,program:opaque_scoped,map:std::convert::identity,};
         assert!(matches!(
-            ready(refused, &frames, &environment),
+            ready(&refused, &frames, &environment),
             Err(SemaphoreError::Memory(MemoryError::UnsupportedRunContract))
         ));
         assert_eq!(acquisition_calls.load(Ordering::SeqCst), 0);
@@ -738,15 +760,15 @@ fn mapped_public_scoped_acquire_preserves_unknown_source_and_accepts_bounded_sou
             program:semaphore.acquire_scoped(&scope,&construction,&cleanup,NonZeroUsize::MIN),
             map:std::convert::identity,
         };
-        let resource = ready(mapped, &frames, &environment)?;
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 0);
+        let resource = ready(&mapped, &frames, &environment)?;
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 0);
         assert!(matches!(
-            ready(scope.close(), &frames, &environment)?,
+            ready(&scope.close(), &frames, &environment)?,
             crate::ScopeCloseStatus::Clean
         ));
         assert!(resource.with(|_| ()).is_err());
         drop(resource);
-        assert_eq!(ready(semaphore.available(), &frames, &environment)?, 1);
+        assert_eq!(ready(&semaphore.available(), &frames, &environment)?, 1);
         Ok::<_, SemaphoreError>(())
     });
     result?;

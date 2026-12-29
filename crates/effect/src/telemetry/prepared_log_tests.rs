@@ -142,19 +142,31 @@ fn inherited_context_and_last_overlay_are_redacted_before_emission()
 
 #[test]
 fn filtering_precedes_storage_admission_and_exhaustion_is_an_error() -> Result<(), MemoryError> {
-    let logger = prepared(LogLevel::Warn, diagnostics(), pool(1, 2, 64)?, copy, |_| {
-        panic!("a refused or filtered event reached the backend");
-    })?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let logger = prepared(
+        LogLevel::Warn,
+        diagnostics(),
+        pool(1, 2, 64)?,
+        copy,
+        move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+    )?;
     logger.emit_prepared(LogLevel::Info, "filtered", None, &[])?;
     assert_eq!(
         logger.emit_prepared(LogLevel::Warn, "refused", None, &[]),
         Err(MemoryError::NoSlot)
     );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
 #[test]
 fn ignored_redactor_write_refusal_prevents_publication() -> Result<(), MemoryError> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
     let logger = prepared(
         LogLevel::Info,
         diagnostics(),
@@ -166,30 +178,38 @@ fn ignored_redactor_write_refusal_prevents_publication() -> Result<(), MemoryErr
             );
             Ok(())
         },
-        |_| panic!("failed redaction was published"),
+        move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
     )?;
     assert!(
         logger
             .emit_prepared(LogLevel::Info, "message", None, &[])
             .is_err()
     );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
 #[test]
 fn ordinary_backend_is_never_a_prepared_fallback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
     let logger = Logger::new(
         LogLevel::Info,
         diagnostics(),
         |annotations| Ok(annotations.clone()),
-        |_| {
-            panic!("ordinary backend used by checked logging");
+        move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         },
     );
     assert_eq!(
         logger.emit_prepared(LogLevel::Info, "message", None, &[]),
         Err(MemoryError::UnsupportedRunContract)
     );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -205,21 +225,27 @@ fn simultaneous_events_hold_distinct_regional_backing() -> Result<(), Box<dyn st
         copy,
         move |event| {
             let value = event.context.get("value");
-            let (arrived, changed) = &*arrived;
-            let mut count = arrived
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *count += 1;
-            changed.notify_all();
-            let (count, _) = changed
-                .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| *count < 2)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *count < 2 {
+            let reached = {
+                let (arrived, changed) = &*arrived;
+                let mut count = arrived
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *count += 1;
+                changed.notify_all();
+                changed
+                    .wait_timeout_while(count, std::time::Duration::from_secs(5), |current| {
+                        *current < 2
+                    })
+                    .map_or_else(
+                        |poison| *poison.into_inner().0 >= 2,
+                        |(current, _)| *current >= 2,
+                    )
+            };
+            if !reached {
                 return Err(Defect::new(
                     "second prepared log event did not reach the backend",
                 ));
             }
-            drop(count);
             assert_eq!(event.context.get("value"), value);
             observed.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -441,7 +467,7 @@ fn stored_redactors_refuse_before_callbacks_and_lend_regional_annotations()
 
     let log_event = log_event();
     let span_event = span_event();
-    let (_, log_allocations) = counted_allocations(|| logger.emit(log_event));
+    let ((), log_allocations) = counted_allocations(|| logger.emit(log_event));
     let (span, span_allocations) = counted_allocations(|| tracer.begin(span_event));
     assert_eq!(span, Some(SpanId::from_u64(7)));
     assert_eq!(log_calls.load(Ordering::SeqCst), 1);

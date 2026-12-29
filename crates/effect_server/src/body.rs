@@ -524,7 +524,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                         }
                     };
                 crate::endpoint::native_once_in(storage, move |_, _| async move {
-                    let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                    let mapper = match effect::effect_future! { exit_mapper_admit; cleanup: &cleanup, } {
                         Ok(mapper) => mapper,
                         Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
                     };
@@ -546,7 +546,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                             Exit::Fail(map(ServerError::Disconnected))
                         }
                         crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
-                            mapper.map(exit, |_| map(ServerError::Disconnected))
+                            effect::effect_future! { exit_mapper_map; mapper: mapper, outcome: exit, on_error: |_| map(ServerError::Disconnected), }
                         }
                     }
                 })
@@ -599,7 +599,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                         }
                     };
                 crate::endpoint::native_once_in(storage, move |_, _| async move {
-                    let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                    let mapper = match effect::effect_future! { exit_mapper_admit; cleanup: &cleanup, } {
                         Ok(mapper) => mapper,
                         Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
                     };
@@ -618,7 +618,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                             Exit::Fail(map(ServerError::Disconnected))
                         }
                         crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
-                            mapper.map(exit, |_| map(ServerError::Disconnected))
+                            effect::effect_future! { exit_mapper_map; mapper: mapper, outcome: exit, on_error: |_| map(ServerError::Disconnected), }
                         }
                     }
                 })
@@ -656,7 +656,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                     Ok(len) => len,
                     Err(error) => return Exit::Fail(map(error)),
                 };
-                let mapper = match effect::PreparedExitMapper::admit(&cleanup) {
+                let mapper = match effect::effect_future! { exit_mapper_admit; cleanup: &cleanup, } {
                     Ok(mapper) => mapper,
                     Err(error) => return Exit::Fail(map(ServerError::Memory(error))),
                 };
@@ -680,7 +680,7 @@ impl<E: Send + 'static, R: Send + Sync + 'static> BodyWriter<E, R> {
                         Exit::Fail(map(ServerError::Disconnected))
                     }
                     crate::prepared_streaming_channel::WriteStatus::QueueFailed(exit) => {
-                        mapper.map(exit, |_| map(ServerError::Disconnected))
+                        effect::effect_future! { exit_mapper_map; mapper: mapper, outcome: exit, on_error: |_| map(ServerError::Disconnected), }
                     }
                 }
             });
@@ -1538,7 +1538,7 @@ impl NativeJsonSink {
                     .writer
                     .bytes_pool()
                     .ok_or(effect::memory::MemoryError::MissingRuntimeStorage)?;
-                let mapper = effect::PreparedExitMapper::admit(&state.cleanup)?;
+                let mapper = effect::effect_future! { exit_mapper_admit; cleanup: &state.cleanup, }?;
                 let carrier = state.cleanup.reserve_failures()?;
                 let (sink, receiver) = state.writer.blocking_sink()?;
                 Ok((

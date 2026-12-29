@@ -1499,3 +1499,463 @@ fn prepared_logger_links_parent_span_and_routes_defects_to_prepared_diagnostics(
         .map_err(|defect| defect.message().to_owned())?;
     Ok(())
 }
+
+/// Minimal `tracing::Subscriber` forwarding every event directly to a shared [`FilterLogSink`].
+struct SinkForwardSubscriber {
+    sink: Arc<FilterLogSink>,
+    ids: AtomicU64,
+}
+
+impl tracing::Subscriber for SinkForwardSubscriber {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.is_span()
+            || meta.target() == "effect::log"
+            || self.sink.allows(meta.target(), *meta.level())
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(self.ids.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.sink.record_event(event);
+    }
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+fn test_is_redacted(key: &str) -> bool {
+    matches!(key, "secret" | "password" | "authorization")
+}
+
+/// Exercise prepared text/JSON emission and borrowed `read_recent_*_into` reads with 0 heap allocs.
+fn assert_prepared_sink_zero_alloc_hot_path(
+    sink: &FilterLogSink,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (reload_res, reload_allocs) =
+        counted(|| sink.set_directives_atomic("info,effect_sql=debug", false, false));
+    reload_res?;
+    assert_eq!(
+        reload_allocs, 0,
+        "prepared hot-reload must allocate zero heap bytes"
+    );
+    assert_eq!(sink.generation(), 1);
+
+    let rec = SinkEventRecord {
+        level: tracing::Level::INFO,
+        target: "effect_sql::pool",
+        event: "pool.ready",
+        message: "connected",
+        ctx: SinkTraceContext::default(),
+        fields: &[("conns", SinkFieldValue::U64(4))],
+    };
+    let ((), emit_allocs) = counted(|| sink.record_structured_event(&rec));
+    assert_eq!(
+        emit_allocs, 0,
+        "prepared text log emit must allocate zero heap bytes"
+    );
+
+    let (json_reload, json_reload_allocs) =
+        counted(|| sink.set_directives_atomic("info,effect_sql=debug", false, true));
+    json_reload?;
+    assert_eq!(
+        json_reload_allocs, 0,
+        "prepared JSON hot-reload must allocate zero heap bytes"
+    );
+    let ((), json_emit_allocs) = counted(|| sink.record_structured_event(&rec));
+    assert_eq!(
+        json_emit_allocs, 0,
+        "prepared JSON log emit must allocate zero heap bytes"
+    );
+
+    let mut read_buf = [0_u8; 1024];
+    let (read_res, read_allocs) = counted(|| sink.read_recent_logs_into(&mut read_buf));
+    assert_eq!(
+        read_allocs, 0,
+        "read_recent_logs_into must allocate zero heap bytes"
+    );
+    let written = read_res.map_err(|req| format!("read buffer too small: need {req}"))?;
+    let text = core::str::from_utf8(read_buf.get(..written).unwrap_or(&[]))?;
+    assert!(text.contains("\"event\":\"pool.ready\""));
+    assert!(text.contains("\"conns\":4"));
+
+    let mut tiny = [0_u8; 4];
+    let (tiny_res, tiny_allocs) = counted(|| sink.read_recent_logs_into(&mut tiny));
+    assert_eq!(tiny_allocs, 0);
+    assert_eq!(tiny_res, Err(written));
+
+    let (span_res, span_allocs) = counted(|| sink.read_recent_spans_into(&mut read_buf));
+    assert_eq!(span_allocs, 0);
+    assert_eq!(span_res, Ok(0));
+    Ok(())
+}
+
+#[test]
+/// Verify exact `PreparedFilterLogSinkCapacity::partition_demand`, zero-heap-alloc hot path,
+/// and zero-leak teardown across `PreparedMemory::seal().close()`.
+fn prepared_filter_log_sink_exact_demand_zero_alloc_and_clean_seal_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        PreparedFilterLogSinkCapacity {
+            max_logs: 0,
+            max_protected_logs: 0,
+            max_spans: 0,
+            line_bytes: Bytes::new(0),
+            max_rules: 0,
+        },
+        PreparedFilterLogSinkCapacity {
+            max_logs: 4,
+            max_protected_logs: 2,
+            max_spans: 4,
+            line_bytes: Bytes::new(256),
+            max_rules: 4,
+        },
+        PreparedFilterLogSinkCapacity {
+            max_logs: 8,
+            max_protected_logs: 4,
+            max_spans: 6,
+            line_bytes: Bytes::new(512),
+            max_rules: 8,
+        },
+    ];
+    let controls_region = RegionId::named("controls");
+    let sink_region = RegionId::named("filter-sink");
+    let controls_cap = Bytes::new(64 * 1024);
+
+    for cap in cases {
+        let demand = cap.partition_demand()?;
+        assert_eq!(demand.storage_bytes, cap.storage_bytes()?);
+        assert_eq!(demand.partition_bytes, cap.partition_bytes()?);
+
+        let memory = two_partition_memory(
+            controls_region,
+            sink_region,
+            controls_cap,
+            demand.partition_bytes,
+        )?;
+        let (sink_res, prep_allocs) =
+            counted(|| FilterLogSink::prepare_in(&memory, sink_region, cap, test_is_redacted));
+        assert_eq!(prep_allocs, 0, "prepare_in must allocate zero global heap bytes");
+        let sink = sink_res?;
+
+        let usage = memory.usage(sink_region)?;
+        assert_eq!(usage.active_payload, demand.storage_bytes);
+        assert_eq!(usage.active_backing, demand.partition_bytes);
+        assert_eq!(usage.active_allocations, demand.allocations);
+
+        let sealed = memory.seal();
+        if cap.max_rules > 0 && cap.max_logs > 0 {
+            assert_prepared_sink_zero_alloc_hot_path(&sink)?;
+        }
+        drop(sink);
+        let after_drop = sealed.usage(sink_region)?;
+        assert_eq!(after_drop.active_allocations, 0);
+        assert_eq!(after_drop.active_backing, Bytes::new(0));
+        assert_eq!(after_drop.active_payload, Bytes::new(0));
+        sealed.close();
+
+        if demand.partition_bytes.get() >= std::mem::align_of::<usize>() {
+            let tight = Bytes::new(demand.partition_bytes.get() - std::mem::align_of::<usize>());
+            let tight_mem =
+                two_partition_memory(controls_region, sink_region, controls_cap, tight)?;
+            assert!(
+                FilterLogSink::prepare_in(&tight_mem, sink_region, cap, test_is_redacted).is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+/// Verify lock-free `AtomicU8` fast-path rejection and two-stage `"effect::log"` `TargetPeekVisitor`
+/// reject disallowed events with zero heap allocations.
+fn filter_log_sink_fast_path_and_two_stage_peek_zero_alloc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("filter-fast-path")?;
+    let cap = PreparedFilterLogSinkCapacity {
+        max_logs: 8,
+        max_protected_logs: 4,
+        max_spans: 4,
+        line_bytes: Bytes::new(512),
+        max_rules: 4,
+    };
+    let sink = Arc::new(FilterLogSink::prepare_in(&memory, region, cap, test_is_redacted)?);
+    let sealed = memory.seal();
+
+    let dispatch = tracing::Dispatch::new(SinkForwardSubscriber {
+        sink: Arc::clone(&sink),
+        ids: AtomicU64::new(0),
+    });
+
+    // Warm static tracing callsites once before measuring allocations.
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::event!(target: "other::mod", tracing::Level::DEBUG, "warm-debug");
+        tracing::event!(
+            target: "effect::log",
+            tracing::Level::INFO,
+            effect.target = "blocked::sub",
+            "warm-effect-log"
+        );
+    });
+
+    // 1. Default OFF: lock-free AtomicU8 fast-path rejects without touching lock or visitor.
+    let ((), off_allocs) = counted(|| {
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::event!(target: "other::mod", tracing::Level::ERROR, "off-reject");
+        });
+    });
+    assert_eq!(off_allocs, 0);
+    assert_eq!(sink.read_recent_logs(), "");
+
+    // 2. Enable only `effect_sql=info`: DEBUG fast-rejects via AtomicU8; `effect::log` with
+    //    `effect.target = "blocked::sub"` fast-rejects in TargetPeekVisitor with 0 allocs.
+    sink.set_directives_atomic("off,effect_sql=info", false, false)?;
+    let ((), debug_reject_allocs) = counted(|| {
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::event!(target: "effect_sql::pool", tracing::Level::DEBUG, "too-verbose");
+        });
+    });
+    assert_eq!(debug_reject_allocs, 0);
+
+    let ((), peek_reject_allocs) = counted(|| {
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::event!(
+                target: "effect::log",
+                tracing::Level::INFO,
+                effect.target = "blocked::sub",
+                "peek-rejected"
+            );
+        });
+    });
+    assert_eq!(peek_reject_allocs, 0);
+    assert_eq!(sink.read_recent_logs(), "");
+
+    // 3. Allowed `effect::log` passes two-stage peek and records with 0 heap allocations.
+    let ((), allowed_allocs) = counted(|| {
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::event!(
+                target: "effect::log",
+                tracing::Level::INFO,
+                effect.target = "effect_sql::pool",
+                rows = 9_u64,
+                "peek-accepted"
+            );
+        });
+    });
+    assert_eq!(allowed_allocs, 0);
+    let logs = sink.read_recent_logs();
+    assert!(logs.contains("effect_sql::pool"));
+    assert!(logs.contains("peek-accepted"));
+    assert!(logs.contains("rows=9"));
+
+    drop(dispatch);
+    drop(sink);
+    sealed.close();
+    Ok(())
+}
+
+#[test]
+/// Verify `TracingBackend::logger_prepared` projects `effect.target` and typed annotations cleanly
+/// into `FilterLogSink` without emitting raw `PreparedTraceContext` debug dumps.
+fn prepared_logger_projects_effect_target_and_typed_annotations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("prepared-logger-projection")?;
+    let controls = memory.frames(region, 4, Layout::from_size_align(4096, 64)?)?;
+    let trace_pool = PreparedTracePool::prepare(
+        &memory,
+        region,
+        PreparedTraceCapacity {
+            snapshots: 4,
+            annotations: 8,
+            bytes_per_snapshot: Bytes::new(256),
+        },
+    )?;
+    let sink_cap = PreparedFilterLogSinkCapacity {
+        max_logs: 8,
+        max_protected_logs: 4,
+        max_spans: 4,
+        line_bytes: Bytes::new(512),
+        max_rules: 4,
+    };
+    let sink = Arc::new(FilterLogSink::prepare_in(
+        &memory,
+        region,
+        sink_cap,
+        test_is_redacted,
+    )?);
+    sink.set_directives_atomic("off,effect_sql=info", false, true)?;
+
+    let dispatch = tracing::Dispatch::new(SinkForwardSubscriber {
+        sink: Arc::clone(&sink),
+        ids: AtomicU64::new(0),
+    });
+    let backend = TracingBackend::prepare(
+        dispatch,
+        &controls,
+        &memory,
+        region,
+        PreparedTracingCapacity {
+            spans: NonZeroUsize::MIN,
+            name_bytes: Bytes::new(32),
+            annotations: 4,
+            annotation_bytes: Bytes::new(128),
+        },
+        Diagnostics::new(
+            DiagnosticCapacity::Unbounded,
+            DiagnosticOverflow::DiscardOldest,
+        ),
+        tracing::Level::INFO,
+    )?;
+    let logger = backend.logger_prepared(LogLevel::Info, trace_pool, |source, output| {
+        for (key, value) in source.annotations() {
+            if key != "secret" {
+                output.push(key, value).map_err(Defect::from)?;
+            }
+        }
+        Ok(())
+    })?;
+    let sealed = memory.seal();
+
+    logger.emit_prepared(
+        LogLevel::Info,
+        "dropped target",
+        None,
+        &[("effect.target", "unselected::mod"), ("rows", "1")],
+    )?;
+    logger.emit_prepared(
+        LogLevel::Info,
+        "query ok",
+        None,
+        &[
+            ("effect.target", "effect_sql::pool"),
+            ("effect.trace_id", "112233445566778899aabbccddeeff00"),
+            ("rows", "42"),
+            ("cached", "true"),
+            ("latency_ms", "1.25"),
+            ("label", "primary db"),
+            ("secret", "top-secret"),
+        ],
+    )?;
+
+    let logs = sink.read_recent_logs();
+    assert!(!logs.contains("dropped target"));
+    assert!(!logs.contains("PreparedTraceContext"));
+    assert!(!logs.contains("top-secret"));
+    assert!(logs.contains("\"target\":\"effect_sql::pool\""));
+    assert!(logs.contains("\"trace_id\":\"112233445566778899aabbccddeeff00\""));
+    assert!(logs.contains("\"message\":\"query ok\""));
+    assert!(logs.contains("\"rows\":42"));
+    assert!(logs.contains("\"cached\":true"));
+    assert!(logs.contains("\"latency_ms\":1.25"));
+    assert!(logs.contains("\"label\":\"primary db\""));
+
+    drop(logger);
+    drop(backend);
+    drop(sink);
+    sealed.close();
+    Ok(())
+}
+
+#[test]
+/// Verify `FilterLogSink::record_span_record` enforces `level` on both the fast gate and
+/// target-rule envelope gate (never bypassing `WARN` filters with `DEBUG`/`INFO`) and stamps
+/// the caller's actual `level`.
+fn record_span_record_respects_level_filter_and_stamps_level()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (region, memory) = test_memory("record-span-record-level-filter")?;
+    let sink_cap = PreparedFilterLogSinkCapacity {
+        max_logs: 4,
+        max_protected_logs: 2,
+        max_spans: 8,
+        line_bytes: Bytes::new(512),
+        max_rules: 4,
+    };
+    let sink = FilterLogSink::prepare_in(&memory, region, sink_cap, test_is_redacted)?;
+    let sealed = memory.seal();
+
+    // 1. Global WARN filter: fast-level gate rejects DEBUG and INFO; WARN and ERROR pass with
+    // their actual level stamped.
+    sink.set_directives_atomic("warn", false, true)?;
+    sink.record_span_record(
+        tracing::Level::DEBUG,
+        "app::db",
+        "1111111111111111",
+        &[("phase", SinkFieldValue::Str("debug-drop"))],
+    );
+    sink.record_span_record(
+        tracing::Level::INFO,
+        "app::db",
+        "1111111111111111",
+        &[("phase", SinkFieldValue::Str("info-drop"))],
+    );
+    assert_eq!(sink.read_recent_spans(), "");
+
+    sink.record_span_record(
+        tracing::Level::WARN,
+        "app::db",
+        "1111111111111111",
+        &[("phase", SinkFieldValue::Str("warn-keep"))],
+    );
+    sink.record_span_record(
+        tracing::Level::ERROR,
+        "app::db",
+        "2222222222222222",
+        &[("phase", SinkFieldValue::Str("error-keep"))],
+    );
+    let spans = sink.read_recent_spans();
+    let lines: Vec<&str> = spans.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 span.record lines:\n{spans}");
+    assert!(lines.first().is_some_and(|line| {
+        line.contains("\"level\":\"WARN\"")
+            && line.contains("\"event\":\"span.record\"")
+            && line.contains("\"phase\":\"warn-keep\"")
+    }));
+    assert!(lines.get(1).is_some_and(|line| {
+        line.contains("\"level\":\"ERROR\"")
+            && line.contains("\"event\":\"span.record\"")
+            && line.contains("\"phase\":\"error-keep\"")
+    }));
+    assert!(!spans.contains("debug-drop"));
+    assert!(!spans.contains("info-drop"));
+
+    // 2. Mixed target rules (`warn,app::verbose=debug`): max_enabled_level is DEBUG so the fast
+    // gate passes, proving `emit_envelope` uses `level` (not `Level::ERROR`) against target rules.
+    sink.clear_spans();
+    sink.set_directives_atomic("warn,app::verbose=debug", false, true)?;
+    sink.record_span_record(
+        tracing::Level::DEBUG,
+        "app::db",
+        "3333333333333333",
+        &[("phase", SinkFieldValue::Str("db-debug-drop"))],
+    );
+    sink.record_span_record(
+        tracing::Level::INFO,
+        "app::db",
+        "3333333333333333",
+        &[("phase", SinkFieldValue::Str("db-info-drop"))],
+    );
+    sink.record_span_record(
+        tracing::Level::DEBUG,
+        "app::verbose",
+        "4444444444444444",
+        &[("phase", SinkFieldValue::Str("verbose-debug-keep"))],
+    );
+    let mixed = sink.read_recent_spans();
+    let mixed_lines: Vec<&str> = mixed.lines().collect();
+    assert_eq!(
+        mixed_lines.len(),
+        1,
+        "expected only app::verbose DEBUG line:\n{mixed}"
+    );
+    assert!(mixed_lines.first().is_some_and(|line| {
+        line.contains("\"level\":\"DEBUG\"")
+            && line.contains("\"target\":\"app::verbose\"")
+            && line.contains("\"phase\":\"verbose-debug-keep\"")
+    }));
+    assert!(!mixed.contains("db-debug-drop"));
+    assert!(!mixed.contains("db-info-drop"));
+
+    drop(sink);
+    sealed.close();
+    Ok(())
+}

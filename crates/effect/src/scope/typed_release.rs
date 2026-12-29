@@ -299,7 +299,7 @@ mod tests {
     /// Prepared storage and execution owners retained for the complete registration-test lifecycle.
     struct Fixture {
         /// Prepared memory owner retained for the complete lifetime of the fixture.
-        _memory: PreparedMemory<'static>,
+        memory: PreparedMemory<'static>,
         /// Shared fixture environment retaining callback counters and selected storage.
         env: Arc<Environment>,
         /// Retained construction storage used to build descriptions without changing their domain.
@@ -365,7 +365,7 @@ mod tests {
                 diagnostics.try_clone()?,
             );
             Ok(Self {
-                _memory: memory,
+                memory,
                 env,
                 storage,
                 cleanup,
@@ -387,12 +387,12 @@ mod tests {
     /// Verifies prepared factory capture refunds on refusal before invocation.
     fn prepared_factory_capture_refunds_on_refusal_before_invocation() -> Result<(), MemoryError> {
         let fixture = Fixture::new()?;
-        let callbacks = fixture._memory.frames(
+        let callbacks = fixture.memory.frames(
             REGION,
             8,
             Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?,
         )?;
-        let pool = crate::effect_scope! { prepare_pool; memory: &fixture._memory, metadata: REGION, scopes: 1,
+        let pool = crate::effect_scope! { prepare_pool; memory: &fixture.memory, metadata: REGION, scopes: 1,
         limits: crate::PreparedScopeLimits { finalizers: 1, segments: 0 }, callbacks: callbacks,
         cleanup: fixture.cleanup.try_clone()?, }?;
         let owner = pool.checkout()?;
@@ -531,17 +531,14 @@ mod tests {
     #[test]
     /// Verifies closed factory panic is retained as cleanup defect.
     fn closed_factory_panic_is_retained_as_cleanup_defect() -> Result<(), MemoryError> {
-        #[expect(
-            clippy::panic,
-            reason = "exercise the reserved future factory panic boundary"
-        )]
         /// Builds the fixture's concrete cleanup future and records its invocation.
         fn factory(
             env: Arc<Environment>,
             _native: NativeContext,
         ) -> std::future::Ready<Exit<(), Error>> {
             env.calls.fetch_add(1, Ordering::SeqCst);
-            std::panic::panic_any(17_usize)
+            drop(env);
+            std::panic::resume_unwind(Box::new(17_usize))
         }
         let fixture = Fixture::new()?;
         let scope = Fixture::scope(Phase::Closed, FinalizerBatch::system());
@@ -565,13 +562,13 @@ mod tests {
     fn ordinary_scope_keeps_lifo_and_masks_pending_cleanup_after_cancellation()
     -> Result<(), MemoryError> {
         let fixture = Fixture::new()?;
-        let callbacks = fixture._memory.frames(
+        let callbacks = fixture.memory.frames(
             REGION,
             8,
             Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?,
         )?;
         let pool = crate::effect_scope! {
-            prepare_pool; memory: &fixture._memory, metadata: REGION, scopes: 1,
+            prepare_pool; memory: &fixture.memory, metadata: REGION, scopes: 1,
             limits: crate::PreparedScopeLimits { finalizers: 2, segments: 0 },
             callbacks: callbacks, cleanup: fixture.cleanup.try_clone()?,
         }?;

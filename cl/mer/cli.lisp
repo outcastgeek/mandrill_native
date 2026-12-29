@@ -164,12 +164,6 @@
                (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)))
            (env-fn
              (lambda (rt-handle rt-raw sched cancel-tok)
-               (let* ((tcfg (mer-internal:mer-app-spec-telemetry-config spec))
-                      (eff-trace (if trace-event-ring-supplied
-                                     (not (null trace-event-ring))
-                                     (not (null (and tcfg (getf tcfg :trace-event-ring)))))))
-                 (when eff-trace
-                   (effect-internal:scheduler-set-trace-fibers sched t)))
                (when (and sql-enabled-p (stringp db-url) (plusp (length db-url)))
                  (if (mer-internal::%db-config-extended-p (mer-internal:mer-app-spec-db-config spec))
                      (let ((opened (mer-internal:open-app-sql-pool!

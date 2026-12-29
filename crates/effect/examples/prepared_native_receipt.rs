@@ -6,8 +6,8 @@ use effect::memory::{
     PreparedMemory, ProgramAllocator, RegionId, SlotPool, StaticBootstrap, Text, TextLease,
 };
 use effect::{
-    DynamicRunContract, Exit, LeasedRunResult, PreparedNativeReservation, PreparedRunContext,
-    effect_prepare, memory, memory_write,
+    DynamicRunContract, Exit, LeasedRunResult, PreparedInvocation, PreparedNativeReservation,
+    PreparedOutput, PreparedRunContext, PreparedRunDemand, effect_prepare, memory, memory_write,
 };
 use std::io::Write;
 use std::sync::Arc;
@@ -68,78 +68,33 @@ fn setup<T>(
     memory: &PreparedMemory<'_>,
     result: Result<T, MemoryError>,
 ) -> Result<T, MemoryError> {
-    result.map_err(|error| {
+    result.inspect_err(|error| {
         let _ = writeln!(
             std::io::stderr().lock(),
             "receipt setup {stage}: {error}; receipts {:?}; metadata {:?}",
             memory.usage(RECEIPTS),
             memory.usage(METADATA),
         );
-        error
     })
 }
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pricing = effect_prepare! {
-        graph;
-        program: effect::effect_with_layer! {
-            layer: effect::layer! {
-                provide;
-                left: effect::layer! {
-                    merge;
-                    left: effect::layer! { build |_scope| { PriceMenu { unit_cents: 475 } }, },
-                    right: effect::layer! { build |_scope| { 2_usize }, },
-                    combine |menu: PriceMenu, quantity: usize| { LineItem { quantity,unit_cents: menu.unit_cents } },
-                },
-                right: effect::layer! {
-                    construction: (effect::effect_scope_acquire! { construction; },effect::effect_scope_acquire! { construction; }),
-                    build |_scope: effect::PreparedScope<!>,(quantity_permit,menu_permit)| {
-                        let quantity=effect::effect_scope_acquire! {
-                            permit: quantity_permit,
-                            acquire: effect::service! { env |line: &LineItem| { line.quantity } },
-                            release |quantity| { let _released=quantity; () },
-                        }?;
-                        let menu=effect::effect_scope_acquire! {
-                            permit: menu_permit,
-                            acquire: effect::service! { env |line: &LineItem| { PriceMenu { unit_cents: line.unit_cents } } },
-                            release |menu| { let _released=menu; () },
-                        }?;
-                        PricingServices { quantity,menu }
-                    },
-                },
-            },
-            body {
-                let total = effect::service! { env |services: &PricingServices| { services.quantity.with(|quantity| services.menu.with(|menu| quantity * menu.unit_cents)).and_then(core::convert::identity) } }?;
-                total
-            },
-        },
-        contract: DynamicRunContract::GeneratedGraph { clock_ticks: 0, contexts: 2, listeners: 0, bridges: 0 },
-    };
-    let price_demand = pricing.demand(1)?;
-    let plan = effect_prepare! {
-        plan;
-        body: |environment: Arc<Cafe>, context: PreparedRunContext<TextLease<'static>,ReceiptError>, (mut receipt,reservation): (TextLease<'static>,PreparedNativeReservation<TextLease<'static>,ReceiptError>)| async move {
-            if context.is_cancelled() { return Exit::Interrupted; }
-            let total = match &*environment.price { Ok(total) => *total,Err(_) => return Exit::Fail(ReceiptError::Outcome) };
-            let format = effect_prepare! {
-                native_reserved; reservation: reservation, body: move |_child| async move {
-                receipt.clear();
-                if memory_write! { into: receipt, format: format_args!("Cafe receipt\n2 oat lattes\nTotal: {}.{:02}\n",total / 100,total % 100), }.is_err() {
-                    return Exit::Fail(ReceiptError::Capacity);
-                }
-                Exit::Success(receipt)
-            }, };
-            format.await
-        },
-        reserve: |environment: &Arc<Cafe>, context| {
-            let receipt = environment.receipts.try_checkout()?;
-            let child = context.child()?;
-            let reservation = effect_prepare! { reserve_native; context: child, }.map_err(|(error,_child)|error)?;
-            Ok((receipt,reservation))
-        },
-        contract: DynamicRunContract::ConcreteFuture { clock_ticks: 0, contexts: 3, listeners: 2, bridges: 0 },
-    };
-    let capacity = 2_usize;
-    let demand = plan.demand(capacity)?;
+#[derive(Clone, Copy)]
+struct PricingDemand {
+    frames_per_run: usize,
+    frame_layout: std::alloc::Layout,
+    cleanup_sites: usize,
+}
+struct PreparedPools {
+    prepared: PreparedMemory<'static>,
+    receipts: SlotPool<'static, Text<'static>>,
+    frames: FramePool<'static>,
+    price_frames: FramePool<'static>,
+    cleanup: effect::PreparedCleanupConfig<!>,
+}
+fn prepare_backing_memory(
+    capacity: usize,
+    demand: &PreparedRunDemand,
+    price_demand: &PricingDemand,
+) -> Result<PreparedMemory<'static>, MemoryError> {
     let receipt_frame_count = demand
         .frames_per_run
         .checked_mul(capacity)
@@ -219,8 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             BACKING_BYTES,
         )
     };
-    let prepared = configuration.prepare_borrowed(backing)?;
-    let metadata = METADATA;
+    configuration.prepare_borrowed(backing)
+}
+fn prepare_pools(
+    capacity: usize,
+    demand: &PreparedRunDemand,
+    price_demand: &PricingDemand,
+) -> Result<PreparedPools, MemoryError> {
+    let prepared = prepare_backing_memory(capacity, demand, price_demand)?;
     let payload = RECEIPTS;
     let receipts = setup(
         "texts",
@@ -269,37 +230,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             effect::PreparedCleanupPool::<!>::frame_layout(),
         ),
     )?;
-    let pricing = pricing.with_cleanup(effect::PreparedCleanupConfig::new(
-        cleanup_pool,
-        cleanup_frames,
-    ));
-    let pricing = effect_prepare! { prepare; plan: pricing, memory: prepared, region: metadata, capacity: 1, frames: price_frames, }?;
-    let run = effect_prepare! { prepare; plan: plan, memory: prepared, region: metadata, capacity: capacity, frames: frames, }?;
-    let priced = effect_prepare! { admit; run: &pricing, environment: Arc::new(()), }?;
-    let price = futures_executor::block_on(effect_prepare! { run; invocation: priced, })
+    let cleanup = effect::PreparedCleanupConfig::new(cleanup_pool, cleanup_frames);
+    Ok(PreparedPools {
+        prepared,
+        receipts,
+        frames,
+        price_frames,
+        cleanup,
+    })
+}
+fn extract_price(priced: PreparedInvocation<PriceValue, !>) -> Result<Price, std::io::Error> {
+    futures_executor::block_on(effect_prepare! { run; invocation: priced, })
         .map(|outcome: &Exit<PriceValue, !>| match outcome {
             Exit::Success(Ok(cents)) => Ok(*cents),
-            Exit::Success(Err(_)) => Err(ReceiptError::Outcome),
-            Exit::Fail(never) => match *never {},
-            Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
-                Err(ReceiptError::Outcome)
-            }
+            Exit::Success(Err(_))
+            | Exit::Fail(_)
+            | Exit::Die(_)
+            | Exit::Interrupted
+            | Exit::FinalizationFailed(_) => Err(ReceiptError::Outcome),
         })
-        .map_err(|_| std::io::Error::other("price output is still shared"))?;
-    let memory = prepared.seal();
-    // Prior startup allocations retain bootstrap provenance. Activation retains
-    // the same static backing as R and never falls back to bootstrap or System.
-    GLOBAL.activate(&memory, PROCESS)?;
-    let environment = Arc::new(Cafe {
-        memory,
-        receipts,
-        price,
-    });
-    // Keep the actual pricing-output owner through rendering AND delivery,
-    // including consumer Future destruction and Ready-output inspection.
-    let _pricing_delivery_owner = Arc::clone(&environment);
-    let invocation = effect_prepare! { admit; run: &run, environment: environment, }?;
-    let output = futures_executor::block_on(effect_prepare! { run; invocation: invocation, });
+        .map_err(|_| std::io::Error::other("price output is still shared"))
+}
+fn deliver_and_report(
+    output: PreparedOutput<TextLease<'static>, ReceiptError>,
+    owner: &Cafe,
+    close: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: the original receipt/error moves only into this Future. It is
     // neither sent nor stored elsewhere; write/flush settle synchronously and
     // the captured outcome is destroyed before the consumer's origin lease.
@@ -328,16 +284,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .prepare_future()
         .map_err(|(error, _consumer)| error)?;
     let delivered = futures_executor::block_on(consumer);
-    run.close();
+    close();
     writeln!(
         std::io::stderr().lock(),
         "program memory: receipts {:?}; process {:?}; global {:?}",
-        _pricing_delivery_owner.memory.usage(RECEIPTS),
-        _pricing_delivery_owner.memory.usage(PROCESS),
+        owner.memory.usage(RECEIPTS),
+        owner.memory.usage(PROCESS),
         GLOBAL.usage(),
     )?;
     match &*delivered {
         Ok(()) => Ok(()),
         Err(error) => Err(std::io::Error::other(error.to_string()).into()),
     }
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pricing = effect_prepare! {
+        graph;
+        program: effect::effect_with_layer! {
+            layer: effect::layer! {
+                provide;
+                left: effect::layer! {
+                    merge;
+                    left: effect::layer! { build |_scope| { PriceMenu { unit_cents: 475 } }, },
+                    right: effect::layer! { build |_scope| { 2_usize }, },
+                    combine |menu: PriceMenu, quantity: usize| { LineItem { quantity,unit_cents: menu.unit_cents } },
+                },
+                right: effect::layer! {
+                    construction: (effect::effect_scope_acquire! { construction; },effect::effect_scope_acquire! { construction; }),
+                    build |_scope: effect::PreparedScope<!>,(quantity_permit,menu_permit)| {
+                        let quantity=effect::effect_scope_acquire! {
+                            permit: quantity_permit,
+                            acquire: effect::service! { env |line: &LineItem| { line.quantity } },
+                            release |_quantity| {},
+                        }?;
+                        let menu=effect::effect_scope_acquire! {
+                            permit: menu_permit,
+                            acquire: effect::service! { env |line: &LineItem| { PriceMenu { unit_cents: line.unit_cents } } },
+                            release |_menu| {},
+                        }?;
+                        PricingServices { quantity,menu }
+                    },
+                },
+            },
+            body {
+                let total = effect::service! { env |services: &PricingServices| { services.quantity.with(|quantity| services.menu.with(|menu| quantity * menu.unit_cents)).and_then(core::convert::identity) } }?;
+                total
+            },
+        },
+        contract: DynamicRunContract::GeneratedGraph { clock_ticks: 0, contexts: 2, listeners: 0, bridges: 0 },
+    };
+    let raw_price_demand = pricing.demand(1)?;
+    let price_demand = PricingDemand {
+        frames_per_run: raw_price_demand.frames_per_run,
+        frame_layout: raw_price_demand.frame_layout,
+        cleanup_sites: raw_price_demand.cleanup_sites,
+    };
+    let plan = effect_prepare! {
+        plan;
+        body: |environment: Arc<Cafe>, context: PreparedRunContext<TextLease<'static>,ReceiptError>, (mut receipt,reservation): (TextLease<'static>,PreparedNativeReservation<TextLease<'static>,ReceiptError>)| async move {
+            if context.is_cancelled() { return Exit::Interrupted; }
+            let total = match &*environment.price { Ok(total) => *total,Err(_) => return Exit::Fail(ReceiptError::Outcome) };
+            let format = effect_prepare! {
+                native_reserved; reservation: reservation, body: move |_child| async move {
+                receipt.clear();
+                if memory_write! { into: receipt, format: format_args!("Cafe receipt\n2 oat lattes\nTotal: {}.{:02}\n",total / 100,total % 100), }.is_err() {
+                    return Exit::Fail(ReceiptError::Capacity);
+                }
+                Exit::Success(receipt)
+            }, };
+            format.await
+        },
+        reserve: |environment: &Arc<Cafe>, context| {
+            let receipt = environment.receipts.try_checkout()?;
+            let child = context.child()?;
+            let reservation = effect_prepare! { reserve_native; context: child, }.map_err(|(error,_child)|error)?;
+            Ok((receipt,reservation))
+        },
+        contract: DynamicRunContract::ConcreteFuture { clock_ticks: 0, contexts: 3, listeners: 2, bridges: 0 },
+    };
+    let capacity = 2_usize;
+    let demand = plan.demand(capacity)?;
+    let PreparedPools {
+        prepared,
+        receipts,
+        frames,
+        price_frames,
+        cleanup,
+    } = prepare_pools(capacity, &demand, &price_demand)?;
+    let pricing = pricing.with_cleanup(cleanup);
+    let pricing = effect_prepare! { prepare; plan: pricing, memory: prepared, region: METADATA, capacity: 1, frames: price_frames, }?;
+    let run = effect_prepare! { prepare; plan: plan, memory: prepared, region: METADATA, capacity: capacity, frames: frames, }?;
+    let priced = effect_prepare! { admit; run: &pricing, environment: Arc::new(()), }?;
+    let price = extract_price(priced)?;
+    let memory = prepared.seal();
+    // Prior startup allocations retain bootstrap provenance. Activation retains
+    // the same static backing as R and never falls back to bootstrap or System.
+    GLOBAL.activate(&memory, PROCESS)?;
+    let environment = Arc::new(Cafe {
+        memory,
+        receipts,
+        price,
+    });
+    // Keep the actual pricing-output owner through rendering AND delivery,
+    // including consumer Future destruction and Ready-output inspection.
+    let pricing_delivery_owner = Arc::clone(&environment);
+    let invocation = effect_prepare! { admit; run: &run, environment: environment, }?;
+    let output = futures_executor::block_on(effect_prepare! { run; invocation: invocation, });
+    deliver_and_report(output, &pricing_delivery_owner, || run.close())
 }

@@ -7,7 +7,7 @@ use fx::{
     PreparedScopedExecution,
 };
 use std::alloc::Layout;
-use std::sync::Arc;
+
 /// Shared fixture storage retaining recipe frames, scope controls, and execution backing.
 pub struct ScopeMemory<E: Send + 'static> {
     recipes: FramePool<'static>,
@@ -172,47 +172,5 @@ impl<E: Send + 'static> ScopeMemory<E> {
     ) -> Result<EffectConstruction<R, E>, MemoryError> {
         let _ = (&self.scopes, &self.callbacks);
         fx::effect! {construction;pool:&self.recipes,on_capacity:on_capacity,}
-    }
-    #[allow(
-        dead_code,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::missing_panics_doc,
-        reason = "shared by fixtures that exercise different run entry points"
-    )]
-    /// Create owned run handles using the fixture execution frames.
-    pub fn owned<A: Send + 'static, R: Send + Sync + 'static>(
-        &self,
-        program: &fx::Effect<A, E, R>,
-        environment: Arc<R>,
-    ) -> (fx::RunDriver<A, E>, fx::RunObserver<A, E>) {
-        program
-            .try_owned_run_with_frames(environment, self.frames.try_clone().unwrap(), |error| {
-                panic!("scope fixture exhausted owned-run storage: {error:?}")
-            })
-            .expect("owned-run handles")
-    }
-    #[allow(
-        dead_code,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::missing_panics_doc,
-        reason = "shared by fixtures that exercise different run entry points"
-    )]
-    /// Create cancellable owned run handles using the fixture execution frames.
-    pub fn owned_cancellable<A: Send + 'static, R: fx::HasCancellation + Send + Sync + 'static>(
-        &self,
-        program: &fx::Effect<A, E, R>,
-        environment: Arc<R>,
-    ) -> (fx::RunDriver<A, E>, fx::RunObserver<A, E>) {
-        program
-            .try_owned_run_cancellable_with_frames(
-                environment,
-                self.frames.try_clone().unwrap(),
-                |error| panic!("scope fixture exhausted owned-run storage: {error:?}"),
-            )
-            .expect("owned-run handles")
     }
 }

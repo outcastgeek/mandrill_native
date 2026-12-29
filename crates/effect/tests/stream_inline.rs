@@ -129,7 +129,9 @@ fn inline_collection_enforces_zero_one_and_overflow_bounds_with_exact_drops()
 
 #[test]
 /// Checks that inline mapping and folding defer work and preserve source order.
-fn inline_map_effect_and_fold_are_lazy_and_preserve_order() {
+fn inline_map_effect_and_fold_are_lazy_and_preserve_order() -> Result<(), String> {
+    static PROBE: Probe = Probe::new();
+    static ORDER: AtomicUsize = AtomicUsize::new(0);
     let scope_memory = stream_memory::StreamMemory::<usize, ()>::prepare_scopes(
         NonZeroUsize::MIN,
         PreparedScopeLimits {
@@ -138,13 +140,11 @@ fn inline_map_effect_and_fold_are_lazy_and_preserve_order() {
         },
         2,
     )
-    .unwrap();
+    .map_err(|error| format!("stream memory: {error:?}"))?;
     let scope_storage = scope_memory
-        .construction::<()>(|error| panic!("inline stream fixture storage: {error:?}"))
-        .unwrap();
+        .construction::<()>(|error| std::panic::resume_unwind(Box::new(format!("inline stream fixture storage: {error:?}"))))
+        .map_err(|error| format!("stream construction: {error:?}"))?;
     let _ = &scope_memory.output;
-    static PROBE: Probe = Probe::new();
-    static ORDER: AtomicUsize = AtomicUsize::new(0);
     let mapped = stream! { map_effect; stream: source::<()>(&PROBE, 3), map_effect: |item: Item| {
         effect_sync! { once; body: move || {
             let value = item.value;
@@ -158,8 +158,13 @@ fn inline_map_effect_and_fold_are_lazy_and_preserve_order() {
     let program = sink.run(&scope_storage, &scope_memory.execution, mapped);
     assert_eq!(ORDER.load(Ordering::SeqCst), 0);
     assert_eq!(PROBE.pulls.load(Ordering::SeqCst), 0);
-    let outcome =
-        block_on(program.run_with_frames(Arc::new(()), scope_memory.frames.try_clone().unwrap()));
+    let outcome = block_on(program.run_with_frames(
+        Arc::new(()),
+        scope_memory
+            .frames
+            .try_clone()
+            .map_err(|error| format!("stream frames: {error:?}"))?,
+    ));
     assert!(
         matches!(outcome, Exit::Success(246)),
         "inline stream result: {outcome:?}"
@@ -167,6 +172,8 @@ fn inline_map_effect_and_fold_are_lazy_and_preserve_order() {
     assert_eq!(ORDER.load(Ordering::SeqCst), 123);
     assert_eq!(PROBE.items.load(Ordering::SeqCst), 3);
     assert_eq!(PROBE.iterators.load(Ordering::SeqCst), 1);
+    assert_eq!(scope_memory.scopes.active(), 0);
+    Ok(())
 }
 
 struct Env {

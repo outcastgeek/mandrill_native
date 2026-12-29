@@ -72,6 +72,10 @@ impl Threads {
     }
 
     /// Join all accepted worker threads and assert panic containment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a fixture worker thread panicked and escaped task panic capture.
     pub fn finish(&self) {
         let workers = std::mem::take(
             &mut *self
@@ -97,6 +101,10 @@ pub struct Environment {
 }
 impl Environment {
     /// Create independent task and cancellation capabilities for a fresh fixture run.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`fx::memory::MemoryError`] if cancellation backing cannot be allocated.
     pub fn try_default() -> Result<Self, fx::memory::MemoryError> {
         Ok(Self {
             tasks: Threads::default(),
@@ -136,8 +144,12 @@ pub enum Marker {
     reason = "standalone consumers supply their selected process backing"
 )]
 /// Run shared task scenarios using locally prepared scope backing.
+///
+/// # Errors
+///
+/// Returns a [`fx::memory::MemoryError`] if fixture memory or frames cannot be allocated.
 pub async fn task_cases() -> Result<(), fx::memory::MemoryError> {
-    exercise(scope_memory::ScopeMemory::prepare_parallel(8, 4).unwrap()).await?;
+    exercise(scope_memory::ScopeMemory::prepare_parallel(8, 4)?).await?;
     Ok(())
 }
 
@@ -146,19 +158,22 @@ pub async fn task_cases() -> Result<(), fx::memory::MemoryError> {
     reason = "the corresponding integration test uses its own fixture backing"
 )]
 /// Run shared task scenarios using the supplied process backing.
+///
+/// # Errors
+///
+/// Returns a [`fx::memory::MemoryError`] if fixture memory or frames cannot be allocated.
 pub async fn task_cases_in(
     backing: &'static fx::memory::RegionAllocator<'static>,
 ) -> Result<(), fx::memory::MemoryError> {
-    exercise(scope_memory::ScopeMemory::prepare_in(8, 4, true, backing).unwrap()).await?;
+    exercise(scope_memory::ScopeMemory::prepare_in(8, 4, true, backing)?).await?;
     Ok(())
 }
 
 async fn exercise(
     scope_memory: scope_memory::ScopeMemory<Payload>,
 ) -> Result<(), fx::memory::MemoryError> {
-    let scope_storage = scope_memory
-        .construction(|error| Payload(Cell::new(Marker::Capacity(error))))
-        .unwrap();
+    let scope_storage =
+        scope_memory.construction(|error| Payload(Cell::new(Marker::Capacity(error))))?;
     let env = Arc::new(Environment::try_default()?);
     let owned: Effect<Payload, Payload, Environment> = effect_scope! {storage:&scope_storage,execution:&scope_memory.execution,
     body: |scope| {
@@ -174,7 +189,7 @@ async fn exercise(
         // Two executions verify fresh outcomes, not copies of a stored payload.
         assert_eq!(
             owned
-                .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone().unwrap())
+                .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone()?)
                 .await,
             Exit::Success(Payload(Cell::new(Marker::Value)))
         );
@@ -187,32 +202,38 @@ async fn exercise(
                 .fork({ let __dsl_program: Effect < () , Payload , Environment > = effect_try_sync! { body: { let __dsl_error = || {
                     Payload(Cell::new(Marker::Error))
                 }; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; __dsl_program }),
-     body: |fiber| {
-                    let repeated = fiber.try_clone().expect("test clone");
-                    effect! {
-     bind;
-     program: fiber.await_exit_shared(),
-     body: move |first| {
-                        effect_map! { program: repeated.await_exit_shared(), map: move |second| {
-                            let first_address = first.with(|exit| match exit {
-                                Exit::Fail(error) => Some(std::ptr::from_ref(error)),
-                                Exit::Success(())
-                                | Exit::Die(_)
-                                | Exit::Interrupted
-                                | Exit::FinalizationFailed(_) => None,
-                            });
-                            let second_address = second.with(|exit| match exit {
-                                Exit::Fail(error) => Some(std::ptr::from_ref(error)),
-                                Exit::Success(())
-                                | Exit::Die(_)
-                                | Exit::Interrupted
-                                | Exit::FinalizationFailed(_) => None,
-                            });
-                            assert!(matches!(first_address, Ok(Some(_))));
-                            assert_eq!(first_address, second_address);
-                        }, }
+     body: |fiber| match fiber.try_clone() {
+                    Ok(repeated) => effect! {
+                        bind;
+                        program: fiber.await_exit_shared(),
+                        body: move |first| {
+                            effect_map! { program: repeated.await_exit_shared(), map: move |second| {
+                                let first_address = first.with(|exit| match exit {
+                                    Exit::Fail(error) => Some(std::ptr::from_ref(error)),
+                                    Exit::Success(())
+                                    | Exit::Die(_)
+                                    | Exit::Interrupted
+                                    | Exit::FinalizationFailed(_) => None,
+                                });
+                                let second_address = second.with(|exit| match exit {
+                                    Exit::Fail(error) => Some(std::ptr::from_ref(error)),
+                                    Exit::Success(())
+                                    | Exit::Die(_)
+                                    | Exit::Interrupted
+                                    | Exit::FinalizationFailed(_) => None,
+                                });
+                                assert!(matches!(first_address, Ok(Some(_))));
+                                assert_eq!(first_address, second_address);
+                            }, }
+                        },
                     },
-     }
+                    Err(error) => effect_try_sync! {
+                        body: {
+                            let __dsl_error = move || Payload(Cell::new(Marker::Capacity(error)));
+                            move || Err(__dsl_error())
+                        },
+                        on_error: ::core::convert::identity,
+                    },
                 },
      }
         },
@@ -220,7 +241,7 @@ async fn exercise(
     // Observed expected failure is handled here, not reported again at close.
     assert_eq!(
         shared
-            .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone().unwrap())
+            .run_with_frames(Arc::clone(&env), scope_memory.frames.try_clone()?)
             .await,
         Exit::Success(())
     );

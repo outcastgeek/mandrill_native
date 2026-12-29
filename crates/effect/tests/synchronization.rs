@@ -1,5 +1,4 @@
-#[path = "support/scope_memory.rs"]
-mod scope_memory;
+use tasks::scope_memory;
 use effect::{effect_for_each_concurrent, effect_future, effect_ref};
 extern crate effect as fx;
 
@@ -93,19 +92,19 @@ enum Marker {
 struct Payload(Cell<Marker>);
 
 /// Constructs a successful exit carrying the fixture's value marker.
-fn success_outcome() -> Exit<Payload, Payload> {
+const fn success_outcome() -> Exit<Payload, Payload> {
     Exit::Success(Payload(Cell::new(Marker::Value)))
 }
 /// Constructs an expected failure carrying the fixture's error marker.
-fn failure_outcome() -> Exit<Payload, Payload> {
+const fn failure_outcome() -> Exit<Payload, Payload> {
     Exit::Fail(Payload(Cell::new(Marker::Error)))
 }
 /// Constructs a defect representing rejected task submission.
-fn defect_outcome() -> Exit<Payload, Payload> {
+const fn defect_outcome() -> Exit<Payload, Payload> {
     Exit::Die(Defect::library(LibraryDefect::TaskSubmissionRejected))
 }
 /// Constructs the fixture's interrupted exit.
-fn interrupted_outcome() -> Exit<Payload, Payload> {
+const fn interrupted_outcome() -> Exit<Payload, Payload> {
     Exit::Interrupted
 }
 /// Constructs a failed primary plus ordered release failures for observation tests.
@@ -181,12 +180,12 @@ fn deferred_completion_recipe_moves_once_and_precancel_does_not_consume_it()
     let cancelled = Arc::new(tasks::Environment::try_default()?);
     assert!(cancelled.cancellation.request());
     assert_eq!(
-        block_on(completion.clone().run_cancellable(cancelled)),
+        block_on(completion.run_cancellable(cancelled)),
         Exit::Interrupted
     );
     let active = Arc::new(tasks::Environment::try_default()?);
     assert_eq!(
-        block_on(completion.clone().run(Arc::clone(&active))),
+        block_on(completion.run(Arc::clone(&active))),
         Exit::Success(true)
     );
     assert_eq!(block_on(completion.run(active)), Exit::Success(false));
@@ -467,7 +466,7 @@ fn competing_completions_commit_exactly_one_candidate() -> Result<(), String> {
         let funding = scope_memory::ScopeMemory::prepare_parallel(8, 20)
             .map_err(|error| error.to_string())?;
         let storage = funding
-            .construction(|error| panic!("synchronization storage: {error}"))
+            .construction(|_| Payload(Cell::new(Marker::Error)))
             .map_err(|error| error.to_string())?;
         let operations = effect_for_each_concurrent! { storage: &storage, execution: &funding.execution, concurrency: limit(PARTICIPANTS), values: vec![Marker::Value, Marker::Later], body: move |marker| {
             let marker = *marker;
@@ -501,7 +500,7 @@ fn synchronization_factories_are_lazy_and_produce_independent_state_per_run() ->
         Payload(Cell::new(Marker::Value))
     });
     assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
-    let first = success(block_on(references.clone().run(Arc::new(()))))?;
+    let first = success(block_on(references.run(Arc::new(()))))?;
     let second = success(block_on(references.run(Arc::new(()))))?;
     assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
     let update: Effect<(), Payload> = first.set_with(|| Payload(Cell::new(Marker::Later)));
@@ -513,7 +512,7 @@ fn synchronization_factories_are_lazy_and_produce_independent_state_per_run() ->
     );
 
     let deferreds: Effect<Deferred<Payload, Payload>, Payload> = Deferred::make();
-    let first = success(block_on(deferreds.clone().run(Arc::new(()))))?;
+    let first = success(block_on(deferreds.run(Arc::new(()))))?;
     let second = success(block_on(deferreds.run(Arc::new(()))))?;
     assert_eq!(
         block_on(first.complete(success_outcome()).run(Arc::new(()))),
@@ -525,7 +524,7 @@ fn synchronization_factories_are_lazy_and_produce_independent_state_per_run() ->
     ));
 
     let latches: Effect<Latch, Payload> = Latch::make();
-    let first = success(block_on(latches.clone().run(Arc::new(()))))?;
+    let first = success(block_on(latches.run(Arc::new(()))))?;
     let second = success(block_on(latches.run(Arc::new(()))))?;
     let opening: Effect<bool, Payload> = first.open();
     assert_eq!(block_on(opening.run(Arc::new(()))), Exit::Success(true));
@@ -556,7 +555,7 @@ fn latch_cancelled_and_abandoned_waiters_do_not_open_it_or_disturb_survivors()
     suspension::suspended(waiting.as_mut());
     let opening: Effect<bool, Payload> = latch.open();
     assert_eq!(
-        block_on(opening.clone().run(Arc::new(()))),
+        block_on(opening.run(Arc::new(()))),
         Exit::Success(true)
     );
     assert_eq!(block_on(waiting), Exit::Success(()));
@@ -608,7 +607,7 @@ fn atomic_reference_preserves_non_clone_storage_during_borrowed_and_in_place_ope
                 buffer.0.last().copied(),
             )
         });
-    let before = success(block_on(inspect.clone().run(Arc::new(()))))?;
+    let before = success(block_on(inspect.run(Arc::new(()))))?;
     let mutation: Effect<(), Payload> =
         effect_ref! { in_place; reference: reference, modify: |buffer| buffer.0.reverse(), };
     assert_eq!(block_on(mutation.run(Arc::new(()))), Exit::Success(()));
@@ -661,7 +660,7 @@ fn atomic_reference_callback_panics_release_the_gate_and_preserve_replacement_bo
     );
     let current: Effect<Marker, Payload> = reference.with(|value| value.0.get());
     assert_eq!(
-        block_on(current.clone().run(Arc::new(()))),
+        block_on(current.run(Arc::new(()))),
         Exit::Success(Marker::Value)
     );
     let in_place: Effect<(), Payload> = effect_ref! { in_place; reference: reference, modify: |value| {
@@ -690,7 +689,7 @@ fn atomic_reference_updates_are_atomic_across_independent_workers() -> Result<()
     let funding = scope_memory::ScopeMemory::prepare_parallel(WORKERS, 20)
         .map_err(|error| error.to_string())?;
     let storage = funding
-        .construction(|error| panic!("synchronization storage: {error}"))
+        .construction(|_| Payload(Cell::new(Marker::Error)))
         .map_err(|error| error.to_string())?;
     let workers = effect_for_each_concurrent! { storage: &storage, execution: &funding.execution, concurrency: limit(WORKERS), values: (0..UPDATES).collect::<Vec<_>>(), body: move |_| {
         effect_ref! { update; reference: updating, update: |counter| Counter(Cell::new(counter.0.get() + 1)), }
@@ -736,6 +735,7 @@ impl Drop for DropGate {
                 .wait(released)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        drop(released);
     }
 }
 struct ReleaseGate(Arc<(Mutex<bool>, Condvar)>);
@@ -762,7 +762,7 @@ fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<
     let reference = AtomicRef::new(State {
         marker: Marker::Value,
         _drop: Some(DropGate {
-            entered: entered.try_clone().expect("test clone"),
+            entered: entered.try_clone().map_err(|error| error.to_string())?,
             release: released,
         }),
     });
@@ -775,9 +775,8 @@ fn replaced_reference_payloads_are_destroyed_outside_the_value_gate() -> Result<
         assert!(send.send(block_on(replacement.run(Arc::new(())))).is_ok());
     });
     // An explicit destructor entry signal, with an external harness deadline.
-    let entered_wait: Effect<(), Payload> = effect_future! { body: move |_| {
-        let entered = entered.try_clone().expect("test clone");
-        async move { let _ = entered.cancelled().await; }
+    let entered_wait: Effect<(), Payload> = effect_future! { once; body: move |_| async move {
+        let _ = entered.cancelled().await;
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
     let inspect: Effect<Marker, Payload> = reference.with(|state| state.marker);
@@ -817,7 +816,7 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
     let rejected = deferred.succeed(State {
         marker: Marker::Later,
         _drop: Some(DropGate {
-            entered: entered.try_clone().expect("test clone"),
+            entered: entered.try_clone().map_err(|error| error.to_string())?,
             release: released,
         }),
     });
@@ -825,9 +824,8 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
     let driver = std::thread::spawn(move || {
         assert!(send.send(block_on(rejected.run(Arc::new(())))).is_ok());
     });
-    let entered_wait: Effect<(), Payload> = effect_future! { body: move |_| {
-        let entered = entered.try_clone().expect("test clone");
-        async move { let _ = entered.cancelled().await; }
+    let entered_wait: Effect<(), Payload> = effect_future! { once; body: move |_| async move {
+        let _ = entered.cancelled().await;
     }, };
     assert_eq!(run(entered_wait, Arc::new(()))?, Exit::Success(()));
     let shared = success(run(deferred.await_shared(), Arc::new(()))?)?;
@@ -852,14 +850,14 @@ fn rejected_deferred_candidates_are_destroyed_outside_the_completion_gate() -> R
 /// Verify explicit copying reference constructors and retained snapshots support repeated use.
 fn explicit_reference_copying_constructors_and_snapshots_remain_reusable() -> Result<(), String> {
     let factory: Effect<AtomicRef<String>, Payload> = AtomicRef::make(String::from("initial"));
-    let first = success(block_on(factory.clone().run(Arc::new(()))))?;
+    let first = success(block_on(factory.run(Arc::new(()))))?;
     let second = success(block_on(factory.run(Arc::new(()))))?;
     let set: Effect<(), Payload> = first.set(String::from("next"));
-    assert_eq!(block_on(set.clone().run(Arc::new(()))), Exit::Success(()));
+    assert_eq!(block_on(set.run(Arc::new(()))), Exit::Success(()));
     assert_eq!(block_on(set.run(Arc::new(()))), Exit::Success(()));
     let get: Effect<String, Payload> = first.get();
     assert_eq!(
-        block_on(get.clone().run(Arc::new(()))),
+        block_on(get.run(Arc::new(()))),
         Exit::Success(String::from("next"))
     );
     assert_eq!(
@@ -917,7 +915,7 @@ fn precancelled_synchronization_operations_start_no_callbacks_or_state_changes()
     let latch = Latch::new();
     let opening: Effect<bool, Payload, Cancellation> = latch.open();
     assert_eq!(
-        block_on(opening.clone().run_cancellable(cancelled)),
+        block_on(opening.run_cancellable(cancelled)),
         Exit::Interrupted
     );
     assert_eq!(

@@ -236,12 +236,14 @@ use mandrill_runtime::{
     mandrill_memory_slot_pool_usage, mandrill_memory_text_alloc, mandrill_memory_text_push,
     mandrill_memory_text_read, mandrill_memory_text_release,
     mandrill_op_cancel, mandrill_otel_configure_runtime, mandrill_otel_configure_tracing,
-    mandrill_otel_export_snapshot, mandrill_otel_log_emit, mandrill_otel_read_recent_logs,
+    mandrill_otel_export_snapshot, mandrill_otel_filter_allows, mandrill_otel_log_emit,
+    mandrill_otel_log_structured, mandrill_otel_read_recent_logs, mandrill_otel_read_recent_spans,
     mandrill_otel_record_metric_labeled, mandrill_otel_shutdown_providers,
     mandrill_otel_span_add_event, mandrill_otel_span_add_link, mandrill_otel_span_end,
     mandrill_otel_span_set_attr, mandrill_otel_span_set_attr_typed, mandrill_otel_span_set_status,
-    mandrill_otel_span_start, mandrill_otel_span_traceparent, mandrill_otel_submit_flush,
-    mandrill_otel_validate_traceparent, mandrill_rayon_active, mandrill_rayon_prepared_run,
+    mandrill_otel_span_start, mandrill_otel_span_start_child, mandrill_otel_span_traceparent,
+    mandrill_otel_submit_flush, mandrill_otel_validate_traceparent, mandrill_rayon_active,
+    mandrill_rayon_prepared_run,
     mandrill_rayon_submit_compress_batch, mandrill_rayon_submit_hash_batch,
     mandrill_rayon_submit_job, mandrill_rayon_submit_zstd_compress_ex,
     mandrill_rayon_submit_zstd_decompress_ex, mandrill_rayon_worker_count,
@@ -13237,8 +13239,14 @@ fn formal_domain_14_otlp_exporter_via_http_transport() -> Result<(), String> {
         "otlp export_snapshot",
     )?;
     let snap = slice_utf8(&snap_buf, snap_len)?;
-    assert!(snap.contains("\"exporter_kind\":\"otlp\"") && snap.contains("\"exported_trace_batches\":1"));
-    assert!(snap.contains("\"exported_log_batches\":1") && snap.contains("\"exported_metric_batches\":1"));
+    assert!(
+        snap.contains("\"exporter_kind\":\"otlp\"") && snap.contains("\"exported_trace_batches\":1"),
+        "unexpected OTLP export snapshot:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"exported_log_batches\":1") && snap.contains("\"exported_metric_batches\":1"),
+        "unexpected OTLP export snapshot:\n{snap}"
+    );
 
     otlp_verify_503_failure(rt)?;
     destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
@@ -13422,12 +13430,12 @@ fn verify_quiet_sync_ffi_and_selective_target_filtering(
     let logs_crate = read_recent_logs_str(rt)?;
     assert!(
         logs_crate.contains("effect_sql::client")
-            && logs_crate.contains("sql pool client initialized"),
+            && logs_crate.contains("sql.pool.opened"),
         "expected genuine effect_sql::client tracing event under `{per_crate}`:\n{logs_crate}"
     );
     assert!(
         logs_crate.contains("effect_server_web::security")
-            && logs_crate.contains("cors origin rejected"),
+            && logs_crate.contains("web.cors.rejected"),
         "expected genuine effect_server_web::security tracing event under `{per_crate}`:\n{logs_crate}"
     );
     Ok(pool_id)
@@ -13504,8 +13512,8 @@ fn verify_opt_in_async_inflight_tracking(rt: *mut MandrillRuntime) -> Result<(),
     let logs2 = read_recent_logs_str(rt)?;
     assert!(
         logs2.contains("mandrill_runtime::event_ring")
-            && logs2.contains("inflight start")
-            && logs2.contains("inflight complete")
+            && logs2.contains("event_ring.inflight.start")
+            && logs2.contains("event_ring.inflight.complete")
             && logs2.contains("subsystem=tokio")
             && logs2.contains("subsystem=rayon"),
         "expected opt-in EventRing async inflight traces for tokio and rayon:\n{logs2}"
@@ -13539,5 +13547,461 @@ fn cross_ffi_sre_observability_and_async_inflight_tracking() -> Result<(), Strin
     // SAFETY: close SQL pool and span cleanly, verify 0 leaked bytes & 0 unsettled handles.
     check_ok(unsafe { mandrill_sql_pool_close(rt, pool_id) }, "sql_pool_close")?;
     check_ok(unsafe { mandrill_otel_span_end(rt, sh, 0) }, "span_end")?;
+    destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
+}
+
+fn assert_a15_filter_gate_behavior(
+    rt: *mut MandrillRuntime,
+    filter: &str,
+    console_enabled: u32,
+    expected_fiber_debug: u32,
+    expected_probe_info: u32,
+) -> Result<(), String> {
+    // SAFETY: live runtime and valid UTF-8 filter slice.
+    check_ok(
+        unsafe { mandrill_otel_configure_tracing(rt, filter.as_ptr(), filter.len(), console_enabled) },
+        "configure a15 filter",
+    )?;
+    let mut allowed: u32 = 1 - expected_fiber_debug;
+    let fib_target = "effect::fiber";
+    // SAFETY: live runtime and valid pointers (level 1 = DEBUG).
+    check_ok(
+        unsafe {
+            mandrill_otel_filter_allows(
+                rt,
+                fib_target.as_ptr(),
+                fib_target.len(),
+                1,
+                &raw mut allowed,
+            )
+        },
+        "filter_allows effect::fiber debug",
+    )?;
+    assert_eq!(allowed, expected_fiber_debug, "unexpected effect::fiber DEBUG gate for {filter}");
+
+    let app_target = "a15_probe";
+    // SAFETY: live runtime and valid pointers (level 2 = INFO).
+    check_ok(
+        unsafe {
+            mandrill_otel_filter_allows(
+                rt,
+                app_target.as_ptr(),
+                app_target.len(),
+                2,
+                &raw mut allowed,
+            )
+        },
+        "filter_allows a15_probe info",
+    )?;
+    assert_eq!(allowed, expected_probe_info, "unexpected a15_probe INFO gate for {filter}");
+    Ok(())
+}
+
+fn assert_a15_nested_spans_and_structured_log(
+    rt: *mut MandrillRuntime,
+) -> Result<(u64, u64), String> {
+    let parent_tp = "00-2233445566778899aabbccddeeff0011-0102030405060708-01";
+    let parent_spec = MandrillOtelSpanSpec {
+        name: bs_str("a15.parent"),
+        traceparent: bs_str(parent_tp),
+        span_kind: 0,
+        log_level: 2,
+    };
+    let (mut p_handle, mut p_hi, mut p_lo, mut p_sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid pointers.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt,
+                &raw const parent_spec,
+                &raw mut p_handle,
+                &raw mut p_hi,
+                &raw mut p_lo,
+                &raw mut p_sid,
+            )
+        },
+        "span_start a15.parent",
+    )?;
+
+    let mut tp_buf = [0_u8; 64];
+    let mut tp_len: usize = 0;
+    // SAFETY: live span handle and output buffer.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_traceparent(rt, p_handle, tp_buf.as_mut_ptr(), tp_buf.len(), &raw mut tp_len)
+        },
+        "parent traceparent",
+    )?;
+    let resolved_tp = slice_utf8(&tp_buf, tp_len)?;
+
+    let child_spec = MandrillOtelSpanSpec {
+        name: bs_str("a15.child"),
+        traceparent: bs_str(&resolved_tp),
+        span_kind: 0,
+        log_level: 2,
+    };
+    let (mut c_handle, mut c_hi, mut c_lo, mut c_sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid child span spec with explicit parent_span_id.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start_child(
+                rt,
+                &raw const child_spec,
+                p_sid,
+                &raw mut c_handle,
+                &raw mut c_hi,
+                &raw mut c_lo,
+                &raw mut c_sid,
+            )
+        },
+        "span_start_child a15.child",
+    )?;
+    assert_eq!((c_hi, c_lo), (p_hi, p_lo), "child span must inherit trace ID");
+    assert_ne!(c_sid, p_sid, "child span must allocate distinct span ID");
+
+    let app_target = "a15_probe";
+    let ev_name = "a15.structured_event";
+    let ev_msg = "op=verify_correlation ok=true";
+    // SAFETY: live runtime and valid UTF-8 slices.
+    check_ok(
+        unsafe {
+            mandrill_otel_log_structured(
+                rt,
+                2,
+                app_target.as_ptr(),
+                app_target.len(),
+                ev_name.as_ptr(),
+                ev_name.len(),
+                ev_msg.as_ptr(),
+                ev_msg.len(),
+                c_hi,
+                c_lo,
+                c_sid,
+                p_sid,
+            )
+        },
+        "mandrill_otel_log_structured",
+    )?;
+    let logs = read_recent_logs_str(rt)?;
+    assert!(
+        logs.contains("a15.structured_event") && logs.contains("op=verify_correlation ok=true"),
+        "expected structured event log in recent logs:\n{logs}"
+    );
+    Ok((c_handle, p_handle))
+}
+
+fn assert_a15_inflight_tsv_and_snapshot_json(rt: *mut MandrillRuntime) -> Result<(), String> {
+    // SAFETY: submit timer to inspect 3-leg InFlightOp TSV columns 7..13 and export_snapshot JSON.
+    check_ok(unsafe { mandrill_tokio_submit_timer(rt, 8801, 60) }, "submit timer 8801")?;
+    let mut tsv_buf = [0_u8; 8192];
+    let mut tsv_len: usize = 0;
+    // SAFETY: valid output buffer.
+    check_ok(
+        unsafe {
+            mandrill_runtime_inflight_ops(rt, tsv_buf.as_mut_ptr(), tsv_buf.len(), &raw mut tsv_len)
+        },
+        "inflight TSV snapshot",
+    )?;
+    let tsv = slice_utf8(&tsv_buf, tsv_len)?;
+    let timer_row = tsv
+        .lines()
+        .find(|line| line.starts_with("8801\ttokio\t"))
+        .ok_or_else(|| format!("missing timer 8801 row in TSV:\n{tsv}"))?;
+    let cols: Vec<&str> = timer_row.split('\t').collect();
+    assert_eq!(cols.len(), 14, "expected 14 TSV columns (0..13), got {cols:?}");
+    assert_eq!(cols.get(12).copied(), Some("0"), "cancel_flag must start at 0");
+    assert!(
+        cols.get(13).is_some_and(|k| !k.is_empty()),
+        "op_kind column 13 must be non-empty"
+    );
+
+    let mut snap_buf = [0_u8; 8192];
+    let mut snap_len: usize = 0;
+    // SAFETY: valid output buffer.
+    check_ok(
+        unsafe {
+            mandrill_otel_export_snapshot(rt, snap_buf.as_mut_ptr(), snap_buf.len(), &raw mut snap_len)
+        },
+        "mandrill_otel_export_snapshot with inflight",
+    )?;
+    let snap = slice_utf8(&snap_buf, snap_len)?;
+    assert!(
+        snap.contains("\"inflight\"")
+            && snap.contains("\"ring_depth\"")
+            && snap.contains("\"in_flight\"")
+            && snap.contains("\"ops\""),
+        "expected inflight JSON fields in export_snapshot:\n{snap}"
+    );
+
+    let mut batch = [MandrillEvent::empty(); 8];
+    let mut got_timer = false;
+    for _ in 0..40 {
+        if got_timer {
+            break;
+        }
+        let mut count: usize = 0;
+        // SAFETY: valid batch slice.
+        let st = unsafe {
+            mandrill_runtime_wait_batch(rt, batch.as_mut_ptr(), batch.len(), 100, &raw mut count)
+        };
+        if st == MandrillStatus::Ok.as_i32() {
+            got_timer = batch.iter().take(count).any(|ev| ev.op_id == 8801);
+        }
+    }
+    assert!(got_timer, "expected timer 8801 completion before shutdown");
+    Ok(())
+}
+
+fn assert_a15_recent_spans_and_cleanup(
+    rt: *mut MandrillRuntime,
+    c_handle: u64,
+    p_handle: u64,
+) -> Result<(), String> {
+    // SAFETY: end child before parent and read recent span waterfall.
+    check_ok(unsafe { mandrill_otel_span_end(rt, c_handle, 0) }, "span_end child")?;
+    check_ok(unsafe { mandrill_otel_span_end(rt, p_handle, 0) }, "span_end parent")?;
+
+    let mut span_buf = [0_u8; 8192];
+    let mut span_len: usize = 0;
+    // SAFETY: valid output buffer.
+    check_ok(
+        unsafe {
+            mandrill_otel_read_recent_spans(rt, span_buf.as_mut_ptr(), span_buf.len(), &raw mut span_len)
+        },
+        "mandrill_otel_read_recent_spans",
+    )?;
+    let spans = slice_utf8(&span_buf, span_len)?;
+    assert!(
+        spans.contains("a15.child") && spans.contains("a15.parent"),
+        "expected child and parent spans in read_recent_spans:\n{spans}"
+    );
+    Ok(())
+}
+
+#[test]
+fn observability_a15_structured_logs_spans_inflight_and_filter() -> Result<(), String> {
+    let rt = create_full_runtime()?;
+    assert_a15_filter_gate_behavior(rt, "warn,a15_probe=info,effect_otel=info", 0, 0, 1)?;
+    let (c_handle, p_handle) = assert_a15_nested_spans_and_structured_log(rt)?;
+    assert_a15_inflight_tsv_and_snapshot_json(rt)?;
+    assert_a15_recent_spans_and_cleanup(rt, c_handle, p_handle)?;
+    assert_a15_filter_gate_behavior(
+        rt,
+        "warn,effect::fiber=debug,a15_probe=info,effect_otel=info",
+        1,
+        1,
+        1,
+    )?;
+    destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
+}
+
+fn read_inflight_tsv_str(rt: *mut MandrillRuntime) -> Result<String, String> {
+    let mut tsv_buf = [0_u8; 8192];
+    let mut tsv_len: usize = 0;
+    // SAFETY: valid output buffer.
+    check_ok(
+        unsafe {
+            mandrill_runtime_inflight_ops(rt, tsv_buf.as_mut_ptr(), tsv_buf.len(), &raw mut tsv_len)
+        },
+        "mandrill_runtime_inflight_ops",
+    )?;
+    slice_utf8(&tsv_buf, tsv_len)
+}
+
+fn start_child_span_for(
+    rt: *mut MandrillRuntime,
+    name: &str,
+    parent_handle: u64,
+    parent_sid: u64,
+) -> Result<(u64, u64, u64, u64), String> {
+    let mut tp_buf = [0_u8; 64];
+    let mut tp_len: usize = 0;
+    // SAFETY: valid live span handle and buffer.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_traceparent(
+                rt,
+                parent_handle,
+                tp_buf.as_mut_ptr(),
+                tp_buf.len(),
+                &raw mut tp_len,
+            )
+        },
+        "span_traceparent",
+    )?;
+    let tp = slice_utf8(&tp_buf, tp_len)?;
+    let spec = MandrillOtelSpanSpec {
+        name: bs_str(name),
+        traceparent: bs_str(&tp),
+        span_kind: 0,
+        log_level: 2,
+    };
+    let (mut h, mut hi, mut lo, mut sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid child span spec.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start_child(
+                rt,
+                &raw const spec,
+                parent_sid,
+                &raw mut h,
+                &raw mut hi,
+                &raw mut lo,
+                &raw mut sid,
+            )
+        },
+        "span_start_child",
+    )?;
+    Ok((h, hi, lo, sid))
+}
+
+fn submit_timer_and_read_parent(
+    rt: *mut MandrillRuntime,
+    op_id: u64,
+) -> Result<(String, String, String), String> {
+    // SAFETY: valid runtime handle and timer op_id.
+    check_ok(unsafe { mandrill_tokio_submit_timer(rt, op_id, 60) }, "submit timer")?;
+    let tsv = read_inflight_tsv_str(rt)?;
+    let prefix = format!("{op_id}\ttokio\t");
+    let row = tsv
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .ok_or_else(|| format!("missing timer {op_id} in TSV:\n{tsv}"))?;
+    let cols: Vec<&str> = row.split('\t').collect();
+    assert_eq!(cols.len(), 14, "expected 14 TSV columns, got {cols:?}");
+    let col = |idx: usize| {
+        cols.get(idx)
+            .copied()
+            .ok_or_else(|| format!("missing TSV column {idx} in {row}"))
+            .map(str::to_owned)
+    };
+    let out = (col(5)?, col(6)?, col(7)?);
+    let mut batch = [MandrillEvent::empty(); 8];
+    for _ in 0..40 {
+        let mut count: usize = 0;
+        // SAFETY: valid batch buffer.
+        let st = unsafe {
+            mandrill_runtime_wait_batch(rt, batch.as_mut_ptr(), batch.len(), 100, &raw mut count)
+        };
+        if st == MandrillStatus::Ok.as_i32()
+            && batch.iter().take(count).any(|ev| ev.op_id == op_id)
+        {
+            return Ok(out);
+        }
+    }
+    Err(format!("timer {op_id} did not complete in time"))
+}
+
+fn assert_lifo_span_restore(rt: *mut MandrillRuntime, root_spec: &MandrillOtelSpanSpec) -> Result<(), String> {
+    let (mut root_handle, mut root_hi, mut root_lo, mut root_span_id) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid root span spec.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt,
+                core::ptr::from_ref(root_spec),
+                &raw mut root_handle,
+                &raw mut root_hi,
+                &raw mut root_lo,
+                &raw mut root_span_id,
+            )
+        },
+        "span_start root2",
+    )?;
+    let (mid_handle, _, _, mid_span_id) = start_child_span_for(rt, "zombie.mid", root_handle, root_span_id)?;
+    let (leaf_handle, _, _, _) = start_child_span_for(rt, "zombie.leaf", mid_handle, mid_span_id)?;
+    // SAFETY: LIFO close leaf -> check mid(parent=root) -> close mid -> check root(parent=0) -> close root.
+    check_ok(unsafe { mandrill_otel_span_end(rt, leaf_handle, 0) }, "span_end leaf")?;
+    let (_, after_leaf_span, after_leaf_parent) = submit_timer_and_read_parent(rt, 9903)?;
+    assert_eq!(after_leaf_span, format!("{mid_span_id:016x}"));
+    assert_eq!(after_leaf_parent, format!("{root_span_id:016x}"));
+    check_ok(unsafe { mandrill_otel_span_end(rt, mid_handle, 0) }, "span_end mid")?;
+    let (_, after_mid_span, after_mid_parent) = submit_timer_and_read_parent(rt, 9904)?;
+    assert_eq!(after_mid_span, format!("{root_span_id:016x}"));
+    assert_eq!(after_mid_parent, "0000000000000000");
+    check_ok(unsafe { mandrill_otel_span_end(rt, root_handle, 0) }, "span_end root2")?;
+    let (after_root_trace, _, after_root_parent) = submit_timer_and_read_parent(rt, 9905)?;
+    assert_eq!(after_root_trace, "00000000000000000000000000000000");
+    assert_eq!(after_root_parent, "0000000000000000");
+    Ok(())
+}
+
+#[test]
+fn observability_call_trace_no_zombie_parent_and_actor_running() -> Result<(), String> {
+    let rt = create_full_runtime()?;
+    assert_a15_filter_gate_behavior(rt, "warn,a15_probe=info,effect_otel=info", 0, 0, 1)?;
+
+    // 1. Long-lived background actor (`cache_actor` via `begin_actor`) must immediately report `running`.
+    // SAFETY: valid live runtime and bounded cache configuration.
+    check_ok(unsafe { mandrill_effect_cache_configure_ex(rt, 2, 24, 60_000, 4) }, "cache cfg_ex")?;
+    let actor_tsv = read_inflight_tsv_str(rt)?;
+    let actor_row = actor_tsv
+        .lines()
+        .find(|line| line.contains("\tcache\t"))
+        .ok_or_else(|| format!("missing cache actor row:\n{actor_tsv}"))?;
+    let actor_cols: Vec<&str> = actor_row.split('\t').collect();
+    assert_eq!(actor_cols.get(8).copied(), Some("running"), "actor row: {actor_row}");
+    assert_eq!(actor_cols.get(13).copied(), Some("actor"), "actor op_kind: {actor_row}");
+
+    // 2. Out-of-order 3-level close (outer -> middle -> inner; end outer, inner, middle), then fresh root.
+    let spec_outer = MandrillOtelSpanSpec {
+        name: bs_str("zombie.outer"),
+        traceparent: bs_str(""),
+        span_kind: 1,
+        log_level: 2,
+    };
+    let (mut outer_h, mut outer_hi, mut outer_lo, mut outer_sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid root span spec.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt,
+                &raw const spec_outer,
+                &raw mut outer_h,
+                &raw mut outer_hi,
+                &raw mut outer_lo,
+                &raw mut outer_sid,
+            )
+        },
+        "span_start zombie.outer",
+    )?;
+    let (mid_h, _, _, mid_sid) = start_child_span_for(rt, "zombie.middle", outer_h, outer_sid)?;
+    let (inner_h, _, _, _) = start_child_span_for(rt, "zombie.inner", mid_h, mid_sid)?;
+    // SAFETY: end outer out-of-order while inner is active, then end inner, then middle.
+    check_ok(unsafe { mandrill_otel_span_end(rt, outer_h, 0) }, "span_end outer out of order")?;
+    check_ok(unsafe { mandrill_otel_span_end(rt, inner_h, 0) }, "span_end inner")?;
+    let (_, _, parent_after_inner) = submit_timer_and_read_parent(rt, 9901)?;
+    assert_eq!(parent_after_inner, "0000000000000000", "closed outer must not resurrect as parent of middle");
+    check_ok(unsafe { mandrill_otel_span_end(rt, mid_h, 0) }, "span_end middle")?;
+
+    let spec_fresh = MandrillOtelSpanSpec {
+        name: bs_str("zombie.fresh"),
+        traceparent: bs_str(""),
+        span_kind: 1,
+        log_level: 2,
+    };
+    let (mut fresh_h, mut fresh_hi, mut fresh_lo, mut fresh_sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid fresh root span spec.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt,
+                &raw const spec_fresh,
+                &raw mut fresh_h,
+                &raw mut fresh_hi,
+                &raw mut fresh_lo,
+                &raw mut fresh_sid,
+            )
+        },
+        "span_start zombie.fresh",
+    )?;
+    let (fresh_trace, fresh_span_hex, fresh_parent) = submit_timer_and_read_parent(rt, 9902)?;
+    assert_eq!(fresh_trace, format!("{fresh_hi:016x}{fresh_lo:016x}"));
+    assert_eq!(fresh_span_hex, format!("{fresh_sid:016x}"));
+    assert_eq!(fresh_parent, "0000000000000000", "fresh root must not inherit stale parent");
+    // SAFETY: end fresh root.
+    check_ok(unsafe { mandrill_otel_span_end(rt, fresh_h, 0) }, "span_end fresh")?;
+
+    assert_lifo_span_restore(rt, &spec_outer)?;
     destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
 }

@@ -55,6 +55,62 @@ fn cleanup<E: Send + 'static>(
         memory.frames(REGION, 8, PreparedCleanupPool::<E>::frame_layout())?,
     ))
 }
+fn pub_sub_capacities() -> (
+    PubSubMemoryCapacity,
+    PubSubPublicationCapacity,
+    PubSubShutdownCapacity,
+) {
+    let hub = PubSubMemoryCapacity {
+        subscriptions: 2,
+        publication_waiters: 2,
+        take_waiters_per_subscription: 2,
+    };
+    let publications = PubSubPublicationCapacity {
+        publishers: 2,
+        subscribers: 2,
+        retained_values: 8,
+    };
+    let shutdown = PubSubShutdownCapacity {
+        operations: 2,
+        subscribers: 2,
+        retired_values: 8,
+    };
+    (hub, publications, shutdown)
+}
+
+fn prepare_fixture_invalidation_memory(
+    memory: &crate::memory::PreparedMemory<'static>,
+    recipes: &crate::memory::FramePool<'static>,
+    hub: PubSubMemoryCapacity,
+    publications: PubSubPublicationCapacity,
+    shutdown: PubSubShutdownCapacity,
+) -> Result<InvalidationMemory, Box<dyn std::error::Error>> {
+    let invalidation_cleanup = cleanup::<crate::reactivity::InvalidationError>(memory)?;
+    InvalidationMemory::prepare(
+        memory,
+        REGION,
+        PubSubOptions {
+            capacity: NonZeroUsize::MIN,
+            overflow: PubSubOverflow::Backpressure,
+            replay: ReplayPolicy::None,
+        },
+        InvalidationMemoryCapacity {
+            instances: 1,
+            keys: 2,
+            keys_per_batch: 2,
+            batches: 8,
+            pending_writes: 2,
+            order_waiters: 2,
+            hub,
+            publications,
+            shutdown,
+        },
+        recipes,
+        &invalidation_cleanup,
+    )
+    .map_err(|error| format!("invalidation setup: {error:?}").into())
+}
+
 fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     // SAFETY: this file has one test and initializes its static root exactly once.
     // The permanent adapter retains the borrowed backing through all late frees.
@@ -75,8 +131,6 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     .alignment(64)?
     .policy(MemoryPolicy::BoundedAllocation)
     .prepare_borrowed(backing)?;
-    // The public write future currently requires 8336 bytes. Its actual checked
-    // layout must fit before this fixture can exercise scope-row admission.
     let layout = Layout::from_size_align(16384, 64)?;
     let recipes = memory.frames(REGION, 128, layout)?;
     let frames = RunFrames::new(
@@ -87,21 +141,7 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     let cancellation =
         crate::PreparedCancellationPool::prepare(&memory, REGION, 1, 16)?.reserve()?;
     let source_cleanup = cleanup::<PubSubError>(&memory)?;
-    let hub = PubSubMemoryCapacity {
-        subscriptions: 2,
-        publication_waiters: 2,
-        take_waiters_per_subscription: 2,
-    };
-    let publications = PubSubPublicationCapacity {
-        publishers: 2,
-        subscribers: 2,
-        retained_values: 8,
-    };
-    let shutdown = PubSubShutdownCapacity {
-        operations: 2,
-        subscribers: 2,
-        retired_values: 8,
-    };
+    let (hub, publications, shutdown) = pub_sub_capacities();
     let values = SubscriptionRefMemory::prepare(
         &memory,
         REGION,
@@ -124,30 +164,8 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
         callbacks: memory.frames(REGION,8,layout)?, cleanup: cleanup::<AtomRefError>(&memory)?,
     }?;
     let execution = crate::effect_scope! {prepare_execution;scopes:&scopes,frames:&frames,}?;
-    let invalidation_cleanup = cleanup::<crate::reactivity::InvalidationError>(&memory)?;
-    let invalidation_memory = InvalidationMemory::prepare(
-        &memory,
-        REGION,
-        PubSubOptions {
-            capacity: NonZeroUsize::MIN,
-            overflow: PubSubOverflow::Backpressure,
-            replay: ReplayPolicy::None,
-        },
-        InvalidationMemoryCapacity {
-            instances: 1,
-            keys: 2,
-            keys_per_batch: 2,
-            batches: 8,
-            pending_writes: 2,
-            order_waiters: 2,
-            hub,
-            publications,
-            shutdown,
-        },
-        &recipes,
-        &invalidation_cleanup,
-    )
-    .map_err(|error| format!("invalidation setup: {error:?}"))?;
+    let invalidation_memory =
+        prepare_fixture_invalidation_memory(&memory, &recipes, hub, publications, shutdown)?;
     let graph = AtomRegistryMemory::prepare(
         &memory,
         REGION,
@@ -192,7 +210,7 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     })
 }
 fn drive<A: Send + 'static, E: Send + 'static>(
-    program: Effect<A, E, Environment>,
+    program: &Effect<A, E, Environment>,
     fixture: &Fixture,
 ) -> Result<Exit<A, E>, MemoryError> {
     let future = program.run_with_frames(
@@ -235,13 +253,10 @@ impl Wake for CancelOnWake {
         }
     }
 }
-#[test]
-fn normal_regional_write_admission_late_cancel_and_notification_failure()
--> Result<(), Box<dyn std::error::Error>> {
-    let fixture = fixture()?;
+fn verify_initial_write_admission(fixture: &Fixture) -> Result<(), Box<dyn std::error::Error>> {
     let write = fixture.source.set::<Environment>(1);
     let occupied = fixture.scopes.checkout()?;
-    let (refused, allocations) = counted_test_allocations(|| drive(write.clone(), &fixture));
+    let (refused, allocations) = counted_test_allocations(|| drive(&write, fixture));
     assert_eq!(
         allocations, 0,
         "cold physical scope refusal allocated globally"
@@ -257,26 +272,80 @@ fn normal_regional_write_admission_late_cancel_and_notification_failure()
         "unexpected scope admission outcome: {refused:?}"
     );
     assert_eq!(
-        success(drive(fixture.source.mutation.available(), &fixture)?)?,
+        success(drive(&fixture.source.mutation.available(), fixture)?)?,
         1
     );
-    assert_eq!(*success(drive(fixture.source.read(), &fixture)?)?, 0);
+    assert_eq!(*success(drive(&fixture.source.read(), fixture)?)?, 0);
     drop(occupied);
-    let (written, allocations) = counted_test_allocations(|| drive(write, &fixture));
+    let (written, allocations) = counted_test_allocations(|| drive(&write, fixture));
     assert_eq!(
         allocations, 0,
         "cold successful regional write allocated globally"
     );
     success(written?)?;
-    assert_eq!(*success(drive(fixture.source.read(), &fixture)?)?, 1);
+    assert_eq!(*success(drive(&fixture.source.read(), fixture)?)?, 1);
     assert_eq!(
-        success(drive(fixture.source.revision(), &fixture)?)?.get(),
+        success(drive(&fixture.source.revision(), fixture)?)?.get(),
         2
     );
+    Ok(())
+}
 
-    // A real subscriber wake requests cancellation after the value has committed.
-    // Notification and permit finalizers must finish under the protected mask.
-    let snapshot = success(drive(fixture.source.value.subscribe(), &fixture)?)?;
+fn verify_physical_listener_slots(
+    fixture: &Fixture,
+    subscription: &crate::Subscription<u64>,
+    receive_storage: &crate::EffectConstruction<Environment, PubSubError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let second = subscription
+        .take_with_storage::<Environment>(receive_storage)
+        .run_with_frames(
+            Arc::clone(&fixture.environment),
+            fixture.frames.try_clone()?,
+        );
+    let mut second = pin!(second);
+    for _ in 0..128 {
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    let third = subscription
+        .take_with_storage::<Environment>(receive_storage)
+        .run_with_frames(
+            Arc::clone(&fixture.environment),
+            fixture.frames.try_clone()?,
+        );
+    let mut third = pin!(third);
+    let mut refused_listener = false;
+    for _ in 0..128 {
+        if let Poll::Ready(exit) = third.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            match exit.into_failure::<()>() {
+                Err(failure) => assert!(
+                    matches!(
+                        &failure,
+                        Exit::Fail(PubSubError::Memory(MemoryError::NoSlot))
+                    ),
+                    "unexpected physical listener admission: {failure:?}"
+                ),
+                Ok(_) => return Err("physical listener probe unexpectedly delivered a value".into()),
+            }
+            refused_listener = true;
+            break;
+        }
+    }
+    assert!(
+        refused_listener,
+        "receive futures did not occupy their two physical listener slots"
+    );
+    Ok(())
+}
+
+fn verify_late_cancel_and_notification_failure(
+    fixture: &Fixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let snapshot = success(drive(&fixture.source.value.subscribe(), fixture)?)?;
     let receive_storage = crate::effect! {construction;
         pool:fixture.source.recipes.as_ref().ok_or(MemoryError::MissingRuntimeStorage)?,
         on_capacity:PubSubError::Memory,
@@ -301,56 +370,7 @@ fn normal_regional_write_admission_late_cancel_and_notification_failure()
                 .is_pending()
         );
     }
-    // Prove the pending receive reached its physical listener, rather than only
-    // an interpreter yield: this subscription has exactly two take-listener slots.
-    {
-        let second = snapshot
-            .subscription
-            .take_with_storage::<Environment>(&receive_storage)
-            .run_with_frames(
-                Arc::clone(&fixture.environment),
-                fixture.frames.try_clone()?,
-            );
-        let mut second = pin!(second);
-        for _ in 0..128 {
-            assert!(
-                second
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-        }
-        let third = snapshot
-            .subscription
-            .take_with_storage::<Environment>(&receive_storage)
-            .run_with_frames(
-                Arc::clone(&fixture.environment),
-                fixture.frames.try_clone()?,
-            );
-        let mut third = pin!(third);
-        let mut refused_listener = false;
-        for _ in 0..128 {
-            if let Poll::Ready(exit) = third.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-            {
-                match exit.into_failure::<()>() {
-                    Err(failure) => assert!(
-                        matches!(
-                            &failure,
-                            Exit::Fail(PubSubError::Memory(MemoryError::NoSlot))
-                        ),
-                        "unexpected physical listener admission: {failure:?}"
-                    ),
-                    Ok(_) => panic!("physical listener probe unexpectedly delivered a value"),
-                }
-                refused_listener = true;
-                break;
-            }
-        }
-        assert!(
-            refused_listener,
-            "receive futures did not occupy their two physical listener slots"
-        );
-    }
+    verify_physical_listener_slots(fixture, &snapshot.subscription, &receive_storage)?;
     wake.armed.store(true, Ordering::Release);
     let write = fixture.source.set::<Environment>(2);
     let write = write.run_cancellable_with_frames(
@@ -373,20 +393,28 @@ fn normal_regional_write_admission_late_cancel_and_notification_failure()
         "unexpected late-cancellation outcome: {outcome:?}"
     );
     assert!(fixture.environment.cancellation.is_requested());
-    assert_eq!(*success(drive(fixture.source.read(), &fixture)?)?, 2);
+    assert_eq!(*success(drive(&fixture.source.read(), fixture)?)?, 2);
     assert_eq!(
-        success(drive(fixture.source.mutation.available(), &fixture)?)?,
+        success(drive(&fixture.source.mutation.available(), fixture)?)?,
         1
     );
     snapshot.subscription.close_now();
-    drop(take);
+    Ok(())
+}
+
+#[test]
+fn normal_regional_write_admission_late_cancel_and_notification_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture()?;
+    verify_initial_write_admission(&fixture)?;
+    verify_late_cancel_and_notification_failure(&fixture)?;
 
     success(drive(
-        fixture.invalidations.shutdown(PubSubShutdown::Discard),
+        &fixture.invalidations.shutdown(PubSubShutdown::Discard),
         &fixture,
     )?)?;
     let (outcome, allocations) =
-        counted_test_allocations(|| drive(fixture.source.set::<Environment>(3), &fixture));
+        counted_test_allocations(|| drive(&fixture.source.set::<Environment>(3), &fixture));
     assert_eq!(allocations, 0, "notification failure allocated globally");
     match outcome? {
         Exit::FinalizationFailed(details) => {
@@ -399,32 +427,31 @@ fn normal_regional_write_admission_late_cancel_and_notification_failure()
             ));
             assert_eq!(details.rest.len(), 0);
         }
-        other => {
+        other @ (Exit::Success(_) | Exit::Fail(_) | Exit::Die(_) | Exit::Interrupted) => {
             return Err(format!("committed write lost notification failure: {other:?}").into());
         }
     }
-    assert_eq!(*success(drive(fixture.source.read(), &fixture)?)?, 3);
+    assert_eq!(*success(drive(&fixture.source.read(), &fixture)?)?, 3);
     assert_eq!(
-        success(drive(fixture.source.mutation.available(), &fixture)?)?,
+        success(drive(&fixture.source.mutation.available(), &fixture)?)?,
         1
     );
     assert_eq!(
-        success(drive(fixture.source.revision(), &fixture)?)?.get(),
+        success(drive(&fixture.source.revision(), &fixture)?)?.get(),
         4
     );
 
-    // Exercise the representable revision boundary without corrupting permit state.
     *fixture.source.revision.lock() = std::num::NonZeroU64::MAX;
     let (outcome, allocations) =
-        counted_test_allocations(|| drive(fixture.source.set::<Environment>(4), &fixture));
+        counted_test_allocations(|| drive(&fixture.source.set::<Environment>(4), &fixture));
     assert_eq!(allocations, 0, "revision refusal allocated globally");
     assert!(matches!(
         outcome?,
         Exit::Fail(AtomRefError::RevisionExhausted)
     ));
-    assert_eq!(*success(drive(fixture.source.read(), &fixture)?)?, 3);
+    assert_eq!(*success(drive(&fixture.source.read(), &fixture)?)?, 3);
     assert_eq!(
-        success(drive(fixture.source.mutation.available(), &fixture)?)?,
+        success(drive(&fixture.source.mutation.available(), &fixture)?)?,
         1
     );
     Ok(())

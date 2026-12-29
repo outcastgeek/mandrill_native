@@ -100,24 +100,32 @@ fn drive<A: Send + 'static>(
     program: &Effect<A, MemoryError, Environment>,
     frames: &RunFrames,
     environment: &Arc<Environment>,
-) -> Exit<A, MemoryError> {
-    let mut future = pin!(
-        program.run_cancellable_with_frames(Arc::clone(environment), frames.try_clone().unwrap())
-    );
+) -> Result<Exit<A, MemoryError>, Box<dyn std::error::Error>> {
+    let mut future =
+        pin!(program.run_cancellable_with_frames(Arc::clone(environment), frames.try_clone()?));
     for _ in 0..4096 {
         if let Poll::Ready(outcome) = future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            return outcome;
+            return Ok(outcome);
         }
     }
-    panic!("consumer fixture exceeded cooperative poll bound")
+    Err("consumer fixture exceeded cooperative poll bound".into())
 }
-#[test]
-/// Check storage refusal before open, ownership of results, and cancellation settlement.
-fn explicit_consumers_refuse_before_open_retain_owned_output_and_settle_cancellation()
--> Result<(), MemoryError> {
+struct ConsumerFixture {
+    _memory: crate::memory::Memory<'static>,
+    work: crate::memory::FramePool<'static>,
+    cleanup_work: crate::memory::FramePool<'static>,
+    frames: RunFrames,
+    cleanup: PreparedCleanupConfig<MemoryError>,
+    scopes: crate::PreparedScopePool<MemoryError>,
+    execution: crate::PreparedScopedExecution<MemoryError>,
+    output: PreparedChunkPool<Item>,
+    storage: EffectConstruction<Environment, MemoryError>,
+    environment: Arc<Environment>,
+}
+fn prepare_consumer_fixture() -> Result<ConsumerFixture, Box<dyn std::error::Error>> {
     /// Region reserved for source, output, and cleanup state in this test.
     const REGION: RegionId = RegionId(186);
     let bytes = Bytes::new(16 * 1024 * 1024);
@@ -160,54 +168,32 @@ fn explicit_consumers_refuse_before_open_retain_owned_output_and_settle_cancella
     let environment = Arc::new(Environment {
         cancellation: cancellations.reserve()?,
     });
-    let _memory = memory.seal();
-    reset();
-    let ((stream, program), allocations) = crate::telemetry::counted_test_allocations(|| {
-        let stream = source(&storage, &cleanup, 2, false, false).unwrap();
-        let program = crate::stream! { collect; stream: &stream, storage: &storage, execution: &execution, output: &output, limit: Some(2), };
-        (stream, program)
-    });
-    assert_eq!(allocations, 0);
-    assert_eq!(ACQUIRED.load(Ordering::Relaxed), 0);
-    let held = output.try_checkout()?;
-    let (refused, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &frames, &environment));
-    assert_eq!(allocations, 0);
-    assert!(matches!(refused, Exit::Fail(MemoryError::NoSlot)));
-    assert_eq!(ACQUIRED.load(Ordering::Relaxed), 0);
-    drop(held);
-    let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &frames, &environment));
-    assert_eq!(allocations, 0);
-    let Exit::Success(values) = outcome else {
-        panic!("collection did not succeed");
-    };
-    assert_eq!(
-        values.iter().map(|item| item.0.get()).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
-    assert_eq!(DROPPED.load(Ordering::Relaxed), 0);
-    assert!(matches!(output.try_checkout(), Err(MemoryError::NoSlot)));
-    drop(stream);
-    drop(program);
-    let mut values = values.into_iter();
-    let first = values.next().unwrap();
-    assert_eq!(first.0.get(), 1);
-    drop(first);
-    drop(values);
-    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
-    drop(output.try_checkout()?);
+    let sealed = memory.seal();
+    Ok(ConsumerFixture {
+        _memory: sealed,
+        work,
+        cleanup_work,
+        frames,
+        cleanup,
+        scopes,
+        execution,
+        output,
+        storage,
+        environment,
+    })
+}
+fn check_bounded_collections(f: &ConsumerFixture) -> Result<(), Box<dyn std::error::Error>> {
     for (count, limit, succeeds) in [(0, 0, true), (1, 0, false), (1, 1, true), (2, 1, false)] {
         reset();
-        let stream = source(&storage, &cleanup, count, false, false)?;
-        let program = crate::stream! { collect; stream: &stream, storage: &storage, execution: &execution, output: &output, limit: Some(limit), };
+        let stream = source(&f.storage, &f.cleanup, count, false, false)?;
+        let program = crate::stream! { collect; stream: &stream, storage: &f.storage, execution: &f.execution, output: &f.output, limit: Some(limit), };
         let (outcome, allocations) =
-            crate::telemetry::counted_test_allocations(|| drive(&program, &frames, &environment));
+            crate::telemetry::counted_test_allocations(|| drive(&program, &f.frames, &f.environment));
+        let outcome = outcome?;
         assert_eq!(allocations, 0);
         if succeeds {
             let Exit::Success(values) = outcome else {
-                panic!("bounded collection did not succeed");
+                return Err("bounded collection did not succeed".into());
             };
             assert_eq!(values.len(), count);
             drop(values);
@@ -219,48 +205,15 @@ fn explicit_consumers_refuse_before_open_retain_owned_output_and_settle_cancella
         assert_eq!(DROPPED.load(Ordering::Relaxed), count);
         assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
     }
+    Ok(())
+}
+fn check_cancellation_collection(f: &ConsumerFixture) -> Result<(), Box<dyn std::error::Error>> {
     reset();
-    let stream = source(&storage, &cleanup, 3, false, false)?;
-    let program = crate::stream! { collect; stream: &stream, storage: &storage, execution: &execution, output: &output, limit: None, };
-    let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &frames, &environment));
-    assert_eq!(allocations, 0);
-    assert!(matches!(outcome, Exit::Fail(MemoryError::NoSlot)));
-    assert_eq!(DROPPED.load(Ordering::Relaxed), 3);
-    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
-    drop(output.try_checkout()?);
-    reset();
-    let stream = source(&storage, &cleanup, 2, false, true)?;
-    let program = crate::stream! { collect; stream: &stream, storage: &storage, execution: &execution, output: &output, limit: None, };
-    let outcome = drive(&program, &frames, &environment);
-    assert!(
-        matches!(outcome, Exit::FinalizationFailed(details) if matches!(details.primary, crate::PrimaryOutcome::Succeeded) && matches!(&details.first, crate::CleanupFailure::ReleaseFailure(MemoryError::Closed)))
-    );
-    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
-    drop(output.try_checkout()?);
-    reset();
-    let stream = source(&storage, &cleanup, 3, false, false)?;
-    let selected = storage.try_clone()?;
-    let program = crate::effect_stream_for_each! { stream: &stream, storage: &storage, execution: &execution, body: move |item: Item| {
-        crate::effect_try_sync! { once; storage: &selected, body: move || {
-            let value = item.0.get(); ORDER.store(ORDER.load(Ordering::Relaxed) * 10 + value, Ordering::Relaxed); drop(item);
-            if value == 2 { Err(MemoryError::Closed) } else { Ok(()) }
-        }, on_error: std::convert::identity, }
-    }, };
-    let (outcome, allocations) =
-        crate::telemetry::counted_test_allocations(|| drive(&program, &frames, &environment));
-    assert_eq!(allocations, 0);
-    assert!(matches!(outcome, Exit::Fail(MemoryError::Closed)));
-    assert_eq!(ORDER.load(Ordering::Relaxed), 12);
-    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
-    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
-    reset();
-    let stream = source(&storage, &cleanup, 1, true, false)?;
-    let program = crate::stream! { collect; stream: &stream, storage: &storage, execution: &execution, output: &output, limit: None, };
+    let stream = source(&f.storage, &f.cleanup, 1, true, false)?;
+    let program = crate::stream! { collect; stream: &stream, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
     let (outcome, allocations) = crate::telemetry::counted_test_allocations(|| {
         let mut future = pin!(
-            program
-                .run_cancellable_with_frames(Arc::clone(&environment), frames.try_clone().unwrap())
+            program.run_cancellable_with_frames(Arc::clone(&f.environment), f.frames.try_clone()?)
         );
         for _ in 0..4096 {
             assert!(
@@ -274,24 +227,110 @@ fn explicit_consumers_refuse_before_open_retain_owned_output_and_settle_cancella
             }
         }
         assert_eq!(WAITING.load(Ordering::Relaxed), 1);
-        assert!(environment.cancellation.request());
+        assert!(f.environment.cancellation.request());
         for _ in 0..4096 {
             if let Poll::Ready(outcome) = future
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
             {
-                return outcome;
+                return Ok::<_, Box<dyn std::error::Error>>(outcome);
             }
         }
-        panic!("cancelled collection did not settle")
+        Err("cancelled collection did not settle".into())
     });
     assert_eq!(allocations, 0);
-    assert!(matches!(outcome, Exit::Interrupted));
+    assert!(matches!(outcome?, Exit::Interrupted));
     assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
     assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
-    drop(output.try_checkout()?);
-    assert_eq!(scopes.active(), 0);
-    assert_eq!(work.active(), 0);
-    assert_eq!(cleanup_work.active(), 0);
+    drop(f.output.try_checkout()?);
+    Ok(())
+}
+fn check_unbounded_and_for_each(f: &ConsumerFixture) -> Result<(), Box<dyn std::error::Error>> {
+    reset();
+    let stream = source(&f.storage, &f.cleanup, 3, false, false)?;
+    let program = crate::stream! { collect; stream: &stream, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
+    let (outcome, allocations) =
+        crate::telemetry::counted_test_allocations(|| drive(&program, &f.frames, &f.environment));
+    assert_eq!(allocations, 0);
+    assert!(matches!(outcome?, Exit::Fail(MemoryError::NoSlot)));
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 3);
+    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+    drop(f.output.try_checkout()?);
+    reset();
+    let stream = source(&f.storage, &f.cleanup, 2, false, true)?;
+    let program = crate::stream! { collect; stream: &stream, storage: &f.storage, execution: &f.execution, output: &f.output, limit: None, };
+    let outcome = drive(&program, &f.frames, &f.environment)?;
+    assert!(
+        matches!(outcome, Exit::FinalizationFailed(details) if matches!(details.primary, crate::PrimaryOutcome::Succeeded) && matches!(&details.first, crate::CleanupFailure::ReleaseFailure(MemoryError::Closed)))
+    );
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+    drop(f.output.try_checkout()?);
+    reset();
+    let stream = source(&f.storage, &f.cleanup, 3, false, false)?;
+    let selected = f.storage.try_clone()?;
+    let program = crate::effect_stream_for_each! { stream: &stream, storage: &f.storage, execution: &f.execution, body: move |item: Item| {
+        crate::effect_try_sync! { once; storage: &selected, body: move || {
+            let value = item.0.get(); ORDER.store(ORDER.load(Ordering::Relaxed) * 10 + value, Ordering::Relaxed); drop(item);
+            if value == 2 { Err(MemoryError::Closed) } else { Ok(()) }
+        }, on_error: std::convert::identity, }
+    }, };
+    let (outcome, allocations) =
+        crate::telemetry::counted_test_allocations(|| drive(&program, &f.frames, &f.environment));
+    assert_eq!(allocations, 0);
+    assert!(matches!(outcome?, Exit::Fail(MemoryError::Closed)));
+    assert_eq!(ORDER.load(Ordering::Relaxed), 12);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+#[test]
+/// Check storage refusal before open, ownership of results, and cancellation settlement.
+fn explicit_consumers_refuse_before_open_retain_owned_output_and_settle_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = prepare_consumer_fixture()?;
+    reset();
+    let (pair, allocations) = crate::telemetry::counted_test_allocations(|| {
+        let stream = source(&f.storage, &f.cleanup, 2, false, false)?;
+        let program = crate::stream! { collect; stream: &stream, storage: &f.storage, execution: &f.execution, output: &f.output, limit: Some(2), };
+        Ok::<_, MemoryError>((stream, program))
+    });
+    let (stream, program) = pair?;
+    assert_eq!(allocations, 0);
+    assert_eq!(ACQUIRED.load(Ordering::Relaxed), 0);
+    let held = f.output.try_checkout()?;
+    let (refused, allocations) =
+        crate::telemetry::counted_test_allocations(|| drive(&program, &f.frames, &f.environment));
+    assert_eq!(allocations, 0);
+    assert!(matches!(refused?, Exit::Fail(MemoryError::NoSlot)));
+    assert_eq!(ACQUIRED.load(Ordering::Relaxed), 0);
+    drop(held);
+    let (outcome, allocations) =
+        crate::telemetry::counted_test_allocations(|| drive(&program, &f.frames, &f.environment));
+    assert_eq!(allocations, 0);
+    let Exit::Success(values) = outcome? else {
+        return Err("collection did not succeed".into());
+    };
+    assert_eq!(
+        values.iter().map(|item| item.0.get()).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 0);
+    assert!(matches!(f.output.try_checkout(), Err(MemoryError::NoSlot)));
+    drop(stream);
+    drop(program);
+    let mut values = values.into_iter();
+    let first = values.next().ok_or("missing first collected item")?;
+    assert_eq!(first.0.get(), 1);
+    drop(first);
+    drop(values);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+    drop(f.output.try_checkout()?);
+    check_bounded_collections(&f)?;
+    check_unbounded_and_for_each(&f)?;
+    check_cancellation_collection(&f)?;
+    assert_eq!(f.scopes.active(), 0);
+    assert_eq!(f.work.active(), 0);
+    assert_eq!(f.cleanup_work.active(), 0);
     Ok(())
 }

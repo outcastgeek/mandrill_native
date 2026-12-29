@@ -103,7 +103,7 @@ fn typed_defect_identity_survives_finalization_and_error_mapping() {
 
 #[test]
 /// Checks that consuming an observer twice yields the library's typed defect.
-fn a_consumed_observer_reports_a_typed_library_defect() {
+fn a_consumed_observer_reports_a_typed_library_defect() -> Result<(), Box<dyn std::error::Error>> {
     let (driver, mut observer) = {
         let __dsl_program: Effect<(), Expected> =
             effect_sync! { body: { let __dsl_value = (); move || __dsl_value }, };
@@ -111,10 +111,9 @@ fn a_consumed_observer_reports_a_typed_library_defect() {
     }
     .try_owned_run_with_frames(
         Arc::new(()),
-        owned_run_frames::frames(),
+        owned_run_frames::frames()?,
         owned_run_frames::unexpected_capacity,
-    )
-    .expect("owned-run handles");
+    )?;
     block_on(driver);
     assert_eq!(block_on(&mut observer), Exit::Success(()));
     let mut context = Context::from_waker(Waker::noop());
@@ -122,4 +121,5 @@ fn a_consumed_observer_reports_a_typed_library_defect() {
         Pin::new(&mut observer).poll(&mut context),
         Poll::Ready(Exit::Die(Defect::from(LibraryDefect::RunOutcomeConsumed)))
     );
+    Ok(())
 }

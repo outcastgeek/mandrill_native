@@ -8,7 +8,7 @@ use crate::engines_a_abi::MandrillWorkflowRunStatus;
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, run_frames_work_layout};
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, status_name};
 use core::fmt::Write as _;
 use effect::memory::{Bytes, FramePool, Memory, MemoryError, PreparedMemory, RegionId, RunFrames};
 use effect::workflow::{
@@ -18,12 +18,13 @@ use effect::workflow::{
     WorkflowRunError, WorkflowRunId, WorkflowRunResult, WorkflowShutdownPolicy, WorkflowVersion,
 };
 use effect::{
-    Effect, EffectConstruction, Exit, KeyDomain, KeyNamespace, KeySegment, PanicMessageOverflow,
-    ParseLimits, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig,
-    PreparedPanicPool, PreparedScopeLimits, PreparedScopePool, StableKey, activity,
-    activity_definition, effect, effect_for_each, effect_map, effect_provide_some, effect_scope,
-    effect_sync, json_string, workflow,
+    Effect, EffectConstruction, Exit, KeyDomain, KeyNamespace, KeySegment, LogLevel,
+    PanicMessageOverflow, ParseLimits, PreparedCleanupConfig, PreparedCleanupPool,
+    PreparedPanicConfig, PreparedPanicPool, PreparedScopeLimits, PreparedScopePool, StableKey,
+    activity, activity_definition, effect, effect_for_each, effect_map, effect_provide_some,
+    effect_scope, effect_sync, json_string, workflow,
 };
+use effect_tracing::SinkFieldValue;
 use effect_server::partition_demand::{
     PartitionDemand, frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand,
     prepared_panic_pool_demand, run_frames_demand,
@@ -557,16 +558,14 @@ impl WorkflowHandle {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "workflow run_frames clone refused"))?;
         let exit = rt.env.block_on_with_frames(&eff, run_frames);
-        let run_result = match exit {
-            Exit::Success(res) => res,
-            Exit::Fail(err) => return Err((map_run_error(&err), "workflow run failed")),
-            Exit::Interrupted => return Err((MandrillStatus::Cancelled, "workflow run cancelled")),
-            Exit::Die(d) => return Err((map_defect_status(&d), "workflow run defect")),
-            Exit::FinalizationFailed(_) => {
-                return Err((MandrillStatus::InternalDefect, "workflow run finalization failed"));
-            }
-        };
+        let run_result = decode_workflow_exit(&rt.env, fail_step, exit)?;
         let (status, result) = classify_run_result(run_result);
+        if matches!(
+            status,
+            MandrillWorkflowRunStatus::CompletedErr | MandrillWorkflowRunStatus::Abandoned
+        ) {
+            observe_workflow_uncertain(&rt.env, fail_step, "compensated_or_abandoned");
+        }
         Ok(WorkflowRunOutcome {
             status,
             exec_count: exec_counter.load(Ordering::Relaxed),
@@ -654,6 +653,50 @@ impl WorkflowHandle {
                 }
                 Ok(current)
             },
+        }
+    }
+}
+
+fn observe_workflow_uncertain(env: &MandrillRuntimeEnv, fail_step: u32, status: &'static str) {
+    env.otel_emit_borrowed(
+        LogLevel::Warn,
+        "effect::workflow",
+        "workflow.activity.uncertain",
+        &[
+            ("fail_step", SinkFieldValue::I64(i64::from(fail_step))),
+            ("status", SinkFieldValue::Str(status)),
+        ],
+    );
+}
+
+fn decode_workflow_exit(
+    env: &MandrillRuntimeEnv,
+    fail_step: u32,
+    exit: Exit<
+        WorkflowRunResult<String, String>,
+        WorkflowRunError<PreparedWorkflowError, WorkflowBodyErr>,
+    >,
+) -> BridgeResult<WorkflowRunResult<String, String>> {
+    match exit {
+        Exit::Success(res) => Ok(res),
+        Exit::Fail(err) => {
+            let st = map_run_error(&err);
+            if matches!(
+                err,
+                WorkflowRunError::UncertainCompletion { .. }
+                    | WorkflowRunError::Recovery { .. }
+                    | WorkflowRunError::Body(
+                        WorkflowBodyErr::Compensation | WorkflowBodyErr::ActivityMismatch
+                    )
+            ) {
+                observe_workflow_uncertain(env, fail_step, status_name(st));
+            }
+            Err((st, "workflow run failed"))
+        }
+        Exit::Interrupted => Err((MandrillStatus::Cancelled, "workflow run cancelled")),
+        Exit::Die(d) => Err((map_defect_status(&d), "workflow run defect")),
+        Exit::FinalizationFailed(_) => {
+            Err((MandrillStatus::InternalDefect, "workflow run finalization failed"))
         }
     }
 }

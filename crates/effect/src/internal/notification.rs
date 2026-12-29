@@ -248,27 +248,27 @@ mod framed_wake_tests {
         }));
         assert!(
             healthy
-                .poll(&mut TaskContext::from_waker(&healthy_waker))
+                .poll(&TaskContext::from_waker(&healthy_waker))
                 .is_pending()
         );
         assert!(
             first
-                .poll(&mut TaskContext::from_waker(&first_waker))
+                .poll(&TaskContext::from_waker(&first_waker))
                 .is_pending()
         );
         assert!(
             second
-                .poll(&mut TaskContext::from_waker(&second_waker))
+                .poll(&TaskContext::from_waker(&second_waker))
                 .is_pending()
         );
         notification.notify_all();
         assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_calls.load(Ordering::SeqCst), 1);
-        let mut context = TaskContext::from_waker(Waker::noop());
-        assert!(healthy.poll(&mut context).is_ready());
-        assert!(first.poll(&mut context).is_ready());
-        assert!(second.poll(&mut context).is_ready());
+        let context = TaskContext::from_waker(Waker::noop());
+        assert!(healthy.poll(&context).is_ready());
+        assert!(first.poll(&context).is_ready());
+        assert!(second.poll(&context).is_ready());
         notification.notify_all();
         assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
@@ -293,7 +293,9 @@ mod framed_drop_tests {
     struct PanickingWakerDrop(#[doc = "Shared count of destruction attempts."] Arc<AtomicUsize>);
     impl Wake for PanickingWakerDrop {
         /// Notify the retained observer that it can check for progress.
-        fn wake(self: Arc<Self>) {}
+        fn wake(self: Arc<Self>) {
+            let _ = std::hint::black_box(self.0.load(Ordering::Relaxed));
+        }
     }
     impl Drop for PanickingWakerDrop {
         /// Retire any resources or registrations still held by this owner.
@@ -323,7 +325,7 @@ mod framed_drop_tests {
         let waker = Waker::from(Arc::new(PanickingWakerDrop(Arc::clone(&drops))));
         assert!(
             listener
-                .poll(&mut TaskContext::from_waker(&waker))
+                .poll(&TaskContext::from_waker(&waker))
                 .is_pending()
         );
         drop(waker);

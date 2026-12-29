@@ -78,6 +78,7 @@ impl<E: Send + 'static> Entry<E> {
             return Err(MemoryError::NoSlot.into());
         }
         state.reserved_entries += 1;
+        drop(state);
         Ok(Self {
             inner: Some(EntryOwner::Prepared(inner)),
             reserved: true,

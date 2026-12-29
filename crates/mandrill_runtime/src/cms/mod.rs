@@ -25,13 +25,15 @@ use crate::ffi::{
     BridgeResult, RegionalHandleTable, RegionalMap, map_defect_status, map_memory_status, read_utf8,
 };
 use crate::html::HtmlState;
-use crate::runtime::{MandrillRuntimeEnv, OpEnv};
+use crate::http_helpers::OtelTelemetryFrames;
+use crate::runtime::{MandrillRuntimeEnv, OpEnv, OtelOpEnv};
 use effect::memory::{FixedVector, MetadataLock, PreparedMemory, RegionAllocator};
 use effect::{
-    Deferred, Effect, Exit, JsonValue, JsonWriter, JsonWriterPolicy, SchemaIssue,
-    effect_drop_guard, effect_try_future,
-    memory_write,
+    Deferred, Effect, Exit, JsonValue, JsonWriter, JsonWriterPolicy, LogLevel, MetricKind,
+    MetricValue, SchemaIssue, effect_drop_guard, effect_try_future, memory_write,
 };
+use effect_otel::{KeyValue, SpanKind, otel};
+use effect_tracing::SinkFieldValue;
 use effect_cms::definitions::{
     DashboardActionLocation, LocalizedWidgetVM, ResourceAction,
     ResourceDashboardActionDefinition, ResourceDashboardSectionDefinition,
@@ -48,6 +50,7 @@ use effect_html::SharedHtml;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 const JSON_DEPTH: u32 = 32;
 const MIN_CMS_TRANSLATION_ENTRIES: usize = 256;
@@ -101,6 +104,8 @@ pub struct FormFieldExtras {
 
 struct PendingCapabilityCall {
     call_kind: MandrillCmsCapabilityKind,
+    op_id: u64,
+    started: Instant,
     resource_kind: String,
     payload: Vec<u8>,
     reply: Deferred<Vec<u8>, MandrillStatus>,
@@ -108,7 +113,7 @@ struct PendingCapabilityCall {
 
 /// Complete `effect_cms` state owned by `MandrillRuntimeInner` and backed strictly by `REGION_CMS`.
 pub struct CmsState {
-    env: Arc<MandrillRuntimeEnv>,
+    pub(crate) env: Arc<MandrillRuntimeEnv>,
     html: Arc<HtmlState>,
     cms_bytes: u64,
     alloc: Option<RegionAllocator<'static>>,
@@ -133,15 +138,47 @@ pub struct DetailPageRequest<'a> {
     pub manage_view: bool,
 }
 
-fn retire_pending_call((cms, call_id): (Arc<CmsState>, u64)) {
-    let _ = cms.pending_calls.remove(&call_id);
+const fn capability_kind_label(kind: MandrillCmsCapabilityKind) -> &'static str {
+    match kind {
+        MandrillCmsCapabilityKind::QueryList => "query_list",
+        MandrillCmsCapabilityKind::QueryDetail => "query_detail",
+        MandrillCmsCapabilityKind::ExecuteCommand => "execute_command",
+        MandrillCmsCapabilityKind::MediaStore => "media_store",
+        MandrillCmsCapabilityKind::TranslateKey => "translate_key",
+    }
 }
 
-fn build_capability_workflow_effect(
+fn retire_pending_call((cms, call_id): (Arc<CmsState>, u64)) {
+    if let Some(orphan) = cms.pending_calls.remove(&call_id) {
+        let kind_str = capability_kind_label(orphan.call_kind);
+        let dur_ms = orphan.started.elapsed().as_secs_f64() * 1000.0;
+        let call_i64 = i64::try_from(call_id).unwrap_or(i64::MAX);
+        cms.env.otel_emit_borrowed(
+            LogLevel::Warn,
+            "effect_cms::capability",
+            "cms.cap.timeout",
+            &[
+                ("call_id", SinkFieldValue::I64(call_i64)),
+                ("kind", SinkFieldValue::Str(kind_str)),
+                ("op_id", SinkFieldValue::U64(orphan.op_id)),
+                ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                ("orphaned", SinkFieldValue::Bool(true)),
+            ],
+        );
+        cms.env.otel_record_metric_once(
+            "cms_capability_orphans_total",
+            MetricKind::Counter,
+            &[("kind", kind_str)],
+            MetricValue::Counter(1),
+        );
+    }
+}
+
+fn build_capability_workflow_effect<R: Send + Sync + 'static>(
     cms: Arc<CmsState>,
     reply: Deferred<Vec<u8>, MandrillStatus>,
     on_settled: impl FnOnce(&CmsState, Vec<u8>) -> BridgeResult<String> + Send + 'static,
-) -> Effect<String, MandrillStatus, OpEnv> {
+) -> Effect<String, MandrillStatus, R> {
     effect_try_future! {
         once;
         body: move |cancel| async move {
@@ -156,6 +193,105 @@ fn build_capability_workflow_effect(
             on_settled(&cms, settled).map_err(|(s, _)| s)
         },
         on_error: core::convert::identity,
+    }
+}
+
+fn emit_capability_dispatched_telemetry(
+    env: &Arc<MandrillRuntimeEnv>,
+    call_i64: i64,
+    kind_str: &'static str,
+    op_id: u64,
+) {
+    env.otel_emit_borrowed(
+        LogLevel::Debug,
+        "effect_cms::capability",
+        "cms.cap.dispatched",
+        &[
+            ("call_id", SinkFieldValue::I64(call_i64)),
+            ("kind", SinkFieldValue::Str(kind_str)),
+            ("op_id", SinkFieldValue::U64(op_id)),
+        ],
+    );
+    env.otel_record_metric_once(
+        "cms_capability_calls_total",
+        MetricKind::Counter,
+        &[("kind", kind_str), ("outcome", "dispatched")],
+        MetricValue::Counter(1),
+    );
+}
+
+async fn publish_cms_reply_event(
+    env_task: &Arc<MandrillRuntimeEnv>,
+    op_id: u64,
+    trace_hi: u64,
+    trace_lo: u64,
+    exit: Exit<String, MandrillStatus>,
+) {
+    let ev = cms_reply_event_from_exit(env_task, op_id, trace_hi, trace_lo, exit);
+    let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
+        ev.resource_id
+    } else {
+        0
+    };
+    let push_ok = matches!(
+        env_task.run_framed(EventRing::push_effect(ev)).await,
+        Ok(Exit::Success(()))
+    );
+    if !push_ok && pinned_id > 0 {
+        let _ = env_task.payloads.release(pinned_id);
+    }
+}
+
+struct CapabilityWorkflowArgs {
+    cap_event: MandrillEvent,
+    op_cancel: effect::Cancellation,
+    otel_storage: Option<effect::EffectConstruction<OtelOpEnv, MandrillStatus>>,
+    call_i64: i64,
+    kind_str: &'static str,
+    resource: String,
+}
+
+async fn drive_capability_workflow(
+    env_task: &Arc<MandrillRuntimeEnv>,
+    args: CapabilityWorkflowArgs,
+    cms_work: Arc<CmsState>,
+    reply: Deferred<Vec<u8>, MandrillStatus>,
+    on_settled: impl FnOnce(&CmsState, Vec<u8>) -> BridgeResult<String> + Send + 'static,
+) -> Exit<String, MandrillStatus> {
+    if let Err(st) = env_task.event_ring.push_async(env_task, args.cap_event).await {
+        return Exit::Fail(st);
+    }
+    if let Some(storage) = args.otel_storage {
+        let inner = build_capability_workflow_effect::<OtelOpEnv>(cms_work, reply, on_settled);
+        let spanned = otel! {
+            child_span;
+            storage: &storage,
+            name: "cms.capability.call",
+            target: "effect_cms::capability",
+            kind: SpanKind::Client,
+            attributes: vec![
+                KeyValue::new("cms.cap.call_id", args.call_i64),
+                KeyValue::new("cms.cap.kind", args.kind_str),
+                KeyValue::new("cms.resource", args.resource),
+            ],
+            effect: inner,
+        };
+        match env_task
+            .run_otel_cancellable_framed(args.op_cancel, spanned)
+            .await
+        {
+            Ok(ex) => ex,
+            Err(mem) => Exit::Fail(map_memory_status(mem)),
+        }
+    } else {
+        let workflow_eff = build_capability_workflow_effect::<OpEnv>(cms_work, reply, on_settled);
+        match env_task
+            .run_cancellable_framed(args.op_cancel, workflow_eff)
+            .await
+        {
+            Ok(ex) => ex,
+            Err(mem) => Exit::Fail(map_memory_status(mem)),
+        }
     }
 }
 
@@ -477,6 +613,12 @@ impl CmsState {
                 .find(|(k, _)| k == &kind)
                 .map(|(_, r)| r.definition.display.clone())
         });
+        if spec.default_page_size == 0 {
+            return Err((
+                MandrillStatus::InvalidConfig,
+                "CMS resource default_page_size must be > 0",
+            ));
+        }
         let rec = build_registered_resource(
             &kind,
             singular,
@@ -752,6 +894,55 @@ impl CmsState {
             .pending_calls
             .remove(&call_id)
             .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))?;
+        let kind_str = capability_kind_label(call.call_kind);
+        let dur_ms = call.started.elapsed().as_secs_f64() * 1000.0;
+        let call_i64 = i64::try_from(call_id).unwrap_or(i64::MAX);
+        self.env.otel_emit_borrowed(
+            LogLevel::Debug,
+            "effect_cms::capability",
+            "cms.cap.settled",
+            &[
+                ("call_id", SinkFieldValue::I64(call_i64)),
+                ("kind", SinkFieldValue::Str(kind_str)),
+                ("op_id", SinkFieldValue::U64(call.op_id)),
+                ("status", SinkFieldValue::I64(i64::from(st.as_i32()))),
+                ("dur_ms", SinkFieldValue::F64(dur_ms)),
+            ],
+        );
+        let outcome = if st == MandrillStatus::Ok { "settled" } else { "failed" };
+        self.env.otel_record_metric_once(
+            "cms_capability_calls_total",
+            MetricKind::Counter,
+            &[("kind", kind_str), ("outcome", outcome)],
+            MetricValue::Counter(1),
+        );
+        if st == MandrillStatus::Timeout {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_cms::capability",
+                "cms.cap.timeout",
+                &[
+                    ("call_id", SinkFieldValue::I64(call_i64)),
+                    ("kind", SinkFieldValue::Str(kind_str)),
+                    ("op_id", SinkFieldValue::U64(call.op_id)),
+                    ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                    ("orphaned", SinkFieldValue::Bool(false)),
+                ],
+            );
+        }
+        if call.call_kind == MandrillCmsCapabilityKind::TranslateKey && st != MandrillStatus::Ok {
+            self.env.otel_emit_borrowed(
+                LogLevel::Warn,
+                "effect_cms::authoring",
+                "cms.translation.failed",
+                &[
+                    ("provider", SinkFieldValue::Str("cl_capability")),
+                    ("target_lang", SinkFieldValue::Str(call.resource_kind.as_str())),
+                    ("status", SinkFieldValue::I64(i64::from(st.as_i32()))),
+                    ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                ],
+            );
+        }
         if st == MandrillStatus::Ok {
             let _ = self
                 .env
@@ -905,6 +1096,9 @@ impl CmsState {
         }
         let op_cancel = self.env.register_op_cancellation(op_id)?;
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let kind_str = capability_kind_label(call_kind);
+        let resource_for_tel = resource_kind.clone();
         let reply = Deferred::<Vec<u8>, MandrillStatus>::new();
         if let Err(err) = self.pending_calls.insert_in(
             alloc,
@@ -912,6 +1106,8 @@ impl CmsState {
             call_id,
             PendingCapabilityCall {
                 call_kind,
+                op_id,
+                started,
                 resource_kind,
                 payload: cap_payload,
                 reply: reply.clone(),
@@ -921,8 +1117,10 @@ impl CmsState {
             self.env.unregister_op_cancellation(op_id);
             return Err(err);
         }
+        let call_i64 = i64::try_from(call_id).unwrap_or(i64::MAX);
+        emit_capability_dispatched_telemetry(&self.env, call_i64, kind_str, op_id);
 
-        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (trace_hi, trace_lo, span_id) = crate::otel::call_trace_triplet();
         let cap_event = MandrillEvent {
             kind: MandrillEventKind::CmsCapabilityCall as u32,
             status: MandrillStatus::Ok.as_i32(),
@@ -933,13 +1131,10 @@ impl CmsState {
             trace_id_lo: trace_lo,
             ..MandrillEvent::empty()
         };
-        let workflow_eff = build_capability_workflow_effect(
-            Arc::clone(self),
-            reply,
-            on_settled,
-        );
         let env_task = Arc::clone(&self.env);
         let cms_guard = Arc::clone(self);
+        let cms_work = Arc::clone(self);
+        let otel_storage = OtelTelemetryFrames::ensure_storage(&self.env);
         let spawned = self.env.spawn_tracked_async_op_with_trace(
             crate::event_ring::InFlightMeta {
                 op_id,
@@ -955,26 +1150,22 @@ impl CmsState {
                     value: (cms_guard, call_id),
                     cleanup: retire_pending_call as fn((Arc<Self>, u64)),
                 };
-                let exit = match env_task.event_ring.push_async(cap_event).await {
-                    Ok(()) => match env_task.run_cancellable_framed(op_cancel, workflow_eff).await {
-                        Ok(ex) => ex,
-                        Err(mem) => Exit::Fail(map_memory_status(mem)),
+                let exit = drive_capability_workflow(
+                    &env_task,
+                    CapabilityWorkflowArgs {
+                        cap_event,
+                        op_cancel,
+                        otel_storage,
+                        call_i64,
+                        kind_str,
+                        resource: resource_for_tel,
                     },
-                    Err(st) => Exit::Fail(st),
-                };
-                let ev = cms_reply_event_from_exit(&env_task, op_id, trace_hi, trace_lo, exit);
-                let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
-                    ev.resource_id
-                } else {
-                    0
-                };
-                let push_ok = matches!(
-                    env_task.run_framed(EventRing::push_effect(ev)).await,
-                    Ok(Exit::Success(()))
-                );
-                if !push_ok && pinned_id > 0 {
-                    let _ = env_task.payloads.release(pinned_id);
-                }
+                    cms_work,
+                    reply,
+                    on_settled,
+                )
+                .await;
+                publish_cms_reply_event(&env_task, op_id, trace_hi, trace_lo, exit).await;
             },
         );
         if let Err(err) = spawned {
@@ -1075,7 +1266,7 @@ fn build_registered_resource(
         singular_label: singular,
         plural_label: plural,
         permission_prefix: perm_prefix,
-        default_page_size: default_page_size.max(1),
+        default_page_size,
         form_defaults: Vec::new(),
         typed_editors: Vec::new(),
         page_overrides: [None, None, None, None],

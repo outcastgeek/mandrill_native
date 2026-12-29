@@ -3,14 +3,17 @@
 
 use crate::abi::{MandrillIdentityKeyringStatus, MandrillStatus};
 use crate::event_ring::StackFmt;
+use crate::ffi::RegionalMap;
 use crate::identity_config::{
-    base64_std_encode, base64_url_decode, base64_url_encode, map_record_error, push_str, take_str,
+    base64_std_encode, base64_url_decode, base64_url_encode, map_record_error, push_str,
+    redact_opaque_id, take_str,
 };
 use crate::runtime::MandrillRuntimeEnv;
+use crate::sql_telemetry::mandrill_status_code_str;
 use core::fmt::Write as _;
-use crate::ffi::RegionalMap;
 use effect::memory::{MetadataLock, RegionAllocator};
-use effect::{Effect, effect_try_future, memory_write};
+use effect::{Effect, LogLevel, effect_try_future, memory_write};
+use effect_tracing::SinkFieldValue;
 use effect_server_identity::authority::IdentityClock;
 use effect_server_identity::capabilities::{NativeBackend, StorageBound, StorageConfiguration};
 use effect_server_identity::components::{
@@ -80,7 +83,7 @@ use effect_server_identity::store::records::{RecordCodec, RecordError, RecordPol
 use effect_server_identity::{IdentityError, SqlxIdentityStore};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 const KEYRING_OWNER: &str = "mandrill.keyring.v1";
 const KEYRING_DOC_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -774,10 +777,16 @@ impl RecordCodec<PersonalDataJobDoc> for PersonalDataJobCodec {
 // Full `MandrillNativeManager` + `MandrillNativeComponents` over `CombinedNativeComponents`
 // ---------------------------------------------------------------------------
 
+/// Optional Effect-native `OTel` context wired into `MandrillNativeComponents` / `MandrillNativeManager`.
+pub struct IdentityComponentOtel {
+    pub env: Arc<MandrillRuntimeEnv>,
+}
+
 /// Thin adapter around `CombinedNativeManager<B>` exposing ALL `identity_rs` sign-in traits
 /// (2FA authenticator, 2FA recovery code, passkey, external login) alongside user & role managers.
 pub struct MandrillNativeManager<B: NativeBackend> {
     pub inner: CombinedNativeManager<B>,
+    otel: Option<IdentityComponentOtel>,
 }
 
 impl<B: NativeBackend> SignInService for MandrillNativeManager<B> {
@@ -807,9 +816,31 @@ where
         is_persistent: bool,
         lockout_on_failure: bool,
     ) -> Result<SignInSession, IdentityResult> {
-        self.inner
+        let started = Instant::now();
+        let res = self
+            .inner
             .check_password_sign_in_session(user, password, is_persistent, lockout_on_failure)
-            .await
+            .await;
+        if let Some(ref otel) = self.otel {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            let outcome = match &res {
+                Ok(s) if s.completed().is_some() => "ok",
+                Ok(s) if s.pending().is_some() => "pending_mfa",
+                Ok(_) => "rejected",
+                Err(_) => "error",
+            };
+            otel.env.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect_server_identity::components",
+                "identity.crypto.argon2",
+                &[
+                    ("op", SinkFieldValue::Str("check_password_sign_in")),
+                    ("outcome", SinkFieldValue::Str(outcome)),
+                    ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                ],
+            );
+        }
+        res
     }
 
     async fn password_sign_in_session_by_name(
@@ -819,14 +850,36 @@ where
         is_persistent: bool,
         lockout_on_failure: bool,
     ) -> Result<SignInSession, IdentityResult> {
-        self.inner
+        let started = Instant::now();
+        let res = self
+            .inner
             .password_sign_in_session_by_name(
                 user_name,
                 password,
                 is_persistent,
                 lockout_on_failure,
             )
-            .await
+            .await;
+        if let Some(ref otel) = self.otel {
+            let dur_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            let outcome = match &res {
+                Ok(s) if s.completed().is_some() => "ok",
+                Ok(s) if s.pending().is_some() => "pending_mfa",
+                Ok(_) => "rejected",
+                Err(_) => "error",
+            };
+            otel.env.otel_emit_borrowed(
+                LogLevel::Debug,
+                "effect_server_identity::components",
+                "identity.crypto.argon2",
+                &[
+                    ("op", SinkFieldValue::Str("password_sign_in")),
+                    ("outcome", SinkFieldValue::Str(outcome)),
+                    ("dur_ms", SinkFieldValue::F64(dur_ms)),
+                ],
+            );
+        }
+        res
     }
 }
 
@@ -1049,6 +1102,7 @@ impl<B: NativeBackend + RoleClaimStore> RoleClaimManager for MandrillNativeManag
 /// Reusable `IdentityComponents` built strictly over `CombinedNativeComponents::with_prepared_crypto`.
 pub struct MandrillNativeComponents {
     inner: CombinedNativeComponents,
+    otel: Option<IdentityComponentOtel>,
 }
 
 impl MandrillNativeComponents {
@@ -1057,6 +1111,7 @@ impl MandrillNativeComponents {
         options: NativeIdentityOptions,
         pbkdf2_iterations: u32,
         crypto: Arc<PreparedIdentityCrypto>,
+        otel: Option<IdentityComponentOtel>,
     ) -> Result<Self, IdentityError> {
         let combined = CombinedNativeComponents::standard(
             scheme,
@@ -1065,7 +1120,10 @@ impl MandrillNativeComponents {
             NonZeroUsize::MIN,
         )?
         .with_prepared_crypto(crypto)?;
-        Ok(Self { inner: combined })
+        Ok(Self {
+            inner: combined,
+            otel,
+        })
     }
 }
 
@@ -1081,7 +1139,12 @@ impl<B: NativeBackend, P: Send + Sync + 'static> IdentityComponents<B, P>
         policies: Arc<P>,
     ) -> Result<Self::Native, IdentityError> {
         let inner = self.inner.construct(backend, clock, policies)?;
-        Ok(MandrillNativeManager { inner })
+        Ok(MandrillNativeManager {
+            inner,
+            otel: self.otel.as_ref().map(|o| IdentityComponentOtel {
+                env: Arc::clone(&o.env),
+            }),
+        })
     }
 
     fn reserve_password_work(&self) -> Result<Option<PreparedPasswordWork>, IdentityError> {
@@ -1098,7 +1161,12 @@ impl<B: NativeBackend, P: Send + Sync + 'static> IdentityComponents<B, P>
         let inner = self
             .inner
             .construct_with_password_work(backend, clock, policies, work)?;
-        Ok(MandrillNativeManager { inner })
+        Ok(MandrillNativeManager {
+            inner,
+            otel: self.otel.as_ref().map(|o| IdentityComponentOtel {
+                env: Arc::clone(&o.env),
+            }),
+        })
     }
 }
 
@@ -1250,13 +1318,22 @@ fn render_keyring_xml(
 pub fn bootstrap_or_reload_keyring_effect(
     repo: SharedKeyRepository,
     seed_key: Vec<u8>,
+    env: Arc<MandrillRuntimeEnv>,
 ) -> Effect<KeyRingSnapshot, MandrillStatus, MandrillRuntimeEnv> {
     effect_try_future! {
         once;
         body: move |_cancel| async move {
             let now = OffsetDateTime::now_utc();
             match repo.repo().reload(now).await {
-                Ok(snap) => Ok(snap),
+                Ok(snap) => {
+                    env.otel_emit_borrowed(
+                        LogLevel::Debug,
+                        "effect_server_identity::store",
+                        "identity.store.keyring_loaded",
+                        &[("bootstrapped", SinkFieldValue::Bool(false))],
+                    );
+                    Ok(snap)
+                }
                 Err(RecordError::Conflict) => {
                     let new_id = UserId::new().to_string();
                     let xml = render_keyring_xml(
@@ -1267,12 +1344,29 @@ pub fn bootstrap_or_reload_keyring_effect(
                         now,
                     )?;
                     let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
-                    repo.repo()
+                    let snap = repo
+                        .repo()
                         .persist(None, doc)
                         .await
-                        .map_err(|e| map_record_error(&e))
+                        .map_err(|e| map_record_error(&e))?;
+                    env.otel_emit_borrowed(
+                        LogLevel::Debug,
+                        "effect_server_identity::store",
+                        "identity.store.keyring_loaded",
+                        &[("bootstrapped", SinkFieldValue::Bool(true))],
+                    );
+                    Ok(snap)
                 }
-                Err(other) => Err(map_record_error(&other)),
+                Err(other) => {
+                    let st = map_record_error(&other);
+                    env.otel_emit_borrowed(
+                        LogLevel::Error,
+                        "effect_server_identity::store",
+                        "identity.store.keyring_error",
+                        &[("err", SinkFieldValue::Str(mandrill_status_code_str(st)))],
+                    );
+                    Err(st)
+                }
             }
         },
         on_error: core::convert::identity,
@@ -1282,6 +1376,7 @@ pub fn bootstrap_or_reload_keyring_effect(
 /// Lazy `Effect` demoting active keys to `DecryptOnly` and generating & persisting a new CSPRNG `Active` key.
 pub fn rotate_keyring_effect(
     repo: SharedKeyRepository,
+    env: Arc<MandrillRuntimeEnv>,
 ) -> Effect<String, MandrillStatus, MandrillRuntimeEnv> {
     effect_try_future! {
         once;
@@ -1294,6 +1389,10 @@ pub fn rotate_keyring_effect(
                 .map_err(|e| map_record_error(&e))?;
             let prev_rev = snap.revision();
             let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+            let prev_kid = ring
+                .default_key(now)
+                .map_or_else(|_| String::from("none"), |k| k.id.to_string());
+            let total_keys = i64::try_from(ring.keys().len().saturating_add(1)).unwrap_or(i64::MAX);
             let new_id = UserId::new().to_string();
             let mut raw_key = [0_u8; 64];
             OsRandomBytes
@@ -1313,6 +1412,18 @@ pub fn rotate_keyring_effect(
                 .persist(Some(prev_rev), doc)
                 .await
                 .map_err(|e| map_record_error(&e))?;
+            let prev_kid_redacted = redact_opaque_id(&prev_kid);
+            let active_kid_redacted = redact_opaque_id(&new_id);
+            env.otel_emit_borrowed(
+                LogLevel::Info,
+                "effect_server_identity::components",
+                "identity.key.rotated",
+                &[
+                    ("prev_kid", SinkFieldValue::Str(prev_kid_redacted.as_str())),
+                    ("active_kid", SinkFieldValue::Str(active_kid_redacted.as_str())),
+                    ("total_keys", SinkFieldValue::I64(total_keys)),
+                ],
+            );
             Ok(new_id)
         },
         on_error: core::convert::identity,

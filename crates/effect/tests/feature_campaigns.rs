@@ -17,7 +17,7 @@ use std::sync::{Arc, Barrier};
 #[derive(Debug, PartialEq)]
 enum List {
     Nil,
-    Cons(i64, Box<List>),
+    Cons(i64, Box<Self>),
 }
 
 /// Constructs the diagnostic for an input that does not encode a campaign list.
@@ -60,7 +60,7 @@ fn list_codec() -> Result<PureCodec<List, JsonValue>, SchemaIssue> {
 // Xorshift64 is a specified, reproducible input generator. The seed and
 // workload are read from the campaign configuration, not production policy.
 /// Advances the seeded xorshift generator used by the schema campaign.
-fn next(state: &mut u64) -> u64 {
+const fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
@@ -191,11 +191,10 @@ fn run_first_use_contention(
 /// Exercises schemas against configured generated seeds and explicit boundary cases.
 fn schema_generation_configured_seeds_and_boundary_corpus() -> Result<(), Box<dyn std::error::Error>>
 {
-    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json")
-        });
+    let configured = std::env::var_os("EFFECT_CAMPAIGN_CONFIG").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feature_campaigns.json"),
+        std::path::PathBuf::from,
+    );
     let config: JsonValue = std::fs::read_to_string(configured)?.parse()?;
     let seed = config_number(&config, &["seed"])?;
     let samples = config_number(&config, &["campaigns", "schema", "seeds"])?;
@@ -227,12 +226,10 @@ fn schema_generation_configured_seeds_and_boundary_corpus() -> Result<(), Box<dy
     let recursive = list_codec()?;
     let shared = recursive.clone();
     let optional = json_option(numbers.clone(), "kind", "value", "some", "none", policy)?;
-    let directional = numbers
-        .clone()
-        .into_effect::<DecodeEnvironment, EncodeEnvironment>();
+    let directional = numbers.into_effect::<DecodeEnvironment, EncodeEnvironment>();
     let mut generator = seed as u64;
     for _ in 0..samples {
-        let value = next(&mut generator) as i64;
+        let value = next(&mut generator).cast_signed();
         let encoded = numbers.encode_ref(&value)?;
         assert_eq!(numbers.decode_ref(&encoded)?, value);
         let checked_value = checked.encode_ref(&value)?;
@@ -245,7 +242,7 @@ fn schema_generation_configured_seeds_and_boundary_corpus() -> Result<(), Box<dy
         };
         let encoded_option = optional.encode_ref(&option)?;
         assert_eq!(optional.decode_ref(&encoded_option)?, option);
-        let length = next(&mut generator) as usize % width.min(depth);
+        let length = usize::try_from(next(&mut generator))? % width.min(depth);
         let mut list = List::Nil;
         for _ in 0..length {
             list = List::Cons(value, Box::new(list));
@@ -269,7 +266,7 @@ fn schema_generation_configured_seeds_and_boundary_corpus() -> Result<(), Box<dy
     run_first_use_contention(&config, policy)?;
     campaign_report::completed(
         "schema",
-        json!({
+        &json!({
             "seeds": samples,
             "callers": config_number(&config, &["campaigns", "schema_first_use", "callers"])?,
             "rounds": config_number(&config, &["campaigns", "schema_first_use", "rounds"])?,

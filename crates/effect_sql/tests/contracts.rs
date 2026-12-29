@@ -30,6 +30,17 @@ use effect_sql::{
 };
 use std::{borrow::Cow, sync::Arc};
 
+/// Drive an asynchronous SQL contract test on an explicit current-thread Tokio reactor.
+fn run_async<T>(
+    future: impl std::future::Future<Output = Result<T, SqlError>>,
+) -> Result<T, SqlError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| SqlError::Configuration(error.to_string()))?;
+    runtime.block_on(future)
+}
+
 /// Move successful test values without requiring Clone or converting another exit channel.
 fn success<A>(outcome: Exit<A, SqlError>) -> Result<A, SqlError> {
     match outcome {
@@ -171,68 +182,71 @@ fn drink_row(
 }
 
 #[cfg(feature = "fts")]
-#[tokio::test]
+#[test]
 /// Verify that native full-text search respects the bound query text.
-async fn native_full_text_search_matches_bound_query() -> Result<(), SqlError> {
-    use effect_sql::sqlx::{TursoConnectOptions, TursoExperimentalFeature, TursoPoolOptions};
+fn native_full_text_search_matches_bound_query() -> Result<(), SqlError> {
+    run_async(async {
+        use effect_sql::sqlx::{TursoConnectOptions, TursoExperimentalFeature, TursoPoolOptions};
 
-    let memory = decoder_memory()?;
-    let client_frames = client_frames(&memory)?;
-    let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
+        let memory = decoder_memory()?;
+        let client_frames = client_frames(&memory)?;
+        let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
 
-    let options = TursoConnectOptions::new()
-        .experimental_feature(TursoExperimentalFeature::IndexMethod, true);
-    let pool = TursoPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await?;
-    let client = Arc::new(SqlClient::new(
-        pool.clone(),
-        memory
-            .frames(
-                effect::memory::RegionId(0),
-                8,
-                std::alloc::Layout::from_size_align(4096, 8)
-                    .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
-            )
-            .map_err(SqlError::Memory)?,
-    ));
-    for text in [
-        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
-        "CREATE INDEX docs_fts ON docs USING fts(body)",
-        "INSERT INTO docs (id, body) VALUES (1, 'oat latte'), (2, 'black coffee')",
-    ] {
-        success(
-            sql! { execute; client: client, statement: move || sql! { text: text, }, }
-                .run_with_frames(
-                    client.clone(),
-                    client_frames.try_clone().map_err(SqlError::Memory)?,
+        let options = TursoConnectOptions::new()
+            .experimental_feature(TursoExperimentalFeature::IndexMethod, true);
+        let pool = TursoPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let client = Arc::new(SqlClient::new(
+            pool.clone(),
+            memory
+                .frames(
+                    effect::memory::RegionId(0),
+                    8,
+                    std::alloc::Layout::from_size_align(4096, 8)
+                        .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
                 )
-                .await,
-        )?;
-    }
+                .map_err(SqlError::Memory)?,
+        ));
+        for text in [
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+            "CREATE INDEX docs_fts ON docs USING fts(body)",
+            "INSERT INTO docs (id, body) VALUES (1, 'oat latte'), (2, 'black coffee')",
+        ] {
+            success(
+                sql! { execute; client: client, statement: move || sql! { text: text, }, }
+                    .run_with_frames(
+                        client.clone(),
+                        client_frames.try_clone().map_err(SqlError::Memory)?,
+                    )
+                    .await,
+            )?;
+        }
 
-    let query_memory = query_memory::<i64>(&memory, 1)?;
-    let search = sql! { query; memory:&query_memory, client: client, statement: || sql! {
-        text("SELECT id FROM docs WHERE fts_match(body, ");
-        param("latte");
-        text(")");
-    }, decoder: row! { capacity(memory, effect::memory::RegionId(0), 1, execution); native_column::<i64, SqlClient>("id")? }.map_err(SqlError::Memory)?, };
-    assert_eq!(
-        success(search.run_with_frames(client, client_frames).await)?.as_slice(),
-        &[1]
-    );
-    pool.close().await;
-    Ok(())
+        let query_memory = query_memory::<i64>(&memory, 1)?;
+        let search = sql! { query; memory:&query_memory, client: client, statement: || sql! {
+            text("SELECT id FROM docs WHERE fts_match(body, ");
+            param("latte");
+            text(")");
+        }, decoder: row! { capacity(memory, effect::memory::RegionId(0), 1, execution); native_column::<i64, SqlClient>("id")? }.map_err(SqlError::Memory)?, };
+        assert_eq!(
+            success(search.run_with_frames(client, client_frames).await)?.as_slice(),
+            &[1]
+        );
+        pool.close().await;
+        Ok(())
+    })
 }
 
 /// Binding order, quoting, SQL `NULL`/native mismatch, optional absence, scalar/fold and batch results.
-#[tokio::test]
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "sequential contract verifies statements, rows, scalars, folds, batches, and predicates"
 )]
-async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
+fn statements_rows_and_result_modes() -> Result<(), SqlError> {
+    run_async(async {
     let memory = decoder_memory_with_capacity(2 * 1024 * 1024)?;
     let client_frames = client_frames(&memory)?;
     let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
@@ -453,15 +467,17 @@ async fn statements_rows_and_result_modes() -> Result<(), SqlError> {
         .ends_with("IS NULL")
     );
     database.close().await
+    })
 }
 
 /// Savepoint rollback leaves outer writes intact; outer errors/defects settle before handle reuse.
-#[tokio::test]
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "sequential contract exercises savepoints, stale handles, errors, and defects"
 )]
-async fn transaction_savepoint_and_stale_handles() -> Result<(), SqlError> {
+fn transaction_savepoint_and_stale_handles() -> Result<(), SqlError> {
+    run_async(async {
     let memory = decoder_memory()?;
     let tx_demand = SqlClient::transaction_demand::<
         fn(effect_sql::SqlTransaction) -> Effect<(), SqlError, SqlClient>,
@@ -591,6 +607,7 @@ async fn transaction_savepoint_and_stale_handles() -> Result<(), SqlError> {
         1
     );
     database.close().await
+    })
 }
 
 /// External cancellation is requested at a deterministic row boundary; the lease closes afterward.
@@ -604,84 +621,8 @@ impl HasCancellation for CancelEnv {
         &self.cancel
     }
 }
-/// Retain interruption and ordered native cleanup, including uncertain commit acknowledgment.
-#[tokio::test]
-async fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
-    let memory = decoder_memory_with_capacity(2 * 1024 * 1024)?;
-    let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
-    let database = Database::open(
-        memory
-            .frames(
-                effect::memory::RegionId(0),
-                8,
-                std::alloc::Layout::from_size_align(4096, 64)
-                    .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
-            )
-            .map_err(SqlError::Memory)?,
-    )
-    .await?;
-    let env = Arc::new(CancelEnv {
-        cancel: Cancellation::try_new().map_err(SqlError::Memory)?,
-    });
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
-    let (release, released) = tokio::sync::oneshot::channel();
-    let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
-    let decoder = row! {
-        capacity(memory, effect::memory::RegionId(0), 1, execution);
-        let entered = entered.clone();
-        let released = released.clone();
-            let pending_entered = entered
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(entered) = pending_entered {
-                let _sent = entered.send(());
-            }
-            let pending_released = released.lock().await.take();
-            if let Some(released) = pending_released {
-                let _released = released.await;
-            }
-            1_i64
-    }
-    .map_err(SqlError::Memory)?;
-    let fold_frames = client_frames(&memory)?;
-    let (fold_storage, fold_execution) = fold_scope::<CancelEnv>(&memory, &fold_frames)?;
-    let fold = sql! { fold; storage:&fold_storage,execution:&fold_execution,client: database.client, statement: || sql! { text: "SELECT 1 AS value UNION ALL SELECT 2", }, decoder: decoder, initial: || 0_i64, step: |sum: i64, value: i64| Ok(sum + value), };
-    let observed_frames = fold_frames.try_clone().map_err(SqlError::Memory)?;
-    let mut run = tokio::spawn(fold.run_cancellable_with_frames(env.clone(), fold_frames));
-    tokio::select! {
-        completed = &mut run => {
-            success(completed.map_err(|error| SqlError::Configuration(error.to_string()))?)?;
-            return Err(SqlError::Configuration(format!(
-                "fold completed before decoder entry: {:?}",
-                observed_frames.usage()
-            )));
-        }
-        entered = waiting => entered.map_err(|error| SqlError::Configuration(error.to_string()))?,
-    }
-    let _requested = env.cancel.request();
-    let _released = release.send(());
-    assert!(matches!(
-        run.await
-            .map_err(|error| SqlError::Configuration(error.to_string()))?,
-        Exit::Interrupted
-    ));
-    let carrier = SqlError::NativeInvocation(Box::new(Exit::FinalizationFailed(Finalization {
-        primary: PrimaryOutcome::Defected(Defect::new("body")),
-        first: CleanupFailure::ReleaseFailure(SqlError::CommitOutcomeUnknown(
-            effect_sql::sqlx::Error::Protocol("acknowledgment unavailable".into()),
-        )),
-        rest: vec![CleanupFailure::ReleaseInterrupted].into(),
-    })));
-    assert!(carrier.outcome_uncertain());
-    assert!(matches!(
-        carrier.into_exit::<()>(),
-        Exit::FinalizationFailed(Finalization {
-            primary: PrimaryOutcome::Defected(_),
-            ..
-        })
-    ));
+/// Verify that unacknowledged manual commits report uncertain outcomes and recover session health.
+async fn verify_uncertain_commit_cleanup(database: &Database) -> Result<(), SqlError> {
     let session = database.client.kernel().session().await?;
     session.execute(sql! { text: "BEGIN", }?).await?;
     session.close().await?;
@@ -704,8 +645,91 @@ async fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
     }
     let fresh = database.client.kernel().session().await?;
     fresh.execute(sql! { text: "SELECT 1", }?).await?;
-    fresh.close().await?;
-    database.close().await
+    fresh.close().await
+}
+
+/// Retain interruption and ordered native cleanup, including uncertain commit acknowledgment.
+#[test]
+fn cancellation_and_native_cleanup_channels() -> Result<(), SqlError> {
+    run_async(async {
+        let memory = decoder_memory_with_capacity(2 * 1024 * 1024)?;
+        let execution = row_execution::empty(&memory).map_err(SqlError::Memory)?;
+        let database = Database::open(
+            memory
+                .frames(
+                    effect::memory::RegionId(0),
+                    8,
+                    std::alloc::Layout::from_size_align(4096, 64)
+                        .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
+                )
+                .map_err(SqlError::Memory)?,
+        )
+        .await?;
+        let env = Arc::new(CancelEnv {
+            cancel: Cancellation::try_new().map_err(SqlError::Memory)?,
+        });
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let (release, released) = tokio::sync::oneshot::channel();
+        let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
+        let decoder = row! {
+            capacity(memory, effect::memory::RegionId(0), 1, execution);
+            let entered = entered.clone();
+            let released = released.clone();
+            let pending_entered = entered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(entered) = pending_entered {
+                let _sent = entered.send(());
+            }
+            let pending_released = released.lock().await.take();
+            if let Some(released) = pending_released {
+                let _released = released.await;
+            }
+            1_i64
+        }
+        .map_err(SqlError::Memory)?;
+        let fold_frames = client_frames(&memory)?;
+        let (fold_storage, fold_execution) = fold_scope::<CancelEnv>(&memory, &fold_frames)?;
+        let fold = sql! { fold; storage:&fold_storage,execution:&fold_execution,client: database.client, statement: || sql! { text: "SELECT 1 AS value UNION ALL SELECT 2", }, decoder: decoder, initial: || 0_i64, step: |sum: i64, value: i64| Ok(sum + value), };
+        let observed_frames = fold_frames.try_clone().map_err(SqlError::Memory)?;
+        let mut run = tokio::spawn(fold.run_cancellable_with_frames(env.clone(), fold_frames));
+        tokio::select! {
+            completed = &mut run => {
+                success(completed.map_err(|error| SqlError::Configuration(error.to_string()))?)?;
+                return Err(SqlError::Configuration(format!(
+                    "fold completed before decoder entry: {:?}",
+                    observed_frames.usage()
+                )));
+            }
+            entered = waiting => entered.map_err(|error| SqlError::Configuration(error.to_string()))?,
+        }
+        let _requested = env.cancel.request();
+        let _released = release.send(());
+        assert!(matches!(
+            run.await
+                .map_err(|error| SqlError::Configuration(error.to_string()))?,
+            Exit::Interrupted
+        ));
+        let carrier = SqlError::NativeInvocation(Box::new(Exit::FinalizationFailed(Finalization {
+            primary: PrimaryOutcome::Defected(Defect::new("body")),
+            first: CleanupFailure::ReleaseFailure(SqlError::CommitOutcomeUnknown(
+                effect_sql::sqlx::Error::Protocol("acknowledgment unavailable".into()),
+            )),
+            rest: vec![CleanupFailure::ReleaseInterrupted].into(),
+        })));
+        assert!(carrier.outcome_uncertain());
+        assert!(matches!(
+            carrier.into_exit::<()>(),
+            Exit::FinalizationFailed(Finalization {
+                primary: PrimaryOutcome::Defected(_),
+                ..
+            })
+        ));
+        verify_uncertain_commit_cleanup(&database).await?;
+        database.close().await
+    })
 }
 
 /// Stable catalog with an explicit rollback declaration; fixtures never build a second journal.
@@ -728,76 +752,79 @@ fn catalog() -> Result<MigrationCatalog, SqlError> {
     )
 }
 /// Locked history rejects stale down plans and dirty recovery inspects actual schema deliberately.
-#[tokio::test]
-async fn migration_plan_dirty_recovery_and_write_authority() -> Result<(), SqlError> {
-    let memory = decoder_memory()?;
-    let database = Database::open(
-        memory
-            .frames(
-                effect::memory::RegionId(0),
-                8,
-                std::alloc::Layout::from_size_align(4096, 64)
-                    .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
-            )
-            .map_err(SqlError::Memory)?,
-    )
-    .await?;
-    let migrator =
-        sql! { migrator; kernel: database.client.kernel().clone(), catalog: catalog()?, }?;
-    assert_eq!(sql! { migrate_up; migrator: migrator, }.await?, 1);
-    let stale = migrator.plan_down(1).await?;
-    let current = migrator.plan_down(1).await?;
-    assert_eq!(migrator.down(current).await?, 1);
-    assert!(migrator.down(stale).await.is_err());
-    let root = database.client.kernel().session().await?;
-    let owner = root.begin().await?;
-    assert!(sql! { migrate_up; migrator: migrator, }.await.is_err());
-    owner.rollback().await?;
-    root.close().await?;
-    assert_eq!(sql! { migrate_up; migrator: migrator, }.await?, 1);
-    sql! { kernel_connection; kernel: database
-    .client
-    .kernel(), body: |connection| {
-        Box::pin(async move {
-            effect_sql::sqlx::query(
-                "UPDATE _sqlx_migrations SET success=FALSE WHERE version=1",
-            )
-            .execute(connection)
-            .await?;
-            Ok(())
-        })
-    }, }
-    .await?;
-    assert!(migrator.inspect_dirty().await?.is_some());
-    assert!(migrator.plan_up().await.is_err());
-    migrator
-        .recover(|_dirty, connection| {
-            Box::pin(async move {
-                let present: i64 = effect_sql::sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='ledger'",
+#[test]
+fn migration_plan_dirty_recovery_and_write_authority() -> Result<(), SqlError> {
+    run_async(async {
+        let memory = decoder_memory()?;
+        let database = Database::open(
+            memory
+                .frames(
+                    effect::memory::RegionId(0),
+                    8,
+                    std::alloc::Layout::from_size_align(4096, 64)
+                        .map_err(|_| SqlError::Memory(effect::memory::MemoryError::InvalidLayout))?,
                 )
-                .fetch_one(connection)
-                .await?;
-                if present == 1 {
-                    Ok(RecoveryDecision::StepApplied)
-                } else {
-                    Ok(RecoveryDecision::StepNotApplied)
-                }
-            })
-        })
+                .map_err(SqlError::Memory)?,
+        )
         .await?;
-    assert!(migrator.inspect_dirty().await?.is_none());
-    assert_eq!(migrator.plan_up().await?, [] as [i64; 0]);
-    database.close().await
+        let migrator =
+            sql! { migrator; kernel: database.client.kernel().clone(), catalog: catalog()?, }?;
+        assert_eq!(sql! { migrate_up; migrator: migrator, }.await?, 1);
+        let stale = migrator.plan_down(1).await?;
+        let current = migrator.plan_down(1).await?;
+        assert_eq!(migrator.down(current).await?, 1);
+        assert!(migrator.down(stale).await.is_err());
+        let root = database.client.kernel().session().await?;
+        let owner = root.begin().await?;
+        assert!(sql! { migrate_up; migrator: migrator, }.await.is_err());
+        owner.rollback().await?;
+        root.close().await?;
+        assert_eq!(sql! { migrate_up; migrator: migrator, }.await?, 1);
+        sql! { kernel_connection; kernel: database
+        .client
+        .kernel(), body: |connection| {
+            Box::pin(async move {
+                effect_sql::sqlx::query(
+                    "UPDATE _sqlx_migrations SET success=FALSE WHERE version=1",
+                )
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        }, }
+        .await?;
+        assert!(migrator.inspect_dirty().await?.is_some());
+        assert!(migrator.plan_up().await.is_err());
+        migrator
+            .recover(|_dirty, connection| {
+                Box::pin(async move {
+                    let present: i64 = effect_sql::sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='ledger'",
+                    )
+                    .fetch_one(connection)
+                    .await?;
+                    if present == 1 {
+                        Ok(RecoveryDecision::StepApplied)
+                    } else {
+                        Ok(RecoveryDecision::StepNotApplied)
+                    }
+                })
+            })
+            .await?;
+        assert!(migrator.inspect_dirty().await?.is_none());
+        assert_eq!(migrator.plan_up().await?, [] as [i64; 0]);
+        database.close().await
+    })
 }
 
-#[tokio::test]
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "verifies retry-after-refusal for both atomic batch and atomic query operations"
 )]
 /// Verify that refusing checkout leaves atomic SQL operations available for another attempt.
-async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlError> {
+fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlError> {
+    run_async(async {
     use effect::memory::{Admission, Bytes, CapacityUnit, RegionId, ResourceCapacity, RunFrames};
     use effect_sql::{
         PreparedSqlBatchCapacity, PreparedSqlBytesKind, PreparedSqlRowsCapacity,
@@ -1059,17 +1086,18 @@ async fn atomic_sql_operations_retry_after_checkout_refusal() -> Result<(), SqlE
     );
     assert_eq!(frames.usage().work.active, 0);
     database.close().await
+    })
 }
 
 /// Normal buffered queries preserve multi-result ordering and non-atomic SQL
 /// effects even when bounded staging or the first asynchronous decoder fails.
-#[tokio::test]
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "verifies staging, escaped output authority, failure, overflow, and late error contracts"
 )]
-async fn normal_query_stages_before_decoding_and_retains_output_authority() -> Result<(), SqlError>
-{
+fn normal_query_stages_before_decoding_and_retains_output_authority() -> Result<(), SqlError> {
+    run_async(async {
     use effect::memory::{MemoryError, RegionId};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let memory = decoder_memory()?;
@@ -1182,4 +1210,5 @@ async fn normal_query_stages_before_decoding_and_retains_output_authority() -> R
     );
     drop(late_error);
     database.close().await
+    })
 }

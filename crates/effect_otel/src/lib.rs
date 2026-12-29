@@ -91,9 +91,15 @@ pub use providers::{
     PreparedShutdownRefusal, PreparedShutdownWorkers, ProviderFactories, ShutdownPolicy, Signal,
 };
 pub use signals::{
-    FilterSinkLayer, HasOtel, LogRouting, NativeError, Otel, OtelBackend, OtelBackendStorage,
-    PreparedAttributeWriter, PreparedOtelRedaction, PreparedOtelSignalCapacity, Redaction,
-    SpanOptions,
+    FilterSinkLayer, HasOtel, LogRouting, NativeError, Otel, OtelBackend, OtelBackendConfig,
+    OtelBackendStorage, PreparedAttributeWriter, PreparedOtelBackendConfig, PreparedOtelRedaction,
+    PreparedOtelSignalCapacity, Redaction, SpanOptions,
+};
+#[cfg(feature = "server")]
+pub use server::{
+    RequestPhase, phase_attr, phase_span_in, record_client_disconnect, record_encoded_body_size,
+    record_http_route, record_http_route_shared, record_response_metadata_in,
+    record_response_status, record_ttfb,
 };
 pub use tracing::Level;
 

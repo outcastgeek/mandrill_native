@@ -30,7 +30,7 @@
         (:p (:a :href hello-href "Say hello to world"))))))
 
 (def-handler home (req)
-  (with-span "mer.home" :kind :server
+  (with-span "mer_hello::home" :kind :server
     (log! :info "home requested")
     (metric! :count :mer_hello_home_total)
     (hello-href <- (url-path req :hello :name "world"))
@@ -40,7 +40,7 @@
 
 (def-handler hello (req)
   (let name = (get-in req (:path-params :name) "world"))
-  (with-span "mer.hello" :kind :server
+  (with-span "mer_hello::hello" :kind :server
     (log! :info "hello requested for " name)
     (metric! :count :mer_hello_hellos_total)
     (:status 200

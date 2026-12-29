@@ -1,5 +1,4 @@
-#[path = "support/scope_memory.rs"]
-mod scope_memory;
+use tasks::scope_memory;
 #[path = "support/stream_memory.rs"]
 mod stream_memory;
 use crate::schedule;
@@ -35,9 +34,8 @@ impl futures_util::stream::Stream for PendingItems {
 
 #[test]
 /// Checks that cancelling an iterable pull waits for disposition of its underlying resource.
-fn async_iterable_pull_settles_and_disposes_when_cancelled() -> Result<(), fx::memory::MemoryError>
-{
-    let environment = Arc::new(Env::try_default()?);
+fn async_iterable_pull_settles_and_disposes_when_cancelled() -> Result<(), String> {
+    let environment = Arc::new(Env::try_default().map_err(|error| error.to_string())?);
     let entered = Arc::new(AtomicUsize::new(0));
     let disposed = Arc::new(AtomicUsize::new(0));
     let stream: Stream<usize, (), Env> = stream! { async_iterable; async_iterable: {
@@ -60,14 +58,15 @@ fn async_iterable_pull_settles_and_disposes_when_cancelled() -> Result<(), fx::m
             segments: 0,
         },
     )
-    .unwrap();
-    let storage = memory.construction(|_| ()).unwrap();
+    .map_err(|error| error.to_string())?;
+    let storage = memory
+        .construction(|_| ())
+        .map_err(|error| error.to_string())?;
     let program = stream.run_collect(&storage, &memory.execution, &memory.output, None);
-    let mut running =
-        Box::pin(program.run_cancellable_with_frames(
-            Arc::clone(&environment),
-            memory.frames.try_clone().unwrap(),
-        ));
+    let mut running = Box::pin(program.run_cancellable_with_frames(
+        Arc::clone(&environment),
+        memory.frames.try_clone().map_err(|error| error.to_string())?,
+    ));
     drive::until(running.as_mut(), || entered.load(Ordering::SeqCst) > 0);
     assert!(environment.cancel.request());
     assert!(matches!(block_on(running), Exit::Interrupted));
@@ -255,7 +254,8 @@ fn virtual_advance_follows_new_deadlines_through_macro_loop_and_protection()
 }
 #[test]
 /// Checks FIFO admission for virtual advances and explicit sleep cancellation, drop, and overflow behavior.
-fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_explicit() {
+fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_explicit()
+-> Result<(), String> {
     use effect::memory::{Bytes, MemoryError, MemoryPlan, Partition, RegionId};
 
     let region = RegionId::named("clock-compatibility-fixture");
@@ -267,21 +267,22 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
             capacity,
         }],
     )
-    .unwrap()
+    .map_err(|error| error.to_string())?
     .metadata(region)
-    .unwrap()
+    .map_err(|error| error.to_string())?
     .alignment(64)
-    .unwrap()
+    .map_err(|error| error.to_string())?
     .prepare()
-    .unwrap();
+    .map_err(|error| error.to_string())?;
     let frames = memory
         .frames(
             region,
             3,
-            std::alloc::Layout::from_size_align(4096, 64).unwrap(),
+            std::alloc::Layout::from_size_align(4096, 64).map_err(|error| error.to_string())?,
         )
-        .unwrap();
-    let cancellations = PreparedCancellationPool::prepare(&memory, region, 2, 1).unwrap();
+        .map_err(|error| error.to_string())?;
+    let cancellations = PreparedCancellationPool::prepare(&memory, region, 2, 1)
+        .map_err(|error| error.to_string())?;
     let _memory = memory.seal();
     let clock = TestClock::default();
     let first = clock.advance(Duration::from_secs(2));
@@ -289,11 +290,11 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
     let (second, first) = block_on(join(second, first));
     assert!(first.is_ok() && second.is_ok());
     assert_eq!(clock.now(), Duration::from_secs(5));
-    let cancelled = cancellations.reserve().unwrap();
+    let cancelled = cancellations.reserve().map_err(|error| error.to_string())?;
     assert!(matches!(
         clock.sleep(
             Duration::from_secs(1),
-            cancelled.try_clone().expect("test clone"),
+            cancelled.try_clone().map_err(|error| error.to_string())?,
             None
         ),
         Err(MemoryError::MissingRuntimeStorage)
@@ -301,10 +302,10 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
     let mut sleeper = clock
         .sleep(
             Duration::from_secs(1),
-            cancelled.try_clone().expect("test clone"),
+            cancelled.try_clone().map_err(|error| error.to_string())?,
             Some(&frames),
         )
-        .unwrap();
+        .map_err(|error| format!("{error:?}"))?;
     drive::until(std::pin::Pin::new(&mut sleeper), || clock.pending() == 1);
     assert!(cancelled.request());
     assert!(matches!(block_on(sleeper), Err(ClockError::Interrupted)));
@@ -312,10 +313,10 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
     let mut sleeper = clock
         .sleep(
             Duration::from_secs(1),
-            cancellations.reserve().unwrap(),
+            cancellations.reserve().map_err(|error| error.to_string())?,
             Some(&frames),
         )
-        .unwrap();
+        .map_err(|error| format!("{error:?}"))?;
     drive::until(std::pin::Pin::new(&mut sleeper), || clock.pending() == 1);
     drop(sleeper);
     assert_eq!(clock.pending(), 0);
@@ -323,6 +324,7 @@ fn virtual_advance_is_fifo_at_invocation_and_sleep_cancel_drop_overflow_are_expl
         block_on(TestClock::new(Duration::MAX).advance(Duration::from_nanos(1))),
         Err(ClockError::Overflow)
     ));
+    Ok(())
 }
 #[test]
 /// Checks that retry and repeat use injected timing and apply only to their respective outcome channels.
@@ -339,7 +341,11 @@ fn retry_repeat_and_jitter_follow_injected_time_and_select_only_their_channel() 
     let memory =
         scope_memory::ScopeMemory::<usize>::prepare(1, 1).map_err(|error| error.to_string())?;
     let storage = memory
-        .construction(|error| panic!("schedule fixture exhausted storage: {error}"))
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "schedule fixture exhausted storage: {error}"
+            )))
+        })
         .map_err(|error| error.to_string())?;
     let frames = memory
         .frames
@@ -418,29 +424,34 @@ fn schemas_are_lazy_reusable_and_invalid_input_never_starts_downstream_work() {
 }
 #[test]
 /// Checks that layer scope retains dependencies while streams transfer owned values and await disposal.
-fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_await_disposal() {
-    let releases = Arc::new(AtomicUsize::new(0));
-    let released = Arc::clone(&releases);
+fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_await_disposal()
+-> Result<(), String> {
+    let release_count = Arc::new(AtomicUsize::new(0));
+    let layer_release = Arc::clone(&release_count);
     let layer: Layer<(), (), ResourceValue<String>> = layer! { scoped; acquire: effect_sync! { body: || String::from("owned"), }, release: move |resource, _| {
-        let released = Arc::clone(&released);
+        let layer_release = Arc::clone(&layer_release);
         effect_resource! { release_future; body: move |_| async move {
             drop(resource);
-            released.fetch_add(1, Ordering::SeqCst);
+            layer_release.fetch_add(1, Ordering::SeqCst);
         }, }
     }, };
-    let layer_funding = scope_memory::ScopeMemory::<()>::prepare(8, 4).unwrap();
-    let layer_storage = layer_funding.construction(|_| ()).unwrap();
+    let layer_funding =
+        scope_memory::ScopeMemory::<()>::prepare(8, 4).map_err(|error| error.to_string())?;
+    let layer_storage = layer_funding
+        .construction(|_| ())
+        .map_err(|error| error.to_string())?;
     let read = service! { env: |value: &ResourceValue<String>| value.with(String::len), };
     assert_eq!(
         block_on(effect_with_layer! { storage: &layer_storage, execution: &layer_funding.execution, layer: layer, program: read, }.run_with_frames(Arc::new(()), layer_funding.frames)),
         Exit::Success(Ok(5))
     );
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(release_count.load(Ordering::SeqCst), 1);
+    let stream_release = Arc::clone(&release_count);
     let stream: Stream<Cell<usize>, (), ()> = stream! { async_iterable; async_iterable: || futures_util::stream::iter(vec![Ok::<_, ()>(Cell::new(1)), Ok(Cell::new(2))]), on_error: |error| error,  release: move |iterator| {
-        let released = Arc::clone(&releases);
+        let stream_release = Arc::clone(&stream_release);
         effect_resource! { release_future; body: move |_| async move {
             drop(iterator);
-            released.fetch_add(1, Ordering::SeqCst);
+            stream_release.fetch_add(1, Ordering::SeqCst);
         }, }
     }, };
     let memory = stream_memory::StreamMemory::prepare(
@@ -450,19 +461,26 @@ fn layers_keep_scoped_dependencies_alive_and_streams_move_nonclone_data_and_awai
             segments: 0,
         },
     )
-    .unwrap();
-    let storage = memory.construction(|_| ()).unwrap();
+    .map_err(|error| error.to_string())?;
+    let storage = memory
+        .construction(|_| ())
+        .map_err(|error| error.to_string())?;
     let output = block_on(
         stream
             .run_collect(&storage, &memory.execution, &memory.output, Some(2))
-            .run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap()),
+            .run_with_frames(
+                Arc::new(()),
+                memory.frames.try_clone().map_err(|error| error.to_string())?,
+            ),
     );
     assert!(
         matches!(output, Exit::Success(values) if values.iter().map(Cell::get).collect::<Vec<_>>() == vec![1,2])
     );
     assert!(
-        matches!(block_on(stream.run_collect(&storage, &memory.execution, &memory.output, Some(1)).run_with_frames(Arc::new(()), memory.frames.try_clone().unwrap())), Exit::Die(defect) if defect.kind() == DefectKind::Library(LibraryDefect::StreamCollectionLimitExceeded))
+        matches!(block_on(stream.run_collect(&storage, &memory.execution, &memory.output, Some(1)).run_with_frames(Arc::new(()), memory.frames.try_clone().map_err(|error| error.to_string())?)), Exit::Die(defect) if defect.kind() == DefectKind::Library(LibraryDefect::StreamCollectionLimitExceeded))
     );
+    assert_eq!(memory.scopes.active(), 0);
+    Ok(())
 }
 
 struct Observed {
@@ -503,22 +521,13 @@ impl HasTracer for TraceEnv {
         &self.tracer
     }
 }
-#[test]
-/// Checks trace propagation into children and CPU tasks, restoration afterward, and isolation of backend failure.
-fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_failures()
--> Result<(), fx::memory::MemoryError> {
-    let observed = Arc::new(Observed {
-        starts: Mutex::new(Vec::new()),
-        finishes: Mutex::new(Vec::new()),
-        logs: Mutex::new(Vec::new()),
-    });
-    let diagnostics = Diagnostics::new(
-        DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
-        DiagnosticOverflow::DiscardOldest,
-    );
-    let starts = Arc::clone(&observed);
-    let finishes = Arc::clone(&observed);
-    let logs = Arc::clone(&observed);
+fn build_trace_env(
+    observed: &Arc<Observed>,
+    diagnostics: &Diagnostics,
+) -> Result<Arc<TraceEnv>, fx::memory::MemoryError> {
+    let starts = Arc::clone(observed);
+    let finishes = Arc::clone(observed);
+    let logs = Arc::clone(observed);
     let redact = |annotations: &Annotations| {
         Ok(annotations
             .iter()
@@ -540,6 +549,7 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
                 event.parent.clone(),
                 event.annotations.as_ref().clone(),
             ));
+            drop(starts);
             Ok(Some(id))
         },
         move |event| {
@@ -552,19 +562,42 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
         },
     );
     let logger = Logger::new(LogLevel::Info, diagnostics.clone(), redact, move |event| {
+        let context = event
+            .context
+            .try_clone()
+            .map_err(|error| Defect::new(format!("test clone: {error:?}")))?;
         logs.logs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event.context.try_clone().expect("test clone"));
+            .push(context);
         Ok(())
     });
-    let env = Arc::new(TraceEnv {
+    Ok(Arc::new(TraceEnv {
         base: Env::try_default()?,
         logger,
         tracer,
+    }))
+}
+
+#[test]
+/// Checks trace propagation into children and CPU tasks, restoration afterward, and isolation of backend failure.
+fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_failures()
+-> Result<(), String> {
+    let observed = Arc::new(Observed {
+        starts: Mutex::new(Vec::new()),
+        finishes: Mutex::new(Vec::new()),
+        logs: Mutex::new(Vec::new()),
     });
-    let funding = scope_memory::ScopeMemory::<()>::prepare_parallel(8, 4).unwrap();
-    let storage = funding.construction(|_| ()).unwrap();
+    let diagnostics = Diagnostics::new(
+        DiagnosticCapacity::Bounded(NonZeroUsize::MIN),
+        DiagnosticOverflow::DiscardOldest,
+    );
+    let env = build_trace_env(&observed, &diagnostics).map_err(|error| error.to_string())?;
+    let funding =
+        scope_memory::ScopeMemory::<()>::prepare_parallel(8, 4).map_err(|error| error.to_string())?;
+    let storage = funding
+        .construction(|_| ())
+        .map_err(|error| error.to_string())?;
     let program: Effect<Option<SpanId>, (), TraceEnv> = span! { annotations: Annotations::from([(Arc::from("secret"),Arc::from("value")), (Arc::from("public"),Arc::from("visible"))]), effect: span! { name: "parent", effect: effect_scope! {
     storage: &storage, execution: &funding.execution,
     body: |scope| effect! {
@@ -599,6 +632,7 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
             .iter()
             .all(|(_, _, annotations)| !annotations.contains_key("secret"))
     );
+    drop(starts);
     assert_eq!(
         observed
             .finishes
@@ -619,11 +653,15 @@ fn tracing_context_crosses_children_and_cpu_jobs_restores_and_isolates_backend_f
 #[test]
 /// Checks that exhausted schedules, cancelled delays, and timeout cleanup retain their complete exits.
 fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes()
--> Result<(), fx::memory::MemoryError> {
-    let memory = scope_memory::ScopeMemory::<usize>::prepare_parallel(2, 2).unwrap();
+-> Result<(), String> {
+    let memory =
+        scope_memory::ScopeMemory::<usize>::prepare_parallel(2, 2).map_err(|error| error.to_string())?;
     let env = Arc::new(Env {
-        cancel: memory.frames.reserve_cancellation().unwrap(),
-        ..Env::try_default()?
+        cancel: memory
+            .frames
+            .reserve_cancellation()
+            .map_err(|error| error.to_string())?,
+        ..Env::try_default().map_err(|error| error.to_string())?
     });
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&attempts);
@@ -651,15 +689,15 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
         })
     );
     let retry: Effect<(), usize, Env> = effect_retry! { program: effect_try_sync! { body: { let __dsl_error = || 5; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }, schedule: Schedule::recurs(2).intersect(Schedule::spaced(Duration::from_secs(1))), };
-    let mut run = Box::pin(futures_util::FutureExt::inspect(
-        retry.run_cancellable_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()),
-        |exit| eprintln!("retry lifecycle exit: {exit:?}"),
+    let mut run = Box::pin(retry.run_cancellable_with_frames(
+        Arc::clone(&env),
+        memory.frames.try_clone().map_err(|error| error.to_string())?,
     ));
     drive::until(run.as_mut(), || env.clock.pending() == 1);
     assert!(env.cancel.request());
     assert_eq!(block_on(run), Exit::Interrupted);
     assert_eq!(env.clock.pending(), 0);
-    let env = Arc::new(Env::try_default()?);
+    let env = Arc::new(Env::try_default().map_err(|error| error.to_string())?);
     let entered = Arc::new(AtomicUsize::new(0));
     let body_entered = Arc::clone(&entered);
     let pending: Effect<usize, usize, Env> = effect_resource! {
@@ -673,16 +711,22 @@ fn schedule_exhaustion_delay_cancellation_and_timeout_cleanup_keep_full_outcomes
         }, }, release: { let __dsl_cleanup = effect_try_sync! { body: { let __dsl_error = || 7; move || Err(__dsl_error()) }, on_error: ::core::convert::identity, }; move |_| __dsl_cleanup.clone() },
     };
     let storage = memory
-        .construction(|error| panic!("timeout fixture exhausted storage: {error:?}"))
-        .unwrap();
-    let mut run = Box::pin(futures_util::FutureExt::inspect(
+        .construction(|error| {
+            std::panic::resume_unwind(Box::new(format!(
+                "timeout fixture exhausted storage: {error:?}"
+            )))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut run = Box::pin(
         effect_timeout! {
             storage: &storage, execution: &memory.execution,
             program: pending, duration: Duration::from_secs(1), on_timeout: || 99,
         }
-        .run_with_frames(Arc::clone(&env), memory.frames.try_clone().unwrap()),
-        |exit| eprintln!("timeout lifecycle exit: {exit:?}"),
-    ));
+        .run_with_frames(
+            Arc::clone(&env),
+            memory.frames.try_clone().map_err(|error| error.to_string())?,
+        ),
+    );
     drive::until(run.as_mut(), || {
         env.clock.pending() == 1 && entered.load(Ordering::SeqCst) == 1
     });
@@ -708,7 +752,7 @@ fn failed_schedule_decision_preserves_nonclone_primary_and_nested_cleanup_order(
     let env = Arc::new(Env::try_default()?);
     let schedule = {
         let __dsl_program: Schedule<Owned, ()> = schedule! {
-        state: (), step: |_, _, _, _| {
+        state: (), step: |(), _, _, _| {
                 Err(Defect::from(LibraryDefect::ProviderClosed))
             },
         };
